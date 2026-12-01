@@ -279,9 +279,9 @@ Applied to the skeleton now and to every scanner image later.
 - Skills: Voltz's two repo skills (`voltz-api`, `voltz-pa`) only make sense for Voltz, so none are
   copied.
 - Standards: HRW is adapted for Solid. The element layer becomes the Solid port of shadcn/ui,
-  generated into the repo, on Kobalte primitives styled with Tailwind. Server state goes through
+  generated into the repo, solid-ui 1.0 on Solid 2 and UI SDK primitives styled with Tailwind v4 (ruled 2026-12-02: solid-ui dropped Kobalte at 1.0, and Solid 2 is the current major). Server state goes through
   TanStack Solid Query, local UI state uses Solid signals and stores, routing is `@solidjs/router`,
-  icons are `lucide-solid`. The rules on tokens, themes, layout, states, keyboard, motion, copy and
+  icons are `@lucide/solid`. The rules on tokens, themes, layout, states, keyboard, motion, copy and
   gates stay as they are. HRA, HRG and HRP keep their rules and get their Voltz-specific references
   replaced (names, and HRA's Appendix A package map).
 - Visual identity (owner's decision): Outrider follows HRW's look as written, including its

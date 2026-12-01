@@ -6,7 +6,7 @@
 
 **Architecture:** `make.py` re-executes into the pinned `outrider-build:local` container and gates four targets (`repo`, `server`, `web`, `buildtools`). CI runs that same gate on pull requests from `dev` into `main` on a runner on Beast. A merge into `main` builds every image, smoke-tests the whole set from `compose.yaml`, then publishes `<version>` and `latest` to GHCR and a GitHub Release.
 
-**Tech Stack:** Python 3 (build CLI, stdlib only), Go (stdlib only for the skeleton), Solid + Vite + TypeScript strict + Tailwind + a Solid port of shadcn/ui on Kobalte, Docker Compose, GitHub Actions on a self-hosted runner.
+**Tech Stack:** Python 3 (build CLI, stdlib only), Go (stdlib only for the skeleton), Solid + Vite + TypeScript strict + Tailwind + solid-ui (the Solid port of shadcn/ui) on Solid 2, Docker Compose, GitHub Actions on a self-hosted runner.
 
 **Spec:** `docs/superpowers/specs/2026-12-01-repo-setup-design.md`. Read it before any task.
 
@@ -320,11 +320,12 @@ The webui tests need the handler to take an `fs.FS`. Add `webui.HandlerFS(fsys f
 - Consumes: `/healthz` from Task 7.
 - Produces:
   - Vite `build.outDir` is `../server/internal/webui/dist` with `emptyOutDir: true`, keeping `.gitkeep` (recreate it in a Vite plugin `closeBundle` hook, or copy it from `src/web/public/.gitkeep`).
-  - `theme.ts`: `type Theme = "light" | "dark" | "system"`, `applyTheme(theme: Theme): void` (sets or removes `.dark` on `document.documentElement`), `storedTheme(): Theme` (from `localStorage` key `outrider.theme`, default `"system"`, wrapped in try/catch).
+  - `theme.ts`: `type Theme = "light" | "dark" | "system"`, `applyTheme(theme: Theme): void` (sets or removes `.dark` on `document.documentElement`), `readTheme(): Theme` (from `localStorage` key `outrider.theme`, default `"system"`, wrapped in try/catch), `setTheme(theme: Theme): void` (stores it, wrapped in try/catch, then calls `applyTheme`). Names follow HRW 11.4.
   - `api/health.ts`: `fetchHealth(): Promise<{ status: string, version: string }>`, used through TanStack Solid Query.
-  - The page: the Outrider mark and name, the running version from `/healthz`, a theme toggle (a primitives Button with a `lucide-solid` icon), one line of copy saying scans arrive in a later version. HRW tokens, self-hosted fonts, light and dark.
+  - The page: the Outrider mark and name, the running version from `/healthz`, a theme toggle (a primitives Button with an `@lucide/solid` icon), one line of copy saying scans arrive in a later version. HRW tokens, self-hosted fonts, light and dark.
   - `web` target steps: `npm ci` (skipped when `package-lock.json` is unchanged since the last success, via a stamp file inside the `node_modules` volume), `npx tsc --noEmit`, `npx biome ci .`, `npx vitest run`, `npx vite build`, all with `cwd=src/web`.
   - `package.json` pins `@biomejs/biome` to `BIOME_VERSION` exactly, and `biome.json` sets `"semicolons": "asNeeded"`.
+  - Stack per HRW section 2 as adapted in Task 2 (ruling R6): Solid 2 with `@solidjs/web`, `@solidjs/vite-plugin`, solid-ui 1.0 via `solidui-cli`, TanStack Solid Query 6, `@solidjs/router`, `@lucide/solid`, Tailwind v4, `@solidjs/testing-library` for Solid 2. Pin every version exactly.
 
 - [ ] **Step 1: Draw the icon.** An original mark for Outrider (a scout or rider ahead of a line, kept simple), one colour on transparent, legible at 64 px. Export `outrider-512.png` from the SVG inside the build container or with a pinned converter.
 - [ ] **Step 2: Scaffold** with npm inside the build container (`python make.py` has no npm passthrough, so use `docker run --rm -v <repo>:/workspace -w /workspace/src/web outrider-build:local npm ...` with the same named `node_modules` volume as `CACHE_VOLUMES`). Generate the primitives with the chosen Solid port's CLI.
@@ -344,9 +345,9 @@ test("theme toggle flips the dark class and remembers it", async () => {
   expect(localStorage.getItem("outrider.theme")).toBe("dark")
 })
 
-test("storedTheme falls back to system when storage throws", () => {
+test("readTheme falls back to system when storage throws", () => {
   stubLocalStorageThrowing()
-  expect(storedTheme()).toBe("system")
+  expect(readTheme()).toBe("system")
 })
 ```
 
