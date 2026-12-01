@@ -1,0 +1,58 @@
+# Go
+*.exe
+*.test
+*.out
+coverage*
+/src/server/bin/
+
+# UI build output embedded by the server, kept apart from its placeholder
+src/server/internal/webui/dist/*
+!src/server/internal/webui/dist/.gitkeep
+
+# Node
+node_modules/
+src/web/dist/
+*.tsbuildinfo
+.vite/
+npm-debug.log*
+
+# Python
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.hypothesis/
+.venv/
+venv/
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.token
+
+# Local state and build output
+/data/
+_dist/
+_build/
+
+# Claude Code
+.claude/settings.local.json
+.claude/worktrees/
+.worktrees/
+.superpowers/
+
+# repowise index
+.repowise/
+
+# Editors and OS
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
