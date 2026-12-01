@@ -75,5 +75,18 @@ RUN . /tmp/tool-versions.env \
       "pytest==${PYTEST_VERSION}" \
       "hypothesis==${HYPOTHESIS_VERSION}"
 
+# The gate runs as the host's uid on Linux, which has no home and no passwd
+# entry. HOME and every cache move to fixed paths, world-writable and sticky,
+# that make.py mounts its named volumes on. A fresh named volume takes its mode
+# from the image directory it covers, so each must exist here with that mode.
+ENV HOME=/home/gate \
+    GOCACHE=/cache/go-build \
+    GOMODCACHE=/cache/go-mod \
+    GOLANGCI_LINT_CACHE=/cache/golangci-lint \
+    npm_config_cache=/cache/npm \
+    DOCKER_CONFIG=/home/gate/.docker
+RUN install -d -m 1777 "$HOME" "$GOCACHE" "$GOMODCACHE" "$GOLANGCI_LINT_CACHE" \
+      "$npm_config_cache" "$DOCKER_CONFIG"
+
 ENV OUTRIDER_IN_CONTAINER=1
 WORKDIR /workspace
