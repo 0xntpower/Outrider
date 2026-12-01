@@ -49,18 +49,21 @@ Rule numbers below are written as `HRW 3.2` in text and in commit messages.
 ## 2 The stack
 
 - **2.1 (M)** Solid 2, TypeScript in strict mode, Vite with `@solidjs/vite-plugin`,
-  Tailwind CSS v4. One SPA, in `src/web`. No CSS-in-JS (solid-styled-components and
-  the like), no second styling system.
+  Tailwind CSS v4. The DOM runtime is `@solidjs/web`, since Solid 2 has no
+  `solid-js/web`: `render` and the JSX types are imported from it, and `tsconfig.json`
+  sets it as `jsxImportSource`. One SPA, in `src/web`. No CSS-in-JS
+  (solid-styled-components and the like), no second styling system.
 - **2.2 (M)** The element layer is solid-ui (github.com/stefan-karger/solid-ui), the
   Solid port of shadcn/ui: parts built on UI SDK's headless primitives
   (`@ui-sdk/solid`) and styled with Tailwind, generated into the repository as source
   with `solidui-cli`, owned and edited like any other file. The parts live under
   `src/web/src/components/primitives/` with the port's lowercase file names.
   `components.json` points `ui` at that folder. If `solidui-cli` does not work, the
-  fallback is shadcn-solid, the Solid port of shadcn/ui on Kobalte. shadcn-solid
-  targets Solid 1, so falling back is a stack change recorded under 12.3. A component
-  library added as a runtime dependency for the elements (SUID, Hope UI and the like)
-  is banned.
+  implementer stops and asks the owner. Changing the element layer, to the owner's
+  named fallback (shadcn-solid, on Kobalte, which targets Solid 1) or to anything else,
+  and moving off Solid 2 are the owner's decisions, never a deviation recorded under
+  12.3. A component library added as a runtime dependency for the elements (SUID,
+  Hope UI and the like) is banned.
 - **2.3 (M)** A hand-rolled element (a button, badge, input, select, dialog, table,
   tabs, menu, drawer, alert, skeleton, tooltip) is banned when a generated part covers
   it. The application's own components under `src/web/src/components/ui/` compose
@@ -130,7 +133,7 @@ Rule numbers below are written as `HRW 3.2` in text and in commit messages.
   completeness. A dark theme that is a partial override, or a light theme that is
   the only tested one, does not meet this rule.
 - **4.2 (M)** The theme is the `.dark` class on the root element, declared to
-  Tailwind once as `@custom-variant dark (&:where(.dark, .dark *))`. Because every
+  Tailwind once as `@custom-variant dark (&:where(.dark, .dark *));`. Because every
   colour is a variable, components carry no `dark:` utilities of their own. A `dark:`
   utility in application code is a sign the token layer has a gap.
 - **4.3 (M)** The default follows the system preference. A three-way control,
