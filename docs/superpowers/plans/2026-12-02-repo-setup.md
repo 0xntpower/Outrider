@@ -322,7 +322,7 @@ The webui tests need the handler to take an `fs.FS`. Add `webui.HandlerFS(fsys f
   - Vite `build.outDir` is `../server/internal/webui/dist` with `emptyOutDir: true`, keeping `.gitkeep` (recreate it in a Vite plugin `closeBundle` hook, or copy it from `src/web/public/.gitkeep`).
   - `theme.ts`: `type Theme = "light" | "dark" | "system"`, `applyTheme(theme: Theme): void` (sets or removes `.dark` on `document.documentElement`), `readTheme(): Theme` (from `localStorage` key `outrider.theme`, default `"system"`, wrapped in try/catch), `setTheme(theme: Theme): void` (stores it, wrapped in try/catch, then calls `applyTheme`). Names follow HRW 11.4.
   - `api/health.ts`: `fetchHealth(): Promise<{ status: string, version: string }>`, used through TanStack Solid Query.
-  - The page: the Outrider mark and name, the running version from `/healthz`, a theme toggle (a primitives Button with an `@lucide/solid` icon), one line of copy saying scans arrive in a later version. HRW tokens, self-hosted fonts, light and dark.
+  - The page: the Outrider mark and name, the running version from `/healthz`, a three-way theme control (System, Light, Dark) built as the primitives RadioGroup per HRW 4.3 and 6.5, with `@lucide/solid` icons, one line of copy saying scans arrive in a later version. HRW tokens, self-hosted fonts, light and dark.
   - `web` target steps: `npm ci` (skipped when `package-lock.json` is unchanged since the last success, via a stamp file inside the `node_modules` volume), `npx tsc --noEmit`, `npx biome ci .`, `npx vitest run`, `npx vite build`, all with `cwd=src/web`.
   - `package.json` pins `@biomejs/biome` to `BIOME_VERSION` exactly, and `biome.json` sets `"semicolons": "asNeeded"`.
   - Stack per HRW section 2 as adapted in Task 2 (ruling R6): Solid 2 with `@solidjs/web`, `@solidjs/vite-plugin`, solid-ui 1.0 via `solidui-cli`, TanStack Solid Query 6, `@solidjs/router`, `@lucide/solid`, Tailwind v4, `@solidjs/testing-library` for Solid 2. Pin every version exactly.
@@ -338,9 +338,9 @@ test("shows the running version", async () => {
   expect(await screen.findByText("0.1.0")).toBeInTheDocument()
 })
 
-test("theme toggle flips the dark class and remembers it", async () => {
+test("choosing Dark sets the dark class and remembers it", async () => {
   render(() => <App />)
-  await userEvent.click(screen.getByRole("button", { name: /dark theme|light theme/i }))
+  await userEvent.click(screen.getByRole("radio", { name: "Dark" }))
   expect(document.documentElement.classList.contains("dark")).toBe(true)
   expect(localStorage.getItem("outrider.theme")).toBe("dark")
 })
