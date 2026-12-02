@@ -37,6 +37,7 @@ func TestIsPublic(t *testing.T) {
 		{"2001::/23", "2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff", "2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "2001:200::"},
 		{"2001:db8::/32", "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff", "2001:db7:ffff:ffff:ffff:ffff:ffff:ffff", "2001:db9::"},
 		{"2002::/16", "2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "2001:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "2003::"},
+		{"3fff::/20", "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff", "3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "3fff:1000::"},
 		{"fc00::/7", "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "", ""},
 		{"fe80::/10", "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "", ""},
 		{"fec0::/10", "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "", ""},
