@@ -1,0 +1,13 @@
+{
+    // The buildtools gate target: make.py and tools/make, the same paths
+    // gate/python.py hands mypy and ruff. The gate runs pyright with
+    // --project tools/make, and pyright resolves every path here against this
+    // file's directory, so the entries climb to the repo root. extraPaths
+    // puts the repo root on the import path for `from tools.make`.
+    // pythonVersion is the host floor, as in mypy.ini.
+    "typeCheckingMode": "strict",
+    "pythonVersion": "3.11",
+    "include": ["../../make.py", "."],
+    "extraPaths": ["../.."],
+    "exclude": ["**/__pycache__"]
+}

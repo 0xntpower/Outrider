@@ -1,0 +1,251 @@
+"""Pin enforcement: every consumer of tools/make/tool-versions.env must match it.
+
+Tools that cannot read an env file carry their pins inline: a Dockerfile's
+`ARG <KEY>_IMAGE=` defaults and literal FROM images, go.mod's go and toolchain
+lines, src/web's @biomejs/biome devDependency and biome.json's $schema URL.
+check_versions holds each to the manifest, and holds the manifest's GO_IMAGE
+and NODE_IMAGE tags to GO_VERSION and NODE_VERSION. It only reads files, so it costs
+well under a second wherever the gate runs. A consumer that does not exist yet
+is skipped: there is nothing to drift.
+
+Imported on the host through cli.py, so it stays on the standard library and
+Python 3.11.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from pathlib import Path
+from typing import TYPE_CHECKING, TypeGuard
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    # (path relative to the root, the file's text, the manifest) -> problems
+    Checker = Callable[[str, str, Mapping[str, str]], list[str]]
+
+MANIFEST = "tools/make/tool-versions.env"
+WEB_DIR = "src/web"
+
+# Never ours to pin: git internals, installed packages and build output.
+_PRUNED_DIRS = frozenset({".git", "node_modules", "_dist"})
+
+_GO_RE = re.compile(r"^go\s+(\S+)\s*$", re.MULTILINE)
+_TOOLCHAIN_RE = re.compile(r"^toolchain\s+(\S+)\s*$", re.MULTILINE)
+_SCHEMA_RE = re.compile(r'"\$schema"\s*:\s*"([^"]+)"')
+_IMAGE_SUFFIX = "_IMAGE"
+_FROM_ALIAS_WORDS = 3
+
+# (image key, version key, image repository): the image whose tag must start
+# with <repository>:<version>-, so a version bump cannot leave the image behind.
+_VERSIONED_IMAGES = (("GO_IMAGE", "GO_VERSION", "golang"), ("NODE_IMAGE", "NODE_VERSION", "node"))
+
+
+def load_tool_versions(root: Path) -> dict[str, str]:
+    """The manifest's KEY=VALUE pairs. Blank lines and # comments are skipped.
+    A missing or unreadable manifest gives an empty dict, which check_versions
+    reports."""
+    try:
+        raw = (root / MANIFEST).read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    versions: dict[str, str] = {}
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        versions[key.strip()] = value.strip()
+    return versions
+
+
+def check_versions(root: Path) -> list[str]:
+    """Every pin in the tree that differs from the manifest, one sentence each
+    naming the file, what it says and what the manifest says. Empty when every
+    pin matches."""
+    manifest = load_tool_versions(root)
+    if not manifest:
+        return [f"{MANIFEST} is missing or empty, and every pin is checked against it"]
+    problems = _check_image_versions(manifest)
+    for path, checker in _consumers(root):
+        rel = path.relative_to(root).as_posix()
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            problems.append(f"{rel} cannot be read: {exc}")
+            continue
+        problems.extend(checker(rel, text, manifest))
+    return problems
+
+
+def _check_image_versions(manifest: Mapping[str, str]) -> list[str]:
+    """Each _VERSIONED_IMAGES image's tag must start with <repository>:<version>-.
+    A pair with either key missing is left to the checks that need that key."""
+    problems: list[str] = []
+    for image_key, version_key, repository in _VERSIONED_IMAGES:
+        image = manifest.get(image_key)
+        version = manifest.get(version_key)
+        if image is None or version is None:
+            continue
+        want = f"{repository}:{version}-"
+        if not image.startswith(want):
+            problems.append(
+                f"{MANIFEST}: {image_key}={image}, but {version_key}={version} needs a {want} tag"
+            )
+    return problems
+
+
+def repo_files(root: Path) -> list[Path]:
+    """Every file in the tree a pin can sit in, directory by directory, each
+    sorted by name.
+
+    .git, node_modules and _dist are pruned. A directory holding its own .git
+    is a nested checkout (a worktree under .claude/worktrees, say), pinned by
+    its own branch, and is not entered.
+    """
+    found: list[Path] = []
+    top = os.fspath(root)
+    for dirpath, dirnames, filenames in os.walk(top):
+        if dirpath != top and (".git" in dirnames or ".git" in filenames):
+            dirnames.clear()
+            continue
+        dirnames[:] = sorted(d for d in dirnames if d not in _PRUNED_DIRS)
+        found.extend(Path(dirpath, name) for name in sorted(filenames))
+    return found
+
+
+def is_dockerfile(name: str) -> bool:
+    """A file name docker build reads as a Dockerfile."""
+    return name == "Dockerfile" or name.endswith(".Dockerfile")
+
+
+def _consumers(root: Path) -> list[tuple[Path, Checker]]:
+    """Every pin consumer that exists, with the check that applies to it.
+    go.mod files and Dockerfiles are found wherever repo_files finds them."""
+    found: list[tuple[Path, Checker]] = []
+    for path in repo_files(root):
+        if path.name == "go.mod":
+            found.append((path, _check_go_mod))
+        elif is_dockerfile(path.name):
+            found.append((path, _check_dockerfile))
+    web: tuple[tuple[str, Checker], ...] = (
+        ("package.json", _check_package_json),
+        ("biome.json", _check_biome_schema),
+    )
+    for name, checker in web:
+        path = root / WEB_DIR / name
+        if path.is_file():
+            found.append((path, checker))
+    return found
+
+
+def _check_go_mod(rel: str, text: str, manifest: Mapping[str, str]) -> list[str]:
+    """The go line must name GO_VERSION. A toolchain line is not required: one
+    equal to the go line is redundant, and Go 1.27 refuses to build until go
+    mod tidy removes it. One that is present must still name GO_VERSION, so it
+    cannot carry a stale version."""
+    want = manifest.get("GO_VERSION")
+    if not want:
+        return [f"{rel}: {MANIFEST} has no GO_VERSION to check it against"]
+    problems: list[str] = []
+    go = _GO_RE.search(text)
+    if go is None:
+        problems.append(f"{rel} has no go line, expected go {want} (GO_VERSION)")
+    elif go.group(1) != want:
+        problems.append(f"{rel} says go {go.group(1)}, expected go {want} (GO_VERSION)")
+    toolchain = _TOOLCHAIN_RE.search(text)
+    if toolchain is not None and toolchain.group(1) != f"go{want}":
+        problems.append(
+            f"{rel} says toolchain {toolchain.group(1)}, expected toolchain go{want} (GO_VERSION)"
+        )
+    return problems
+
+
+def _check_dockerfile(rel: str, text: str, manifest: Mapping[str, str]) -> list[str]:
+    """Each `ARG <KEY>_IMAGE=<default>` must equal the manifest's KEY, and each
+    literal FROM image must equal the manifest entry with the same repo:tag.
+    FROM ${VAR}, FROM <earlier stage> and FROM scratch name no image here."""
+    by_ref = {
+        value.partition("@")[0]: (key, value)
+        for key, value in manifest.items()
+        if key.endswith(_IMAGE_SUFFIX)
+    }
+    stages: set[str] = set()
+    problems: list[str] = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        words = line.split()
+        if not words:
+            continue
+        where = f"{rel}:{number}"
+        instruction = words[0].upper()
+        if instruction == "ARG" and len(words) > 1:
+            key, sep, value = words[1].partition("=")
+            if sep and key.endswith(_IMAGE_SUFFIX):
+                problems.extend(_check_arg_image(where, key, value, manifest))
+        elif instruction == "FROM":
+            args = [word for word in words[1:] if not word.startswith("--")]
+            if not args:
+                continue
+            image = args[0]
+            if "$" not in image and image.lower() not in stages | {"scratch"}:
+                problems.extend(_check_from_image(where, image, by_ref))
+            if len(args) >= _FROM_ALIAS_WORDS and args[1].upper() == "AS":
+                stages.add(args[2].lower())
+    return problems
+
+
+def _check_arg_image(where: str, key: str, value: str, manifest: Mapping[str, str]) -> list[str]:
+    want = manifest.get(key)
+    if want is None:
+        return [f"{where}: ARG {key} has no {key} entry in {MANIFEST} to pin it"]
+    if value != want:
+        return [f"{where}: ARG {key}={value}, but {MANIFEST} has {key}={want}"]
+    return []
+
+
+def _check_from_image(where: str, image: str, by_ref: Mapping[str, tuple[str, str]]) -> list[str]:
+    entry = by_ref.get(image.partition("@")[0])
+    if entry is None:
+        return [f"{where}: FROM {image} has no {_IMAGE_SUFFIX} entry in {MANIFEST} to pin it"]
+    key, want = entry
+    if image != want:
+        return [f"{where}: FROM {image}, but {MANIFEST} has {key}={want}"]
+    return []
+
+
+def _is_object(value: object) -> TypeGuard[dict[str, object]]:
+    """A decoded JSON object. Its keys are always strings."""
+    return isinstance(value, dict)
+
+
+def _check_package_json(rel: str, text: str, manifest: Mapping[str, str]) -> list[str]:
+    """devDependencies pins @biomejs/biome to exactly BIOME_VERSION."""
+    want = manifest.get("BIOME_VERSION")
+    if not want:
+        return [f"{rel}: {MANIFEST} has no BIOME_VERSION to check @biomejs/biome against"]
+    try:
+        data: object = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return [f"{rel} is not valid JSON: {exc}"]
+    deps = data.get("devDependencies") if _is_object(data) else None
+    found = deps.get("@biomejs/biome") if _is_object(deps) else None
+    if found is None:
+        return [f"{rel}: devDependencies has no @biomejs/biome, expected {want} (BIOME_VERSION)"]
+    if found != want:
+        return [f"{rel}: @biomejs/biome is {found}, expected exactly {want} (BIOME_VERSION)"]
+    return []
+
+
+def _check_biome_schema(rel: str, text: str, manifest: Mapping[str, str]) -> list[str]:
+    """The $schema URL names BIOME_VERSION as a path segment."""
+    want = manifest.get("BIOME_VERSION")
+    if not want:
+        return [f"{rel}: {MANIFEST} has no BIOME_VERSION to check $schema against"]
+    match = _SCHEMA_RE.search(text)
+    if match is None:
+        return [f"{rel} has no $schema URL, expected one naming /{want}/ (BIOME_VERSION)"]
+    if f"/{want}/" not in match.group(1):
+        return [f"{rel}: $schema is {match.group(1)}, expected one naming /{want}/ (BIOME_VERSION)"]
+    return []

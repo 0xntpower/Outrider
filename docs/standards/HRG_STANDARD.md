@@ -2,11 +2,11 @@
 
 ## What This Is
 
-A set of rules for writing Go that runs unattended, holds state, moves money, or sits on a security boundary — orchestrators, daemons, schedulers, agents, API servers, anything where a bug at 3am corrupts state or leaks money faster than anyone can react. It is the Go member of the same family as HRP (Python) and HRC (C++): same severity model, same "can't fail silently" philosophy, same insistence that the *why* lives next to the code.
+A set of rules for writing Go that runs unattended, holds state, moves money, or sits on a security boundary — orchestrators, daemons, schedulers, agents, API servers, anything where a bug at 3am corrupts state or leaks money faster than anyone can respond. It is the Go member of the same family as HRP (Python), HRA (architecture) and HRW (web UI): same severity model, same "can't fail silently" philosophy, same insistence that the *why* lives next to the code.
 
 Assumes Go 1.22+. Enforced by `gofmt`/`gofumpt`, `go vet`, `golangci-lint` (38+ linters), `go test -race`, `govulncheck`, `nilaway`, and code review.
 
-**HRG layers on top of the idiom, it does not replace it.** Go already settles — mechanically, via `gofmt` and `go vet` — the formatting, brace, and import debates that HRP and HRC spend whole sections on. Do not re-fight them. Treat [Effective Go](https://go.dev/doc/effective_go), [Go Code Review Comments](https://go.dev/wiki/CodeReviewComments), and the [Google Go Style Guide](https://google.github.io/styleguide/go/) as the baseline for *readability and idiom*. HRG adds the layer none of them cover: *reliability, state integrity, and concurrency safety under failure*. Where HRG is silent, the baseline wins. Where HRG speaks, it is because production taught it to.
+**HRG layers on top of the idiom, it does not replace it.** Go already settles — mechanically, via `gofmt` and `go vet` — the formatting, brace, and import debates that other languages' standards spend whole sections on. Do not re-fight them. Treat [Effective Go](https://go.dev/doc/effective_go), [Go Code Review Comments](https://go.dev/wiki/CodeReviewComments), and the [Google Go Style Guide](https://google.github.io/styleguide/go/) as the baseline for *readability and idiom*. HRG adds the layer none of them cover: *reliability, state integrity, and concurrency safety under failure*. Where HRG is silent, the baseline wins. Where HRG speaks, it is because production taught it to.
 
 ### Severity
 

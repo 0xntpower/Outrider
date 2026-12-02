@@ -1,0 +1,218 @@
+---
+description: Move each bundled scanner to its newest release that fits its channel rule, prove it against its contract tests, and ship it as a release. Stops at step 3 while scanners.toml has no entries.
+---
+
+# Scanner upgrade
+
+Keep every scanner Outrider bundles on its newest supported release, proven
+compatible, and ship that as a release. Only this command moves a pin in
+`deploy/scanners/scanners.toml`, so a scanner never moves outside its contract
+tests.
+
+## What it relies on
+
+- **`deploy/scanners/scanners.toml`**, one `[[scanner]]` table per scanner:
+  `name`, `image` (the upstream image as `repo:tag`), `releases`
+  (`"github:<owner>/<repo>"` or `"registry"`), `channel`, `version` and
+  `digest`. The comment at the top of the file defines each field.
+- **The channel rule:** `lts` when the project publishes an LTS line, and then
+  the newest release on that line. Otherwise `stable`: the newest stable
+  release, never a pre-release, nightly or weekly build. Most scanners publish
+  no LTS line, so for most of them the `stable` rule decides.
+- **Per scanner, added along with it:** a parser unit-tested against recorded
+  output fixtures, and a live contract test, `python make.py scanners test
+  <name>`, that runs the scanner image against a deliberately vulnerable target
+  from a compose test profile and checks the normalized findings against
+  expectations. `make.py scanners test` arrives with the first scanner. Until
+  then the manifest has no entries, and this command stops at Step 3.
+
+## Step 1: branch off the latest dev in a worktree
+
+```bash
+git fetch origin --prune
+git worktree add -b chore/scanner-upgrade .claude/worktrees/scanners origin/dev
+cd .claude/worktrees/scanners
+```
+
+Everything below runs inside that worktree.
+
+## Step 2: look up each entry's newest release
+
+List the entries:
+
+```bash
+python3 - <<'PY'
+import tomllib
+with open("deploy/scanners/scanners.toml", "rb") as f:
+    scanners = tomllib.load(f).get("scanner", [])
+for s in scanners:
+    print(s["name"], s["image"], s["releases"], s["channel"], s["version"], s["digest"])
+if not scanners:
+    print("no scanner is bundled yet")
+PY
+```
+
+If it prints `no scanner is bundled yet`, there is nothing to look up. Go to
+Step 3.
+
+For each entry, find the newest release that fits its channel rule, from the
+upstream source its `releases` field names. Never assume a version.
+
+- **`github:<owner>/<repo>`:**
+
+  ```bash
+  gh api 'repos/<owner>/<repo>/releases?per_page=100' --paginate \
+    --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name'
+  ```
+
+  Take the highest tag that is a plain version number. A tag that names a
+  nightly, weekly or dated build is never a candidate, even when GitHub does
+  not mark it a pre-release. For `lts`, take the highest release on the LTS
+  line the project's own documentation names.
+- **`registry`:** list the image's tags through its registry's API, for
+  example on Docker Hub:
+
+  ```bash
+  curl -s 'https://hub.docker.com/v2/repositories/<namespace>/<repo>/tags?page_size=100'
+  ```
+
+  The same channel rule applies: a plain version tag, never `latest`,
+  `nightly`, `weekly` or a dated tag.
+
+## Step 3: stop when nothing is newer
+
+If no entry has a newer release, or the manifest has no entries, report it
+with each scanner's pinned and newest version. Remove the worktree and branch
+from the main checkout (`git worktree remove .claude/worktrees/scanners`, then
+`git branch -D chore/scanner-upgrade`), and stop.
+
+## Step 4: read the upstream changelog
+
+For each newer release, read the upstream changelog for every release from the
+pinned version to the new one. Look for changes to CLI flags, output format
+and API, since those are what the parser and the contract test depend on. For
+a GitHub source:
+
+```bash
+gh release view <tag> --repo <owner>/<repo>
+```
+
+Note each change that touches how Outrider runs the scanner or reads its
+output.
+
+## Step 5: move the pin and prove it
+
+For each scanner that moves:
+
+1. Change `version` in its `scanners.toml` entry, and the tag in `image` when
+   the version is part of it. Resolve the new digest from the registry, never
+   by hand:
+
+   ```bash
+   docker buildx imagetools inspect <repo>:<tag> --format '{{json .Manifest}}'
+   ```
+
+   Its `digest` field is the index digest. Put it in `digest`, and move every
+   other file that names the old reference with it:
+
+   ```bash
+   grep -rn '<old digest>' deploy tools
+   ```
+
+2. Rebuild the images:
+
+   ```bash
+   python make.py images --version "$(cat VERSION)"
+   ```
+
+3. Run the parser's fixture tests and the live contract test:
+
+   ```bash
+   python make.py test all
+   python make.py scanners test <name>
+   ```
+
+4. Fix any breakage at its root: a changed flag, a new output field, a renamed
+   finding. Re-record the fixtures from the new version, and explain every
+   change to an expectation in the commit message. An expectation never
+   changes only to make a test pass.
+
+## Step 6: run the full gate
+
+```bash
+python make.py check all
+```
+
+## Step 7: raise VERSION and write the release notes
+
+Raise `VERSION`: the patch when users would see no change in behavior, the
+minor when they would. Add its `## X.Y.Z` section to `CHANGELOG.md`, listing
+each scanner's old and new version. If `compose.yaml` changed, the section
+says so first, with the step to fetch the new file. Then:
+
+```bash
+python make.py release-check
+```
+
+## Step 8: merge into dev, then release
+
+1. Commit, push the branch and open a pull request into `dev`. Write its body
+   with the `avoid-ai-writing` skill. No self-credits, co-author trailers or
+   generated-by lines in the commit or the body.
+
+   ```bash
+   git push -u origin chore/scanner-upgrade
+   gh pr create --repo 0xntpower/Outrider --base dev --title '<subject>' --body-file <path>
+   ```
+
+   CI does not run on pull requests into `dev`, so the gate in Step 6 covers
+   this one. Just before merging, fetch and confirm the branch is not behind
+   `dev`. If it is, merge `dev` in and run Step 6 again. Then merge:
+
+   ```bash
+   gh pr merge <number> --repo 0xntpower/Outrider --merge --delete-branch
+   ```
+
+2. Run the check in Step 9. Then open the release pull request from `dev`
+   into `main` and wait for CI, which runs `make.py check all` and
+   `make.py release-check` on it:
+
+   ```bash
+   gh pr create --repo 0xntpower/Outrider --base main --head dev --title 'Release <version>' --body-file <path>
+   gh pr checks <number> --repo 0xntpower/Outrider --watch
+   ```
+
+   Once CI passes, merge with a merge commit, so `dev`'s released head stays
+   in `main`'s history and the next release's merge has `dev`'s tree:
+
+   ```bash
+   gh pr merge <number> --repo 0xntpower/Outrider --merge
+   ```
+
+3. Watch the release workflow until the images and the GitHub Release exist:
+
+   ```bash
+   gh run list --repo 0xntpower/Outrider --workflow release.yml --branch main --limit 1
+   gh run watch <run-id> --repo 0xntpower/Outrider --exit-status
+   gh release view v<version> --repo 0xntpower/Outrider
+   ```
+
+   The workflow pushes images only after smoke passed, so a green run means
+   `<version>` and `latest` are on GHCR.
+
+## Step 9: stop for other unreleased work on dev
+
+Before the release pull request, list what `dev` holds beyond `main`:
+
+```bash
+git fetch origin
+git log --oneline origin/main..origin/dev
+```
+
+If anything there is not this scanner upgrade, stop before the release pull
+request and ask the owner, because that work would ship with it.
+
+Report the versions moved, the gate and contract test results and the release
+URL, or where you stopped and why.
+
+$ARGUMENTS

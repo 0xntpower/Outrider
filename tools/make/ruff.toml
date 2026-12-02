@@ -1,0 +1,48 @@
+# The buildtools gate's ruff config (HRP 13.2), for make.py and tools/make.
+# The gate passes it with --config, so its relative paths resolve against the
+# repo root, the gate's working directory.
+cache-dir = "_dist/.cache/ruff"
+target-version = "py311"
+line-length = 100
+
+[lint]
+# The rule families of HRP 13.2. T20 is left out: print() is this tool's
+# output channel.
+select = [
+    "E", "W",    # pycodestyle
+    "F",         # pyflakes
+    "I",         # isort
+    "N",         # pep8-naming
+    "UP",        # pyupgrade
+    "B",         # flake8-bugbear
+    "A",         # flake8-builtins
+    "C4",        # flake8-comprehensions
+    "SIM",       # flake8-simplify
+    "TC",        # flake8-type-checking
+    "RUF",       # ruff-specific
+    "S",         # bandit (via ruff)
+    "PT",        # flake8-pytest-style
+    "RET",       # flake8-return
+    "ARG",       # flake8-unused-arguments
+    "ERA",       # eradicate
+    "PL",        # pylint subset
+    "PERF",      # perflint
+    "FURB",      # refurb
+    "LOG",       # flake8-logging
+    "ASYNC",     # flake8-async
+    "DTZ",       # flake8-datetimez
+    "EM",        # flake8-errmsg
+    "G",         # flake8-logging-format
+    "ISC",       # flake8-implicit-str-concat
+    "PIE",       # flake8-pie
+    "TRY",       # tryceratops
+]
+
+[lint.per-file-ignores]
+# The build CLI's whole job is running developer-controlled tools (docker, go,
+# npm, the linters) with a fixed argv, which bandit's untrusted-input
+# subprocess findings do not model.
+"make.py" = ["S603", "S607"]
+"tools/make/**" = ["S603", "S607"]
+# pytest's assertions are plain assert statements (HRP 13.2).
+"tools/make/tests/**" = ["S101"]

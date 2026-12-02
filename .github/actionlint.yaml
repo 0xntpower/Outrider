@@ -1,0 +1,4 @@
+self-hosted-runner:
+  # The Outrider runner on Beast, which every workflow runs on.
+  labels:
+    - beast-outrider
