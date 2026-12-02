@@ -83,7 +83,7 @@ Every command except `clean` re-executes inside `outrider-build:local`, built fr
 
 ### What the gate holds you to
 
-The gate is the same on a workstation and in CI: same container, same pinned tools, same steps. Every step blocks. A failing step does not stop the run, so one run shows every problem. A target whose sources do not exist yet is skipped and named in the summary, which then never reads `ALL CHECKS PASSED`.
+The gate is the same on a workstation and in CI: same container, same pinned tools, same steps. Every step blocks. A failing step does not stop the run, so one run shows every problem. A target whose `go.mod` or `package.json` is missing fails on a single step that names the file.
 
 - `tools/make/tool-versions.env` pins Go, Node, biome, every base image (as `repo:tag@sha256:<index digest>`) and every gate tool the build image installs. The web tools come from `src/web/package-lock.json`. `make.py pins`, the first step of every `check`, fails when a consumer drifts from it: the `go` line in `src/server/go.mod`, each Dockerfile's `ARG <KEY>_IMAGE=` default and literal `FROM` image, and the `@biomejs/biome` version in `src/web/package.json` with the `$schema` URL in `biome.json`. It also fails when the manifest's `GO_IMAGE` tag does not start with `golang:<GO_VERSION>-` or its `NODE_IMAGE` tag with `node:<NODE_VERSION>-`.
 - `src/server/go.mod` carries only the `go` line, equal to `GO_VERSION`. Go treats a `toolchain` line equal to the `go` line as redundant, so do not add one.

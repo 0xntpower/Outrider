@@ -26,27 +26,19 @@ def configure_target(p: argparse.ArgumentParser) -> None:
 
 def _run_gate(root: Path, name: str, phase: Phase | None, noun: str) -> int:
     """Run phase (every phase when None) of every target name stands for, in
-    gate order.
-
-    A target whose sources do not exist yet is skipped and named in the
-    verdict, which then never reads ALL <noun> PASSED.
-    """
+    gate order."""
     selected = targets.resolve(name)
     if selected is None:
         output.error(f"unknown target '{name}'", f"targets: {_TARGET_NAMES}")
         return 2
     output.header(f"Outrider {noun.title()}: {name}")
     start = time.monotonic()
-    failed: list[str] = []
-    skipped: list[str] = []
-    for target in selected:
-        reason = gate.skip_reason(root, target)
-        if reason is not None:
-            engine.print_skipped(target, reason)
-            skipped.append(f"{target.name} ({reason})")
-        elif not engine.run_target(target, gate.steps_for(root, target, phase)):
-            failed.append(target.name)
-    engine.print_summary(noun, failed, skipped, time.monotonic() - start)
+    failed = [
+        target.name
+        for target in selected
+        if not engine.run_target(target, gate.steps_for(root, target, phase))
+    ]
+    engine.print_summary(noun, failed, time.monotonic() - start)
     return 1 if failed else 0
 
 
