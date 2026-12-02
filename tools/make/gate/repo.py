@@ -18,7 +18,6 @@ from ..results import TaskResult
 if TYPE_CHECKING:
     from .engine import Phase, Step
 
-WORKFLOWS = ".github/workflows"
 DEPLOY = "deploy"
 
 # Each is a second or two. A step still going after this is hung.
@@ -30,15 +29,10 @@ _HADOLINT = ["hadolint", "--no-color", "--failure-threshold", "style"]
 
 
 def steps(root: Path) -> list[tuple[Phase, Step]]:
-    """pins, actionlint, hadolint and compose config, all lint. actionlint is
-    left out while there is no .github/workflows: it has nothing to check, and
-    run without one it fails looking for it."""
-    workflows: list[tuple[Phase, Step]] = (
-        [("lint", ("actionlint", lambda: actionlint(root)))] if (root / WORKFLOWS).is_dir() else []
-    )
+    """pins, actionlint, hadolint and compose config, all lint."""
     return [
         ("lint", ("pins", lambda: pins(root))),
-        *workflows,
+        ("lint", ("actionlint", lambda: actionlint(root))),
         ("lint", ("hadolint", lambda: hadolint(root))),
         ("lint", ("compose config", lambda: compose_config(root))),
     ]

@@ -83,8 +83,8 @@ def test_steps_for_buildtools_by_phase() -> None:
 
 
 def test_steps_for_repo_runs_pins_first_then_the_tree_checks(tmp_path: Path) -> None:
-    assert labels(gate.steps_for(tmp_path, REPO)) == ["pins", "hadolint", "compose config"]
-    (tmp_path / ".github" / "workflows").mkdir(parents=True)
+    # actionlint runs with or without .github/workflows: a tree that lost its
+    # workflows fails the gate rather than dropping the step.
     assert labels(gate.steps_for(tmp_path, REPO)) == [
         "pins",
         "actionlint",

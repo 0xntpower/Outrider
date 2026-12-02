@@ -1,0 +1,131 @@
+name: Release
+
+# Every push to main is a release. A private repo on GitHub Free has no branch
+# protection, so the guard below is what keeps main to what the gate passed.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  packages: write
+  pull-requests: read
+  checks: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    name: release
+    runs-on: [self-hosted, beast-outrider]
+    timeout-minutes: 45
+    env:
+      # make.py labels every container it starts with the run, so the last
+      # step can remove what a cancelled run leaves behind.
+      OUTRIDER_CI_RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+      OUTRIDER_BUILD_CGROUP_PARENT: /ci
+    steps:
+      # Every tag, or release-check sees none and passes a re-run of a
+      # published version. The credentials stay for the guard's fetch.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      # Ship this commit only when it is the merge of one pull request from
+      # dev, whose head passed the gate and has exactly this commit's tree.
+      - name: Guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+
+          found="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '
+            [.[] | select(
+              .merged_at != null
+              and .merge_commit_sha == env.GITHUB_SHA
+              and .base.ref == "main"
+              and .head.ref == "dev"
+              and .head.repo.full_name == env.GITHUB_REPOSITORY
+            )]
+            | "\(length) \(.[0].head.sha // "")"')" \
+            || fail "cannot list the pull requests of $GITHUB_SHA"
+          read -r count head_sha <<<"$found"
+          [ "$count" = 1 ] \
+            || fail "$GITHUB_SHA is the merge of $count pull requests from dev into main, not one"
+
+          gate="$(gh api "repos/$GITHUB_REPOSITORY/commits/$head_sha/check-runs?check_name=gate&per_page=100" --jq '
+            [.check_runs[] | select(.app.slug == "github-actions")]
+            | max_by(.started_at)
+            | if . == null then "missing" else .conclusion // .status end')" \
+            || fail "cannot read the check runs of dev's head $head_sha"
+          [ "$gate" = success ] \
+            || fail "the gate on dev's head $head_sha is $gate, not success"
+
+          git fetch --no-tags --quiet origin "$head_sha" \
+            || fail "cannot fetch dev's head $head_sha"
+          sha_tree="$(git rev-parse --verify "$GITHUB_SHA^{tree}")" \
+            || fail "cannot read the tree of $GITHUB_SHA"
+          head_tree="$(git rev-parse --verify "$head_sha^{tree}")" \
+            || fail "cannot read the tree of dev's head $head_sha"
+          [ "$sha_tree" = "$head_tree" ] \
+            || fail "the tree of $GITHUB_SHA is not the tree of dev's head $head_sha, which the gate passed"
+
+          python3 make.py release-check \
+            || fail "VERSION cannot be released, make.py release-check says why above"
+
+      - name: make.py images
+        run: python3 make.py images --version "$(cat VERSION)" --commit "$GITHUB_SHA"
+
+      - name: make.py smoke
+        run: python3 make.py smoke --version "$(cat VERSION)"
+
+      # Login, latest and push are plain docker on the runner: make.py's
+      # container keeps its own docker config and cannot see this login.
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      # latest moves only here, after smoke passed on the version tag.
+      # tools/make/tests/test_workflows.py fails when an image in
+      # images.IMAGES is missing below.
+      - name: Push the images
+        run: |
+          version="$(cat VERSION)"
+          docker tag "ghcr.io/0xntpower/outrider:$version" "ghcr.io/0xntpower/outrider:latest"
+          docker push "ghcr.io/0xntpower/outrider:$version"
+          docker push "ghcr.io/0xntpower/outrider:latest"
+
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io
+
+      # gh creates the tag v<VERSION> at this commit along with the release.
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(cat VERSION)"
+          notes="$RUNNER_TEMP/release-notes.md"
+          python3 make.py release-notes >"$notes"
+          gh release create "v$version" compose.yaml .env.example \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "v$version" \
+            --notes-file "$notes"
+
+      - name: Remove the run's containers
+        if: always()
+        run: |
+          docker ps --all --quiet --filter "label=outrider-ci-run=$OUTRIDER_CI_RUN" \
+            | xargs --no-run-if-empty docker rm --force
