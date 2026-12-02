@@ -2,9 +2,12 @@ package egress_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -72,6 +75,56 @@ func TestReadRefusalsLines(t *testing.T) {
 	_, err := egress.ReadRefusals(dir, 7)
 	if err == nil || !strings.Contains(err.Error(), "7.jsonl") {
 		t.Fatalf("ReadRefusals of a broken line = %v, want an error naming 7.jsonl", err)
+	}
+}
+
+// egress could fill its log with small lines that decode, so the server
+// reads at most 10000 refusals from one scan's log and errors past that.
+func TestReadRefusalsCapsTheRecords(t *testing.T) {
+	line, err := json.Marshal(refusalAt(7, "cdn.example.net", egress.ReasonOutOfScope, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	line = append(line, '\n')
+	dir := t.TempDir()
+	write := func(n int) {
+		if err := os.WriteFile(filepath.Join(dir, "7.jsonl"), bytes.Repeat(line, n), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write(10000)
+	got, err := egress.ReadRefusals(dir, 7)
+	if err != nil || len(got) != 10000 {
+		t.Fatalf("a log of exactly 10000 refusals = %d records, %v", len(got), err)
+	}
+	write(10001)
+	_, err = egress.ReadRefusals(dir, 7)
+	if err == nil || !strings.Contains(err.Error(), "7.jsonl") || !strings.Contains(err.Error(), strconv.Itoa(10000)) {
+		t.Fatalf("a log of 10001 refusals = %v, want an error naming 7.jsonl and 10000", err)
+	}
+}
+
+// A log of nothing but newlines is the most lines a capped file holds. The
+// read must not size anything by that count: 16 MiB of newlines once asked
+// for over 1 GiB of records before the first line failed to decode.
+func TestReadRefusalsOfNewlinesStaysSmall(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "7.jsonl"), bytes.Repeat([]byte("\n"), 16<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := egress.ReadRefusals(dir, 7)
+	runtime.ReadMemStats(&after)
+	if err == nil {
+		t.Fatal("a log of empty lines was read without an error")
+	}
+	// Reading the file itself takes some multiple of its 16 MiB.
+	allocated := after.TotalAlloc - before.TotalAlloc
+	t.Logf("allocated %d MiB", allocated>>20)
+	if allocated > 256<<20 {
+		t.Fatalf("reading 16 MiB of newlines allocated %d MiB", allocated>>20)
 	}
 }
 
