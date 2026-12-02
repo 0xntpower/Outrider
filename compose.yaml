@@ -1,0 +1,43 @@
+# Outrider, a self-hosted web security scanning orchestrator.
+#
+# Run `docker compose up -d` beside this file, then open http://127.0.0.1:8730.
+# Every setting has a default here. To change one, copy .env.example to .env
+# beside this file and edit it.
+
+name: outrider
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  outrider:
+    image: ghcr.io/0xntpower/outrider:${OUTRIDER_VERSION:-latest}
+    container_name: outrider
+    restart: unless-stopped
+    ports:
+      - "${OUTRIDER_BIND:-127.0.0.1}:${OUTRIDER_PORT:-8730}:8730"
+    volumes:
+      - "${OUTRIDER_DATA:-./data}:/data"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    mem_limit: 512m
+    memswap_limit: -1
+    # Above the server's 15 s drain, so a stop never cuts a request short.
+    stop_grace_period: 20s
+    healthcheck:
+      test: ["CMD", "/outrider", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *logging
+    labels:
+      net.unraid.docker.icon: https://raw.githubusercontent.com/0xntpower/Outrider/main/assets/outrider-512.png

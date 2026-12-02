@@ -10,9 +10,15 @@
 _dist
 _build
 data
-.env
-.env.*
-!.env.example
+# A local UI build. The image embeds the one its own web stage makes.
+src/server/internal/webui/dist/*
+!src/server/internal/webui/dist/.gitkeep
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+**/*.key
+**/*.token
 .claude
 .superpowers
 .repowise

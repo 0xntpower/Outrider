@@ -2,7 +2,9 @@
 *.exe
 *.test
 *.out
-coverage*
+coverage.out
+coverage.html
+/src/web/coverage/
 /src/server/bin/
 
 # UI build output embedded by the server, kept apart from its placeholder
