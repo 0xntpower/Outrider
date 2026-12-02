@@ -44,10 +44,14 @@ var ErrPending = errors.New("a job is already pending")
 // a job's results.
 //
 // Every file is written to a temporary name in the directory and renamed into
-// place, so a reader never sees half of one. No operation follows a symbolic
-// link out of the directory: the scanner side runs third-party code against
-// hostile sites, and a link it planted would otherwise turn a server read or
-// write into one of a file the scanner cannot reach.
+// place, so a reader never sees half of one.
+//
+// The scanner side runs third-party code against hostile sites and can plant
+// anything in the directory. No operation follows a symbolic link out of it,
+// which would turn a server read or write into one of a file the scanner
+// cannot reach. Every file is opened without waiting and refused unless it is
+// a regular file, since the open of a planted FIFO would otherwise block
+// forever.
 //
 // Safe for one writer per file: the server writes job.json and cancel, the
 // runner the rest. File operations take no context, since the os package
@@ -110,7 +114,7 @@ func (d Dir) Findings() ([]finding.Finding, error) {
 // Cancel asks the runner to stop the job. Calling it again changes nothing.
 func (d Dir) Cancel() error {
 	return d.in(func(r *os.Root) error {
-		return r.WriteFile(CancelFile, nil, 0o600)
+		return writeFile(r, CancelFile, nil)
 	})
 }
 
@@ -198,7 +202,7 @@ func (d Dir) in(fn func(*os.Root) error) error {
 // false when the file does not exist.
 func read[T any](d Dir, name string, limit int64) (v T, ok bool, err error) {
 	err = d.in(func(r *os.Root) error {
-		f, err := r.Open(name)
+		f, err := openRegular(r, name, os.O_RDONLY)
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
@@ -222,17 +226,46 @@ func read[T any](d Dir, name string, limit int64) (v T, ok bool, err error) {
 	return v, ok, err
 }
 
-// writeJSON writes v to the named file through a temporary file and a rename.
+// writeJSON writes v to the named file as writeFile does.
 func writeJSON(r *os.Root, name string, v any) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("encode %s: %w", name, err)
 	}
+	return writeFile(r, name, b)
+}
+
+// writeFile writes b to the named file through a temporary file and a rename,
+// which replaces whatever the name held, a planted FIFO included.
+func writeFile(r *os.Root, name string, b []byte) error {
 	// One writer per file, so a fixed temporary name cannot collide. A write
 	// that fails leaves it for the next write or Clear to replace.
 	tmp := name + ".tmp"
-	if err := r.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := openRegular(r, tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	if err != nil {
 		return err
 	}
+	_, werr := f.Write(b)
+	if err := errors.Join(werr, f.Close()); err != nil {
+		return fmt.Errorf("write %s: %w", tmp, err)
+	}
 	return r.Rename(tmp, name)
+}
+
+// openRegular opens the named file with flag and refuses it unless it is a
+// regular file. Without nonblock, opening a FIFO waits for its other end,
+// forever if the scanner side planted it.
+func openRegular(r *os.Root, name string, flag int) (*os.File, error) {
+	f, err := r.OpenFile(name, flag|nonblock, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err == nil && !fi.Mode().IsRegular() {
+		err = fmt.Errorf("%s is not a regular file", name)
+	}
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	return f, nil
 }
