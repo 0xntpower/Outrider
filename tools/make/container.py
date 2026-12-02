@@ -55,11 +55,11 @@ WORKSPACE = "/workspace"
 DOCKER_SOCKET = "/var/run/docker.sock"
 GIT_COMMON_MOUNT = "/gitcommon"
 
-# The named volumes every run mounts, as (base name, container path). The
-# paths are the image's GOMODCACHE, GOCACHE, GOLANGCI_LINT_CACHE and
-# npm_config_cache (deploy/build/Dockerfile), and must stay equal to them. One
-# list, read by exec_in_container and by `make.py clean`. Each volume is named
-# per uid by volume_name.
+# The cache volumes every run mounts, as (base name, container path), shared
+# by every checkout of one user. The paths are the image's GOMODCACHE, GOCACHE,
+# GOLANGCI_LINT_CACHE and npm_config_cache (deploy/build/Dockerfile), and must
+# stay equal to them. One list, read by exec_in_container and by `make.py
+# clean`. Each volume is named per uid by volume_name.
 CACHE_VOLUMES: tuple[tuple[str, str], ...] = (
     ("outrider-go-mod", "/cache/go-mod"),
     ("outrider-go-build", "/cache/go-build"),
@@ -67,12 +67,17 @@ CACHE_VOLUMES: tuple[tuple[str, str], ...] = (
     # volume every lint run is a cold one.
     ("outrider-golangci-lint", "/cache/golangci-lint"),
     ("outrider-npm", "/cache/npm"),
-    # node_modules is never shared with a host install: npm resolves
-    # platform-specific packages (biome's native binary among them), so a tree
-    # installed on Windows breaks the Linux gate. The volume also takes npm ci
-    # off the slow bind mount.
-    ("outrider-web-node-modules", f"{WORKSPACE}/src/web/node_modules"),
 )
+
+# src/web/node_modules lives in a volume too, never in a host install: npm
+# resolves platform-specific packages (biome's native binary among them), so a
+# tree installed on Windows breaks the Linux gate, and the volume takes npm ci
+# off the slow bind mount. Unlike the caches it is one volume per checkout,
+# named by node_modules_volume: npm ci empties the tree before it installs, so
+# a shared one would vanish under another worktree's running gate.
+NODE_MODULES_VOLUME = "outrider-web-node-modules"
+NODE_MODULES_PATH = f"{WORKSPACE}/src/web/node_modules"
+_CHECKOUT_ID_HEX = 12
 
 # The proxy variables the fetching steps read, in both cases because the tools
 # disagree on which they honour. The container inherits no environment, so on a
@@ -154,11 +159,35 @@ def volume_name(base: str, user: HostUser | None) -> str:
     return f"{base}-{user.uid}"
 
 
-def volume_args(user: HostUser | None) -> list[str]:
-    """The -v pairs for every cache volume, named for user."""
-    return [
-        arg for base, path in CACHE_VOLUMES for arg in ("-v", f"{volume_name(base, user)}:{path}")
-    ]
+def node_modules_volume(user: HostUser | None, repo_root: PurePath) -> str:
+    """The node_modules volume of the checkout at repo_root, run as user:
+    volume_name's name with the first hex digits of a sha256 of repo_root as
+    the host spells it. A linked worktree has its own root, so its own volume.
+    """
+    checkout = hashlib.sha256(str(repo_root).encode()).hexdigest()[:_CHECKOUT_ID_HEX]
+    return f"{volume_name(NODE_MODULES_VOLUME, user)}-{checkout}"
+
+
+def is_node_modules_volume(name: str, user: HostUser | None) -> bool:
+    """Whether name is a node_modules volume of user's, for any checkout, or
+    the single shared one runs mounted before there was one per checkout."""
+    shared = volume_name(NODE_MODULES_VOLUME, user)
+    if name == shared:
+        return True
+    checkout = name.removeprefix(f"{shared}-")
+    return (
+        checkout != name
+        and len(checkout) == _CHECKOUT_ID_HEX
+        and all(c in "0123456789abcdef" for c in checkout)
+    )
+
+
+def volume_args(user: HostUser | None, repo_root: PurePath) -> list[str]:
+    """The -v pairs for every cache volume, named for user, and for the
+    node_modules volume of the checkout at repo_root."""
+    mounts = [(volume_name(base, user), path) for base, path in CACHE_VOLUMES]
+    mounts.append((node_modules_volume(user, repo_root), NODE_MODULES_PATH))
+    return [arg for name, path in mounts for arg in ("-v", f"{name}:{path}")]
 
 
 def git_mount_args(common: PurePath, private: PurePath) -> list[str]:
@@ -229,7 +258,7 @@ def docker_run_args(
         f"{repo_root}:{WORKSPACE}",
         "-v",
         f"{DOCKER_SOCKET}:{DOCKER_SOCKET}",
-        *volume_args(user),
+        *volume_args(user, repo_root),
         "-e",
         f"{IN_CONTAINER_VAR}=1",
         # No .pyc files on the bind mount: a killed run leaves truncated ones
@@ -330,50 +359,48 @@ def ensure_build_image(repo_root: Path) -> bool:
     return True
 
 
-def _open_workspace_volumes(user: HostUser | None) -> bool:
-    """Make each new cache volume under /workspace writable by a non-root run.
+def _open_workspace_volumes(user: HostUser | None, repo_root: PurePath) -> bool:
+    """Make a new node_modules volume writable by a non-root run.
 
     A fresh named volume takes the mode of the image directory it covers,
     which is how the caches get 1777. The image has nothing under the bind
-    mount, so a volume there starts as root's 0755 and npm, running as the
-    host's uid, cannot write it. Root opens it once, when it is created.
+    mount, so node_modules, the one volume there, starts as root's 0755 and
+    npm, running as the host's uid, cannot write it. Root opens it once, when
+    it is created.
     """
     if user is None or user.uid == 0:
         return True
-    for base, path in CACHE_VOLUMES:
-        if not path.startswith(f"{WORKSPACE}/"):
-            continue
-        name = volume_name(base, user)
-        try:
-            if _volume_exists(name):
-                continue
-            opened = subprocess.run(
-                [
-                    "docker",
-                    "run",
-                    "--rm",
-                    "--user=0",
-                    "-v",
-                    f"{name}:/volume",
-                    BUILD_IMAGE,
-                    "chmod",
-                    "1777",
-                    "/volume",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=_PROBE_TIMEOUT_S,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            output.error(f"cannot create volume {name}: {exc}")
-            return False
-        if opened.returncode != 0:
-            output.error(
-                f"cannot open volume {name} to uid {user.uid}",
-                f"{opened.stderr.strip()}\nremove it with `docker volume rm {name}` and run again",
-            )
-            return False
+    name = node_modules_volume(user, repo_root)
+    try:
+        if _volume_exists(name):
+            return True
+        opened = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--user=0",
+                "-v",
+                f"{name}:/volume",
+                BUILD_IMAGE,
+                "chmod",
+                "1777",
+                "/volume",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=_PROBE_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        output.error(f"cannot create volume {name}: {exc}")
+        return False
+    if opened.returncode != 0:
+        output.error(
+            f"cannot open volume {name} to uid {user.uid}",
+            f"{opened.stderr.strip()}\nremove it with `docker volume rm {name}` and run again",
+        )
+        return False
     return True
 
 
@@ -451,7 +478,7 @@ def exec_in_container(repo_root: Path) -> int:
     if not ensure_build_image(repo_root):
         return 1
     user = host_user()
-    if not _open_workspace_volumes(user):
+    if not _open_workspace_volumes(user, repo_root):
         return 1
     # -it only when the whole stdio pair is a terminal: docker refuses -t on a
     # piped stdin, and a piped stdout (CI, tee, Git Bash's mintty) must not
