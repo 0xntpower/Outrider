@@ -87,7 +87,8 @@ def _remove(root: Path, cmd: list[str], what: str) -> bool:
 
 
 def _cmd_clean(root: Path, args: argparse.Namespace) -> int:
-    """Remove _dist/ and this user's cache volumes, and with --all the build image.
+    """Remove _dist/, this user's cache volumes and the node_modules volume of
+    every checkout, and with --all the build image.
 
     A volume a running make.py has mounted cannot go, and is reported.
     """
@@ -112,13 +113,14 @@ def _cmd_clean(root: Path, args: argparse.Namespace) -> int:
     if not listed.ok:
         output.error("cannot list docker volumes", listed.combined)
         return 1
-    present = set(listed.stdout.split())
+    present = sorted(set(listed.stdout.split()))
     user = container.host_user()
-    for base, _path in container.CACHE_VOLUMES:
-        name = container.volume_name(base, user)
-        if name in present:
-            removed_any = True
-            ok = _remove(root, ["docker", "volume", "rm", name], f"volume {name}") and ok
+    caches = {container.volume_name(base, user) for base, _path in container.CACHE_VOLUMES}
+    # Every checkout's node_modules volume goes too, not only this one's.
+    doomed = [n for n in present if n in caches or container.is_node_modules_volume(n, user)]
+    for name in doomed:
+        removed_any = True
+        ok = _remove(root, ["docker", "volume", "rm", name], f"volume {name}") and ok
 
     if remove_image:
         image = runner.run(

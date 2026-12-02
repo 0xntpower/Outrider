@@ -1,3 +1,4 @@
+import re
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
@@ -41,7 +42,34 @@ def test_docker_run_args_linux_user_gets_its_own_volumes_and_the_socket_group() 
     assert "--user=1000:1000" in args
     assert "--group-add=998" in args
     assert "outrider-go-mod-1000:/cache/go-mod" in args
-    assert "outrider-web-node-modules-1000:/workspace/src/web/node_modules" in args
+    assert "outrider-npm-1000:/cache/npm" in args
+    node_modules = container.node_modules_volume(LINUX_USER, Path("/w"))
+    assert f"{node_modules}:/workspace/src/web/node_modules" in args
+
+
+def test_node_modules_volume_is_per_checkout_and_stable() -> None:
+    main = PureWindowsPath("C:/Users/x/Outrider")
+    worktree = PureWindowsPath("C:/Users/x/Outrider/.claude/worktrees/feature")
+    first = container.node_modules_volume(None, main)
+    assert first == container.node_modules_volume(None, main)
+    assert first != container.node_modules_volume(None, worktree)
+    assert re.fullmatch(r"outrider-web-node-modules-[0-9a-f]{12}", first)
+    as_user = container.node_modules_volume(LINUX_USER, PurePosixPath("/home/x/Outrider"))
+    assert re.fullmatch(r"outrider-web-node-modules-1000-[0-9a-f]{12}", as_user)
+
+
+def test_is_node_modules_volume_matches_only_this_users_trees() -> None:
+    root = PurePosixPath("/home/x/Outrider")
+    assert container.is_node_modules_volume(container.node_modules_volume(None, root), None)
+    mine = container.node_modules_volume(LINUX_USER, root)
+    assert container.is_node_modules_volume(mine, LINUX_USER)
+    # The one shared volume runs mounted before there was one per checkout.
+    assert container.is_node_modules_volume("outrider-web-node-modules-1000", LINUX_USER)
+    assert not container.is_node_modules_volume(mine, None)
+    other = container.HostUser(uid=1001, gid=1001, socket_gid=None)
+    assert not container.is_node_modules_volume(mine, other)
+    assert not container.is_node_modules_volume("outrider-npm-1000", LINUX_USER)
+    assert not container.is_node_modules_volume("outrider-web-node-modules-1000-xyz", LINUX_USER)
 
 
 def test_user_args_root_needs_no_user() -> None:
