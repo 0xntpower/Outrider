@@ -84,26 +84,25 @@ The dashboard listens on the server's own `127.0.0.1:8730`. Reach it with the SS
 
 ## Updating
 
-From the directory that holds `compose.yaml`:
+Pulling brings new images, never a new `compose.yaml`, so update in this order, from the directory that holds `compose.yaml`:
 
-```sh
-docker compose pull
-docker compose up -d
-```
+1. Read the [release notes](https://github.com/0xntpower/Outrider/releases) of each release since yours. The same notes are in [CHANGELOG.md](CHANGELOG.md).
+2. When a release changes `compose.yaml`, the top of its notes says so and gives the step to fetch the new file, which is usually:
 
-If `.env` pins `OUTRIDER_VERSION` to a release, set the new version there first.
+   ```sh
+   curl -fsSL -o compose.yaml https://github.com/0xntpower/Outrider/releases/latest/download/compose.yaml
+   ```
 
-Pulling brings new images, never a new `compose.yaml`. Read the [release notes](https://github.com/0xntpower/Outrider/releases) before you update. When a release changes `compose.yaml`, the top of its notes says so and gives the step to fetch the new file, which is usually:
+   Your `.env` stays as it is.
+3. If `.env` pins `OUTRIDER_VERSION` to a release, set the new version there.
+4. Pull the new images and recreate the containers:
 
-```sh
-curl -fsSL -o compose.yaml https://github.com/0xntpower/Outrider/releases/latest/download/compose.yaml
-```
+   ```sh
+   docker compose pull
+   docker compose up -d
+   ```
 
-Your `.env` stays as it is. Run `docker compose up -d` afterwards.
-
-On Unraid, click **Update Stack**, which pulls the images and recreates the containers whose image changed. When a release changes `compose.yaml`, paste the new file under **Edit Stack** > **Compose File** first.
-
-The same notes are in [CHANGELOG.md](CHANGELOG.md).
+On Unraid, read the notes first as well. When a release changes `compose.yaml`, paste the new file under **Edit Stack** > **Compose File**. Then click **Update Stack**, which pulls the images and recreates the containers whose image changed.
 
 ## Developing
 
