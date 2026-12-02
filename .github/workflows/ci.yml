@@ -1,7 +1,8 @@
 name: CI
 
 # The gate runs on pull requests from dev into main, the release path, and by
-# hand. A pull request from any other branch gets a skipped gate.
+# hand. A pull request from any other branch, or from a fork, gets a skipped
+# gate.
 on:
   pull_request:
     branches: [main]
@@ -22,7 +23,12 @@ jobs:
   # The release guard looks this check run up by its name, gate.
   gate:
     name: gate
-    if: github.event_name == 'workflow_dispatch' || github.head_ref == 'dev'
+    # Never a fork's code, whatever the repo's visibility: the runner is the
+    # owner's own server, and a fork can name its branch dev too.
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || (github.head_ref == 'dev'
+      && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, beast-outrider]
     timeout-minutes: 45
     env:
