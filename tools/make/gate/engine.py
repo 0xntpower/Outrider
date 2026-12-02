@@ -1,7 +1,8 @@
 """Gate engine: runs a target's steps in order and renders every result.
 
-The kind modules (repo, python) declare steps, this module runs them, and the
-whole gate's output format lives here alone. Targets run one after another.
+The kind modules (repo, golang, python) declare steps, this module runs them,
+and the whole gate's output format lives here alone. Targets run one after
+another.
 """
 
 from __future__ import annotations

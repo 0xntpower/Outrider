@@ -1,8 +1,8 @@
 """The gate: which steps each target runs, dispatched on the target's kind.
 
-The kind modules (repo, python) declare their steps, each tagged with its
-phase. engine runs and renders them. The commands call through here, so the
-mapping from a kind to its steps lives in one place.
+The kind modules (repo, golang, python) declare their steps, each tagged
+with its phase. engine runs and renders them. The commands call through here,
+so the mapping from a kind to its steps lives in one place.
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from ..results import TaskResult
-from . import python, repo
+from . import golang, python, repo
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -43,6 +43,8 @@ def steps_for(root: Path, target: Target, phase: Phase | None = None) -> list[St
         tagged = repo.steps(root)
     elif target.kind == "python":
         tagged = python.steps(root)
+    elif target.kind == "go":
+        tagged = golang.steps(root / target.path)
     else:
         return [(target.kind, lambda: _no_steps(target))]
     return [step for tag, step in tagged if phase is None or tag == phase]

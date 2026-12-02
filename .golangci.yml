@@ -1,0 +1,165 @@
+version: "2"
+run:
+  tests: true
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+linters:
+  enable:
+    # --- Correctness (catch real bugs) ---
+    - bodyclose
+    - containedctx
+    - contextcheck
+    - copyloopvar
+    - durationcheck
+    - errchkjson
+    - errorlint
+    - exhaustive
+    - fatcontext
+    - forcetypeassert
+    - gocritic
+    - makezero
+    - musttag
+    - nilerr
+    - nilnesserr
+    # nilaway: run separately by the gate (go.uber.org/nilaway/cmd/nilaway)
+    - noctx
+    - protogetter
+    - recvcheck
+    - rowserrcheck
+    - sqlclosecheck
+    - unconvert
+    - unparam
+    - wastedassign
+
+    # --- Architecture (HRA 5.1 dependency direction) ---
+    - depguard
+
+    # --- Performance ---
+    - mirror
+    - perfsprint
+    - prealloc
+
+    # --- Security ---
+    - gosec
+
+    # --- Observability / tracing ---
+    - loggercheck
+    - sloglint
+    - spancheck
+
+    # --- Style (enforces HRG conventions) ---
+    - forbidigo
+    - intrange
+    - misspell
+    - modernize
+    - predeclared
+    - revive
+    - usestdlibvars
+
+    # --- Test quality ---
+    - testifylint
+
+    # --- Enabled by default (listed for visibility) ---
+    # staticcheck, unused, ineffassign are on by default in golangci-lint v2
+
+  settings:
+    depguard:
+      rules:
+        # HRA 1.2 and 5.1: platform/ is mechanism-only and must never import a
+        # subsystem. lax mode: imports are allowed unless denied, and the allow
+        # list punches platform's own packages back out of the module-wide deny.
+        platform-no-subsystems:
+          list-mode: lax
+          files:
+            - "**/internal/platform/**"
+            - "!$test"
+          allow:
+            - outrider/internal/platform
+          deny:
+            - pkg: outrider/internal
+              desc: platform is mechanism-only, it must not import subsystems (HRA 1.2, 5.1)
+    errcheck:
+      check-blank: true
+      exclude-functions:
+        # errors.AsType[T] returns (T, bool). Its first result is the extracted
+        # target, not an error to handle, and the bool is the check. But when T
+        # satisfies error, check-blank reads `_, ok :=` as a discarded error.
+        # The errorsastype check enabled above requires this call shape, so
+        # without the exclusion errcheck and that check contradict each other.
+        - errors.AsType
+    exhaustive:
+      default-signifies-exhaustive: true
+    sloglint:
+      context: all
+    forbidigo:
+      forbid:
+        - pattern: ^fmt\.Print.*$
+          msg: use the structured logger (HRG 10.1)
+        - pattern: ^time\.Sleep$
+          msg: no bare sleeps, wait on a context-aware timer (select on ctx.Done and time.After) so the wait is cancellable (HRG 6), and justify deliberate pacing with a targeted nolint
+        - pattern: InsecureSkipVerify
+          msg: TLS verification must stay on, and a sanctioned exception carries a targeted nolint with its justification
+    govet:
+      enable-all: true
+    gocritic:
+      enabled-checks:
+        # correctness
+        - badLock
+        - badSorting
+        - builtinShadowDecl
+        - externalErrorReassign
+        - nilValReturn
+        - sloppyReassign
+        - sortSlice
+        - sprintfQuotedString
+        - sqlQuery
+        - syncMapLoadAndDelete
+        - truncateCmp
+        - unnecessaryDefer
+        - weakCond
+        # performance
+        - appendCombine
+        - indexAlloc
+        - rangeExprCopy
+        - rangeValCopy
+
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    rules:
+      - linters:
+          - errcheck
+          - forbidigo
+          - gosec
+          - noctx
+          - unparam
+          - forcetypeassert
+          - sloglint
+        path: _test\.go
+      - linters:
+          - revive
+        text: 'unused-parameter'
+      - linters:
+          - govet
+        text: 'fieldalignment'
+      - linters:
+          - govet
+        text: 'declaration of "err" shadows'
+      # hugeParam stays off: changing value to pointer signatures breaks
+      # interfaces and cascades through callers. Profile first and tune hot
+      # structs by hand (HRG 9.1).
+      - linters:
+          - gocritic
+        text: 'hugeParam'
+formatters:
+  # gofmt is the formatting authority. No edit hook formats Go here, so a
+  # drifted file fails the gate.
+  enable:
+    - gofmt
+  exclusions:
+    generated: lax
