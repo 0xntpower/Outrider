@@ -33,6 +33,7 @@ class FakeNpm:
 @pytest.fixture
 def project(tmp_path: Path) -> Path:
     (tmp_path / "node_modules").mkdir()
+    (tmp_path / "package.json").write_text('{"name": "web"}\n', encoding="utf-8")
     (tmp_path / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
     return tmp_path
 
@@ -66,6 +67,17 @@ def test_npm_ci_installs_again_when_the_lock_changes(
     assert npm.calls == [NPM_CI, NPM_CI]
 
 
+def test_npm_ci_installs_again_when_only_package_json_changes(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    npm = FakeNpm(RunResult(ok=True))
+    monkeypatch.setattr(runner, "run", npm)
+    assert web.npm_ci(project).ok
+    (project / "package.json").write_text('{"name": "web", "private": true}\n', "utf-8")
+    assert web.npm_ci(project).ok
+    assert npm.calls == [NPM_CI, NPM_CI]
+
+
 def test_a_failed_npm_ci_leaves_no_stamp(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     npm = FakeNpm(RunResult(ok=False, stderr="ERESOLVE"))
     monkeypatch.setattr(runner, "run", npm)
@@ -80,6 +92,7 @@ def test_a_failed_npm_ci_leaves_no_stamp(project: Path, monkeypatch: pytest.Monk
 def test_npm_ci_without_a_lock_fails_and_says_so(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    (tmp_path / "package.json").write_text('{"name": "web"}\n', encoding="utf-8")
     npm = FakeNpm(RunResult(ok=True))
     monkeypatch.setattr(runner, "run", npm)
     result = web.npm_ci(tmp_path)
