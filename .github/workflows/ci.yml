@@ -1,0 +1,103 @@
+name: CI
+
+# The gate runs on pull requests from dev into main, the release path, and by
+# hand. A pull request from any other branch, or from a fork, gets a skipped
+# gate.
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # The release guard looks this check run up by its name, gate.
+  gate:
+    name: gate
+    # Skips a fork's pull request, which can name its branch dev too, so the
+    # runner on the owner's server does not pick it up. This is a convenience,
+    # not a security boundary: a fork's pull request can rewrite this if. The
+    # repository's setting for workflows from fork pull requests is the
+    # boundary.
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || (github.head_ref == 'dev'
+      && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, beast-outrider]
+    timeout-minutes: 45
+    env:
+      # make.py labels every container it starts with the run, so the last
+      # steps can remove what a cancelled run leaves behind.
+      OUTRIDER_CI_RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+      OUTRIDER_BUILD_CGROUP_PARENT: /ci
+    steps:
+      # The pull request's head itself rather than its merge with main: the
+      # release guard ships a commit only when its tree is that head's tree.
+      # Every tag too, or release-check passes a VERSION that is already
+      # released because it sees no tags.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: make.py check all
+        run: python3 make.py check all
+
+      # A pull request also builds and smokes the images, so a Dockerfile or
+      # in-image build break fails here and not in the release after the
+      # merge. A workflow_dispatch run stops after check all: it may check a
+      # branch whose VERSION is already released, and building that version
+      # would overwrite the local tag of a release the live install on this
+      # daemon may run. release-check passing first rules that out here.
+      - name: make.py release-check
+        if: github.event_name == 'pull_request'
+        run: python3 make.py release-check
+
+      - name: make.py images
+        id: images
+        if: github.event_name == 'pull_request'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 make.py images --version "$(cat VERSION)" --commit "$HEAD_SHA"
+
+      - name: make.py smoke
+        if: github.event_name == 'pull_request'
+        run: python3 make.py smoke --version "$(cat VERSION)"
+
+      - name: Remove the run's containers, networks and volumes
+        if: always()
+        run: |
+          docker ps --all --quiet --filter "label=outrider-ci-run=$OUTRIDER_CI_RUN" \
+            | xargs --no-run-if-empty docker rm --force
+          docker network ls --quiet --filter "label=outrider-ci-run=$OUTRIDER_CI_RUN" \
+            | xargs --no-run-if-empty docker network rm
+          docker volume ls --quiet --filter "label=outrider-ci-run=$OUTRIDER_CI_RUN" \
+            | xargs --no-run-if-empty docker volume rm
+
+      # Only when the images step started: a version tag this run did not
+      # build may be one the live install on this daemon pulled. A tag the
+      # images step never got to make is no error.
+      # tools/make/tests/test_workflows.py fails when an image in
+      # images.IMAGES is missing below.
+      - name: Untag the version the run built
+        if: always() && contains(fromJSON('["success", "failure", "cancelled"]'), steps.images.outcome)
+        run: |
+          untag() {
+            if docker image inspect "$1" >/dev/null 2>&1
+            then
+              docker image rm "$1"
+            fi
+          }
+          version="$(cat VERSION)"
+          untag "ghcr.io/0xntpower/outrider:$version"

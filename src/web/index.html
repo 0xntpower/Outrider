@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <!-- The two grounds, --background in each theme (HRW 3.6, 4.5). -->
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#fafafa" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#09090b" />
+    <link rel="icon" type="image/svg+xml" href="../../assets/outrider.svg" />
+    <title>Outrider</title>
+    <script>
+      // The stored theme, set before the first paint (HRW 4.4). The key and
+      // the rule match src/theme.ts, which owns them.
+      (() => {
+        var theme = "system"
+        try {
+          theme = localStorage.getItem("outrider.theme") || "system"
+        } catch {
+          // Refused storage leaves the system theme.
+        }
+        var dark = theme === "dark" || (theme !== "light" && matchMedia("(prefers-color-scheme: dark)").matches)
+        if (dark) document.documentElement.classList.add("dark")
+      })()
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
