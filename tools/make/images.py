@@ -1,9 +1,12 @@
 """make.py images: build every image this repo ships into the local daemon.
 
-Each image is tagged <repository>:<version> and <repository>:latest and
-stamped with the version, the commit and that commit's own time, so two builds
-of one commit label alike. Nothing is pushed: the release workflow pushes the
-tags once `make.py smoke` has passed on them.
+Each image is built as <repository>:<version> alone (build_tag) and stamped
+with the version, the commit and that commit's own time, so two builds of one
+commit label alike. latest is never built here. It belongs to the publish set
+(image_tags), which the release workflow tags from the version and pushes once
+`make.py smoke` has passed on it. The release smoke shares a daemon with a
+live install that may follow latest, and a recreate there must never land on
+a build that has not passed smoke. Nothing is pushed from here.
 
 Imported on the host through cli.py, so it stays on the standard library and
 Python 3.11.
@@ -57,15 +60,22 @@ _GIT_TIMEOUT_S = 60.0
 _BUILD_TIMEOUT_S = 3600.0
 
 
+def build_tag(spec: ImageSpec, version: str) -> str:
+    """The one tag `make.py images` gives a build of spec at version."""
+    return f"{spec.repository}:{version}"
+
+
 def image_tags(spec: ImageSpec, version: str) -> list[str]:
-    """The two tags a build of spec at version gets: the version and latest."""
-    return [f"{spec.repository}:{version}", f"{spec.repository}:latest"]
+    """The publish set of spec at version: the version and latest. Only the
+    release pushes these, after smoke has passed on build_tag."""
+    return [build_tag(spec, version), f"{spec.repository}:latest"]
 
 
 def build_argv(root: Path, spec: ImageSpec, stamp: Stamp, *, cgroup: str) -> list[str]:
     """The `docker build` command line for spec, with the repo at root as its
-    context. cgroup, when not empty, is the parent cgroup the build's RUN steps
-    go under, as every container make.py starts does."""
+    context, tagged build_tag alone. cgroup, when not empty, is the parent
+    cgroup the build's RUN steps go under, as every container make.py starts
+    does."""
     return [
         "docker",
         "build",
@@ -80,7 +90,8 @@ def build_argv(root: Path, spec: ImageSpec, stamp: Stamp, *, cgroup: str) -> lis
         f"OUTRIDER_COMMIT={stamp.commit}",
         "--build-arg",
         f"OUTRIDER_BUILD_TIME={stamp.build_time}",
-        *(arg for tag in image_tags(spec, stamp.version) for arg in ("-t", tag)),
+        "-t",
+        build_tag(spec, stamp.version),
         str(root),
     ]
 
@@ -102,7 +113,7 @@ def resolve_stamp(root: Path, version: str, commit: str) -> Stamp | None:
 
 def build_images(root: Path, version: str, commit: str) -> bool:
     """Build every image in IMAGES from the working tree into the local
-    daemon, tagged version and latest and stamped as commit. commit names
+    daemon, tagged version alone and stamped as commit. commit names
     what the tree is, it checks nothing out. docker's progress streams
     through as it builds. Reports whether every build passed, and stops at
     the first that fails."""
@@ -125,5 +136,5 @@ def build_images(root: Path, version: str, commit: str) -> bool:
         if built.returncode != 0:
             output.error(f"building {spec.name} failed, docker's output is above")
             return False
-        output.detail(f"built {', '.join(image_tags(spec, stamp.version))}")
+        output.detail(f"built {build_tag(spec, stamp.version)}")
     return True
