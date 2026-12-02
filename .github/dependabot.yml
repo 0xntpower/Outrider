@@ -1,0 +1,35 @@
+version: 2
+
+# Go modules, npm packages and actions only. Toolchains and base images move
+# through tools/make/tool-versions.env, and scanners through /scanner-upgrade,
+# so Dockerfiles stay out of here.
+updates:
+  - package-ecosystem: gomod
+    directory: /src/server
+    target-branch: dev
+    schedule:
+      interval: weekly
+    groups:
+      gomod:
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    directory: /src/web
+    target-branch: dev
+    schedule:
+      interval: weekly
+    # Its version is BIOME_VERSION in tools/make/tool-versions.env.
+    ignore:
+      - dependency-name: "@biomejs/biome"
+    groups:
+      npm:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]

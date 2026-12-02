@@ -1,0 +1,56 @@
+name: CI
+
+# The gate runs on pull requests from dev into main, the release path, and by
+# hand. A pull request from any other branch gets a skipped gate.
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # The release guard looks this check run up by its name, gate.
+  gate:
+    name: gate
+    if: github.event_name == 'workflow_dispatch' || github.head_ref == 'dev'
+    runs-on: [self-hosted, beast-outrider]
+    timeout-minutes: 45
+    env:
+      # make.py labels every container it starts with the run, so the last
+      # step can remove what a cancelled run leaves behind.
+      OUTRIDER_CI_RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+      OUTRIDER_BUILD_CGROUP_PARENT: /ci
+    steps:
+      # The pull request's head itself rather than its merge with main: the
+      # release guard ships a commit only when its tree is that head's tree.
+      # Every tag too, or release-check passes a VERSION that is already
+      # released because it sees no tags.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: make.py check all
+        run: python3 make.py check all
+
+      - name: make.py release-check
+        if: github.event_name == 'pull_request'
+        run: python3 make.py release-check
+
+      - name: Remove the run's containers
+        if: always()
+        run: |
+          docker ps --all --quiet --filter "label=outrider-ci-run=$OUTRIDER_CI_RUN" \
+            | xargs --no-run-if-empty docker rm --force

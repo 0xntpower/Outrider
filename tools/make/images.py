@@ -83,6 +83,11 @@ def build_argv(root: Path, spec: ImageSpec, stamp: Stamp, *, cgroup: str) -> lis
         str(root / spec.dockerfile),
         "--platform",
         PLATFORM,
+        # No attestations: Docker Desktop's builder adds them and a plain
+        # engine does not, so the pushed image is one amd64 manifest whichever
+        # builder made it.
+        "--provenance=false",
+        "--sbom=false",
         *([f"--cgroup-parent={cgroup}"] if cgroup else []),
         "--build-arg",
         f"OUTRIDER_VERSION={stamp.version}",

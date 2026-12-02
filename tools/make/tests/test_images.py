@@ -28,6 +28,8 @@ def test_build_argv_stamps_the_build() -> None:
         ["--build-arg", "OUTRIDER_BUILD_TIME=2026-12-02T10:00:00+00:00"],
     ):
         assert any(argv[i : i + 2] == pair for i in range(len(argv) - 1)), pair
+    assert "--provenance=false" in argv
+    assert "--sbom=false" in argv
     assert not any(arg.startswith("--cgroup-parent") for arg in argv)
 
 
