@@ -85,7 +85,7 @@ Every command except `clean` re-executes inside `outrider-build:local`, built fr
 
 The gate is the same on a workstation and in CI: same container, same pinned tools, same steps. Every step blocks. A failing step does not stop the run, so one run shows every problem. A target whose sources do not exist yet is skipped and named in the summary, which then never reads `ALL CHECKS PASSED`.
 
-- `tools/make/tool-versions.env` pins Go, Node, biome, every base image (as `repo:tag@sha256:<index digest>`) and every gate tool the build image installs. The web tools come from `src/web/package-lock.json`. `make.py pins`, the first step of every `check`, fails when a consumer drifts from it: the `go` line in `src/server/go.mod`, each Dockerfile's `ARG <KEY>_IMAGE=` default and literal `FROM` image, and the `@biomejs/biome` version in `src/web/package.json` with the `$schema` URL in `biome.json`. It does not compare an image's tag with `GO_VERSION` or `NODE_VERSION`, so move the tag yourself when you bump either.
+- `tools/make/tool-versions.env` pins Go, Node, biome, every base image (as `repo:tag@sha256:<index digest>`) and every gate tool the build image installs. The web tools come from `src/web/package-lock.json`. `make.py pins`, the first step of every `check`, fails when a consumer drifts from it: the `go` line in `src/server/go.mod`, each Dockerfile's `ARG <KEY>_IMAGE=` default and literal `FROM` image, and the `@biomejs/biome` version in `src/web/package.json` with the `$schema` URL in `biome.json`. It also fails when the manifest's `GO_IMAGE` tag does not start with `golang:<GO_VERSION>-` or its `NODE_IMAGE` tag with `node:<NODE_VERSION>-`.
 - `src/server/go.mod` carries only the `go` line, equal to `GO_VERSION`. Go treats a `toolchain` line equal to the `go` line as redundant, so do not add one.
 - Dockerfiles take each base image as `ARG <KEY>_IMAGE=<repo:tag@sha256:...>` and `FROM ${<KEY>_IMAGE}`. A digest moves through `make.py pin-images`, never by hand.
 - The web target's `npm ci` runs only when `package.json` or `package-lock.json` changed since the last successful install into that checkout's volume. A stamp inside `node_modules` hashes both files.
@@ -103,11 +103,11 @@ Every pin has one owner, so no automated pull request fights the drift check.
 |-----|----------|
 | `GO_VERSION`, the Go image and `go.mod` | `/goupgrade` |
 | Base image digests in `tool-versions.env` | `python make.py pin-images` |
-| Gate tools, `NODE_VERSION`, `BIOME_VERSION` | a hand edit of `tool-versions.env`, with the fixes it causes in the same commit |
+| Gate tools, `NODE_VERSION` with the Node image, `BIOME_VERSION` | a hand edit of `tool-versions.env`, with the fixes it causes in the same commit |
 | Scanner images in `deploy/scanners/scanners.toml` | `/scanner-upgrade` only, so a scanner never moves outside its contract tests |
 | Go modules, npm packages, GitHub Actions | Dependabot, weekly and grouped, into `dev` |
 
-Dependabot never watches Dockerfiles, and it skips `@biomejs/biome`, whose version is `BIOME_VERSION`. Start a toolchain or gate tool bump in `tool-versions.env`, then let `make.py pins` name every consumer that drifted. Don't hunt for them by hand.
+Dependabot never watches Dockerfiles, and it skips `@biomejs/biome`, whose version is `BIOME_VERSION`. Start a toolchain or gate tool bump in `tool-versions.env`, then let `make.py pins` name every consumer that drifted. Don't hunt for them by hand. After a `GO_VERSION` or `NODE_VERSION` bump it names that image's tag: move the tag in every copy of the reference, the manifest and each Dockerfile, keeping the old digest, then run `make.py pin-images GO_IMAGE` or `NODE_IMAGE` to move the digest in all of them.
 
 ## Branches, CI and releases
 

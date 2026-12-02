@@ -3,7 +3,8 @@
 Tools that cannot read an env file carry their pins inline: a Dockerfile's
 `ARG <KEY>_IMAGE=` defaults and literal FROM images, go.mod's go and toolchain
 lines, src/web's @biomejs/biome devDependency and biome.json's $schema URL.
-check_versions holds each to the manifest. It only reads files, so it costs
+check_versions holds each to the manifest, and holds the manifest's GO_IMAGE
+and NODE_IMAGE tags to GO_VERSION and NODE_VERSION. It only reads files, so it costs
 well under a second wherever the gate runs. A consumer that does not exist yet
 is skipped: there is nothing to drift.
 
@@ -37,6 +38,10 @@ _SCHEMA_RE = re.compile(r'"\$schema"\s*:\s*"([^"]+)"')
 _IMAGE_SUFFIX = "_IMAGE"
 _FROM_ALIAS_WORDS = 3
 
+# (image key, version key, image repository): the image whose tag must start
+# with <repository>:<version>-, so a version bump cannot leave the image behind.
+_VERSIONED_IMAGES = (("GO_IMAGE", "GO_VERSION", "golang"), ("NODE_IMAGE", "NODE_VERSION", "node"))
+
 
 def load_tool_versions(root: Path) -> dict[str, str]:
     """The manifest's KEY=VALUE pairs. Blank lines and # comments are skipped.
@@ -63,7 +68,7 @@ def check_versions(root: Path) -> list[str]:
     manifest = load_tool_versions(root)
     if not manifest:
         return [f"{MANIFEST} is missing or empty, and every pin is checked against it"]
-    problems: list[str] = []
+    problems = _check_image_versions(manifest)
     for path, checker in _consumers(root):
         rel = path.relative_to(root).as_posix()
         try:
@@ -72,6 +77,23 @@ def check_versions(root: Path) -> list[str]:
             problems.append(f"{rel} cannot be read: {exc}")
             continue
         problems.extend(checker(rel, text, manifest))
+    return problems
+
+
+def _check_image_versions(manifest: Mapping[str, str]) -> list[str]:
+    """Each _VERSIONED_IMAGES image's tag must start with <repository>:<version>-.
+    A pair with either key missing is left to the checks that need that key."""
+    problems: list[str] = []
+    for image_key, version_key, repository in _VERSIONED_IMAGES:
+        image = manifest.get(image_key)
+        version = manifest.get(version_key)
+        if image is None or version is None:
+            continue
+        want = f"{repository}:{version}-"
+        if not image.startswith(want):
+            problems.append(
+                f"{MANIFEST}: {image_key}={image}, but {version_key}={version} needs a {want} tag"
+            )
     return problems
 
 

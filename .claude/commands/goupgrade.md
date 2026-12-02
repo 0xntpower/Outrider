@@ -62,7 +62,8 @@ Three things follow `GO_VERSION`:
 | `GO_IMAGE`, `golang:<new>-bookworm@sha256:<digest>` | the manifest, and the `ARG GO_IMAGE=` line in `deploy/build/Dockerfile` and `deploy/outrider/Dockerfile` |
 | `go <new>` | `src/server/go.mod`, its only line besides `module` |
 
-1. Change `GO_VERSION` in the manifest.
+1. Change `GO_VERSION` in the manifest. From here `make.py pins` fails until
+   the `GO_IMAGE` tag starts with `golang:<new>-` and `go.mod` says `go <new>`.
 2. Change the tag in the `GO_IMAGE` reference wherever it appears, and leave
    the old digest in place for now. Keep the `-bookworm` suffix: moving to
    another Debian release is a separate change.
@@ -72,8 +73,9 @@ Three things follow `GO_VERSION`:
      | xargs sed -i 's/golang:<old>-bookworm@/golang:<new>-bookworm@/'
    ```
 
-   `make.py pins` does not compare the image's tag with `GO_VERSION`, so
-   nothing else moves the tag.
+   Move every copy in one go. `pin-images` in the next step rewrites the
+   manifest's reference wherever it stands, so a Dockerfile left on the old
+   tag keeps its old digest and `pins` names it.
 3. Resolve the new tag's digest and rewrite every copy of the reference:
 
    ```bash
@@ -89,8 +91,9 @@ Three things follow `GO_VERSION`:
    python make.py pins
    ```
 
-   It names `src/server/go.mod`. Set its `go` line to the new version and run
-   `pins` again until it passes. Do not add a `toolchain` line, since Go treats
+   It names `src/server/go.mod`, and any copy of the `GO_IMAGE` reference the
+   tag move missed. Set the `go` line to the new version, fix what else it
+   names, and run `pins` again until it passes. Do not add a `toolchain` line, since Go treats
    one equal to the `go` line as redundant. Change no other pin.
 
 Expect `make.py` to rebuild `outrider-build:local` after these edits, more than

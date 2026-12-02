@@ -1,8 +1,12 @@
 from pathlib import Path
 
+import pytest
+
 from tools.make import toolversions
 
 GO_IMAGE = "golang:1.99.1-bookworm@sha256:aaa"
+NODE_IMAGE = "node:26.14.0-bookworm-slim@sha256:aaa"
+MANIFEST = "tools/make/tool-versions.env"
 
 
 def write(path: Path, text: str) -> None:
@@ -99,6 +103,35 @@ def test_check_versions_skips_a_nested_checkout(tmp_path: Path) -> None:
     write(worktree / ".git", "gitdir: /elsewhere\n")
     write(worktree / "src/server/go.mod", "module outrider\n\ngo 1.98.0\n")
     assert toolversions.check_versions(tmp_path) == []
+
+
+def test_check_versions_image_tags_on_their_versions_are_clean(tmp_path: Path) -> None:
+    write(
+        tmp_path / MANIFEST,
+        f"GO_VERSION=1.99.1\nGO_IMAGE={GO_IMAGE}\nNODE_VERSION=26.14.0\nNODE_IMAGE={NODE_IMAGE}\n",
+    )
+    assert toolversions.check_versions(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("manifest", "image", "version"),
+    [
+        (f"GO_VERSION=1.99.2\nGO_IMAGE={GO_IMAGE}\n", GO_IMAGE, "GO_VERSION=1.99.2"),
+        # A version that is only a prefix of the tag's is still drift.
+        (f"GO_VERSION=1.99\nGO_IMAGE={GO_IMAGE}\n", GO_IMAGE, "GO_VERSION=1.99"),
+        (f"NODE_VERSION=26.15.0\nNODE_IMAGE={NODE_IMAGE}\n", NODE_IMAGE, "NODE_VERSION=26.15.0"),
+        (f"NODE_VERSION=26.1\nNODE_IMAGE={NODE_IMAGE}\n", NODE_IMAGE, "NODE_VERSION=26.1"),
+    ],
+    ids=["go-behind", "go-prefix", "node-behind", "node-prefix"],
+)
+def test_check_versions_flags_an_image_tag_off_its_version(
+    tmp_path: Path, manifest: str, image: str, version: str
+) -> None:
+    write(tmp_path / MANIFEST, manifest)
+    problems = toolversions.check_versions(tmp_path)
+    assert len(problems) == 1
+    assert image in problems[0]
+    assert version in problems[0]
 
 
 def test_check_versions_missing_manifest_is_a_problem(tmp_path: Path) -> None:
