@@ -2,11 +2,12 @@
 
 Each image is built as <repository>:<version> alone (build_tag) and stamped
 with the version, the commit and that commit's own time, so two builds of one
-commit label alike. latest is never built here. It belongs to the publish set
-(image_tags), which the release workflow tags from the version and pushes once
-`make.py smoke` has passed on it. The release smoke shares a daemon with a
-live install that may follow latest, and a recreate there must never land on
-a build that has not passed smoke. Nothing is pushed from here.
+commit label alike. latest is never built here, nor tagged on any daemon. It
+belongs to the publish set (image_tags): the release workflow pushes the
+version once `make.py smoke` has passed on it, then points the registry's
+latest at that. The release shares a daemon with a live install that may
+follow latest, which so changes only when it pulls. Nothing is pushed from
+here.
 
 Imported on the host through cli.py, so it stays on the standard library and
 Python 3.11.
@@ -67,7 +68,8 @@ def build_tag(spec: ImageSpec, version: str) -> str:
 
 def image_tags(spec: ImageSpec, version: str) -> list[str]:
     """The publish set of spec at version: the version and latest. Only the
-    release pushes these, after smoke has passed on build_tag."""
+    release publishes these: it pushes build_tag once smoke has passed on it,
+    then points latest at it in the registry."""
     return [build_tag(spec, version), f"{spec.repository}:latest"]
 
 

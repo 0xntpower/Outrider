@@ -23,8 +23,11 @@ jobs:
   # The release guard looks this check run up by its name, gate.
   gate:
     name: gate
-    # Never a fork's code, whatever the repo's visibility: the runner is the
-    # owner's own server, and a fork can name its branch dev too.
+    # Skips a fork's pull request, which can name its branch dev too, so the
+    # runner on the owner's server does not pick it up. This is a convenience,
+    # not a security boundary: a fork's pull request can rewrite this if. The
+    # repository's setting for workflows from fork pull requests is the
+    # boundary.
     if: >-
       github.event_name == 'workflow_dispatch'
       || (github.head_ref == 'dev'
@@ -33,7 +36,7 @@ jobs:
     timeout-minutes: 45
     env:
       # make.py labels every container it starts with the run, so the last
-      # step can remove what a cancelled run leaves behind.
+      # steps can remove what a cancelled run leaves behind.
       OUTRIDER_CI_RUN: ${{ github.run_id }}-${{ github.run_attempt }}
       OUTRIDER_BUILD_CGROUP_PARENT: /ci
     steps:
@@ -51,12 +54,50 @@ jobs:
       - name: make.py check all
         run: python3 make.py check all
 
+      # A pull request also builds and smokes the images, so a Dockerfile or
+      # in-image build break fails here and not in the release after the
+      # merge. A workflow_dispatch run stops after check all: it may check a
+      # branch whose VERSION is already released, and building that version
+      # would overwrite the local tag of a release the live install on this
+      # daemon may run. release-check passing first rules that out here.
       - name: make.py release-check
         if: github.event_name == 'pull_request'
         run: python3 make.py release-check
 
-      - name: Remove the run's containers
+      - name: make.py images
+        id: images
+        if: github.event_name == 'pull_request'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 make.py images --version "$(cat VERSION)" --commit "$HEAD_SHA"
+
+      - name: make.py smoke
+        if: github.event_name == 'pull_request'
+        run: python3 make.py smoke --version "$(cat VERSION)"
+
+      - name: Remove the run's containers, networks and volumes
         if: always()
         run: |
           docker ps --all --quiet --filter "label=outrider-ci-run=$OUTRIDER_CI_RUN" \
             | xargs --no-run-if-empty docker rm --force
+          docker network ls --quiet --filter "label=outrider-ci-run=$OUTRIDER_CI_RUN" \
+            | xargs --no-run-if-empty docker network rm
+          docker volume ls --quiet --filter "label=outrider-ci-run=$OUTRIDER_CI_RUN" \
+            | xargs --no-run-if-empty docker volume rm
+
+      # Only when the images step started: a version tag this run did not
+      # build may be one the live install on this daemon pulled. A tag the
+      # images step never got to make is no error.
+      # tools/make/tests/test_workflows.py fails when an image in
+      # images.IMAGES is missing below.
+      - name: Untag the version the run built
+        if: always() && contains(fromJSON('["success", "failure", "cancelled"]'), steps.images.outcome)
+        run: |
+          untag() {
+            if docker image inspect "$1" >/dev/null 2>&1
+            then
+              docker image rm "$1"
+            fi
+          }
+          version="$(cat VERSION)"
+          untag "ghcr.io/0xntpower/outrider:$version"
