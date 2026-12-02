@@ -368,3 +368,4 @@ Python here is `make.py` and `tools/make/`, the `buildtools` target. `python mak
 - Drop `Bash(*)` from the permissions in the shared `.claude/settings.json`.
 - Set `persist-credentials: false` on the release workflow's checkout. The guard keeps the checkout's credentials only to fetch dev's head and compare its tree with the merge's, so have it compare the two trees through the API instead.
 - Remove what the standards still carry from the codebase they were adapted from: HRW Appendix A names its private reference panel, and HRA's motivating findings use that codebase's vocabulary.
+- Remove or scrub `docs/superpowers`. The setup spec and plan name the company and a local path on the owner's machine.
