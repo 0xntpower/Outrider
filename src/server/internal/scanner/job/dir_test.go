@@ -1,12 +1,16 @@
 package job_test
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -234,6 +238,60 @@ func TestDirNeverFollowsALinkOutside(t *testing.T) {
 	}
 	if _, err := os.Stat(outside); err != nil {
 		t.Fatalf("Clear removed the file outside: %v", err)
+	}
+}
+
+func TestReadsRefuseFilesOverTheirCap(t *testing.T) {
+	jobJSON, err := json.Marshal(sampleJob())
+	if err != nil {
+		t.Fatal(err)
+	}
+	caps := []struct {
+		file  string
+		limit int
+		body  string
+		read  func(job.Dir) error
+	}{
+		{job.JobFile, 1 << 20, string(jobJSON), func(d job.Dir) error {
+			_, _, err := d.Job()
+			return err
+		}},
+		{job.StatusFile, 64 << 10, `{"job_id":"42-zap","state":"running"}`, func(d job.Dir) error {
+			_, _, err := d.Status()
+			return err
+		}},
+		{job.FindingsFile, 64 << 20, `[]`, func(d job.Dir) error {
+			_, err := d.Findings()
+			return err
+		}},
+	}
+	for _, c := range caps {
+		t.Run(c.file, func(t *testing.T) {
+			dir := t.TempDir()
+			d := job.NewDir(dir)
+			// Valid JSON padded with trailing spaces, so a reader that cut the
+			// file at the cap would still parse it.
+			write := func(size int) {
+				b := bytes.Repeat([]byte(" "), size)
+				copy(b, c.body)
+				if err := os.WriteFile(filepath.Join(dir, c.file), b, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			write(c.limit)
+			if err := c.read(d); err != nil {
+				t.Fatalf("a file of exactly %d bytes: %v", c.limit, err)
+			}
+			write(c.limit + 1)
+			err := c.read(d)
+			if err == nil {
+				t.Fatalf("a file of %d bytes was read", c.limit+1)
+			}
+			if !strings.Contains(err.Error(), c.file) || !strings.Contains(err.Error(), strconv.Itoa(c.limit)) {
+				t.Fatalf("error %q does not name %s and %d", err, c.file, c.limit)
+			}
+		})
 	}
 }
 
