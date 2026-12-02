@@ -24,7 +24,7 @@ ARG OUTRIDER_BUILD_TIME=
 # repo, and vite writes the build to src/server/internal/webui/dist.
 FROM ${NODE_IMAGE} AS web
 WORKDIR /build/src/web
-COPY src/web/package.json src/web/package-lock.json ./
+COPY src/web/package.json src/web/package-lock.json src/web/.npmrc ./
 RUN npm ci --no-audit --no-fund
 COPY assets/ /build/assets/
 COPY src/web/ ./
