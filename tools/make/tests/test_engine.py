@@ -107,12 +107,12 @@ def test_steps_for_server_by_phase() -> None:
     ]
 
 
-def test_steps_for_a_kind_without_steps_fails_clearly() -> None:
-    steps = gate.steps_for(Path(), WEB, "test")
-    assert len(steps) == 1
-    result = steps[0][1]()
-    assert not result.ok
-    assert "web" in result.error_output
+def test_steps_for_web_runs_npm_ci_before_every_phase() -> None:
+    root = Path()
+    assert labels(gate.steps_for(root, WEB, "lint")) == ["npm ci", "tsc", "biome"]
+    assert labels(gate.steps_for(root, WEB, "test")) == ["npm ci", "vitest"]
+    assert labels(gate.steps_for(root, WEB, "build")) == ["npm ci", "vite build"]
+    assert labels(gate.steps_for(root, WEB)) == ["npm ci", "tsc", "biome", "vitest", "vite build"]
 
 
 def test_skip_reason_names_the_missing_source(tmp_path: Path) -> None:

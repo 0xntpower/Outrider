@@ -1,6 +1,6 @@
 """Gate engine: runs a target's steps in order and renders every result.
 
-The kind modules (repo, golang, python) declare steps, this module runs them,
+The kind modules (repo, golang, web, python) declare steps, this module runs them,
 and the whole gate's output format lives here alone. Targets run one after
 another.
 """
@@ -22,6 +22,10 @@ if TYPE_CHECKING:
 
 # What a step is for. `check` runs every phase, `build`, `lint` and `test` one.
 Phase = Literal["build", "lint", "test"]
+
+# A step's tag: its phase, or "setup" for a step that every phase needs first,
+# such as installing a toolchain's packages. A setup step runs in every phase.
+Tag = Literal["setup", "build", "lint", "test"]
 
 # A labelled gate step: runs one task and reports its result.
 Step: TypeAlias = tuple[str, Callable[[], TaskResult]]
