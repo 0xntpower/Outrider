@@ -4,7 +4,7 @@
 
 # Outrider
 
-Outrider is a self-hosted website security scanning orchestrator. It runs several popular web security scanners as one scan, uses each for what it does best, and gives you one report that is easy to read. It ships as a Docker Compose app and runs on any Docker host, Unraid included.
+Outrider is a self-hosted website security scanning orchestrator. It runs several popular web security scanners as one scan, uses each for what it does best, and gives you one report that is easy to read. It ships as a Docker Compose app for x86-64 (amd64) Docker hosts, Unraid included. There is no arm64 image yet.
 
 ## Status
 
@@ -24,7 +24,7 @@ Then open http://127.0.0.1:8730 on the machine you ran it from.
 
 ## Install with Docker Compose
 
-You need Docker with the Compose plugin. Make a directory for Outrider and download `compose.yaml` into it:
+You need an x86-64 (amd64) host with Docker and the Compose plugin. Make a directory for Outrider and download `compose.yaml` into it:
 
 ```sh
 mkdir outrider && cd outrider
@@ -107,7 +107,7 @@ The same notes are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Developing
 
-You need Docker, and Python 3.11 or later. `make.py` runs every build, lint and test step inside a pinned build container, which it builds on first use, so the first run takes several minutes.
+You need an x86-64 (amd64) machine with Docker, and Python 3.11 or later. `make.py` runs every build, lint and test step inside a pinned build container, which it builds on first use, so the first run takes several minutes.
 
 ```sh
 git clone https://github.com/0xntpower/Outrider.git
