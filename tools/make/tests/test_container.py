@@ -166,6 +166,19 @@ def test_build_inputs_hash_follows_dockerfile_and_manifest(tmp_path: Path) -> No
     assert len(set(hashes)) == len(hashes)
 
 
+def test_build_image_argv_runs_under_the_cgroup_when_set() -> None:
+    argv = container.build_image_argv(Path("/w"), "abc", cgroup="/ci")
+    assert argv[:2] == ["docker", "build"]
+    assert "--cgroup-parent=/ci" in argv
+    assert f"{container.BUILD_INPUTS_LABEL}=abc" in argv
+    assert argv[argv.index("-t") + 1] == container.BUILD_IMAGE
+
+
+def test_build_image_argv_without_a_cgroup_names_none() -> None:
+    argv = container.build_image_argv(Path("/w"), "abc", cgroup="")
+    assert not any(arg.startswith("--cgroup-parent") for arg in argv)
+
+
 def test_should_use_container_false_inside(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OUTRIDER_IN_CONTAINER", "1")
     assert container.should_use_container() is False

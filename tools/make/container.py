@@ -310,6 +310,24 @@ def build_inputs_hash(repo_root: Path) -> str:
     return digest.hexdigest()
 
 
+def build_image_argv(repo_root: PurePath, inputs_hash: str, *, cgroup: str) -> list[str]:
+    """The `docker build` command line for outrider-build:local, labelled with
+    inputs_hash. cgroup, when not empty, is the parent cgroup the build's RUN
+    steps go under, as every container make.py starts does."""
+    return [
+        "docker",
+        "build",
+        "-f",
+        str(repo_root / DOCKERFILE),
+        *([f"--cgroup-parent={cgroup}"] if cgroup else []),
+        "--label",
+        f"{BUILD_INPUTS_LABEL}={inputs_hash}",
+        "-t",
+        BUILD_IMAGE,
+        str(repo_root),
+    ]
+
+
 def ensure_build_image(repo_root: Path) -> bool:
     """Build outrider-build:local unless the image there was built from these inputs.
 
@@ -339,19 +357,10 @@ def ensure_build_image(repo_root: Path) -> bool:
 
     reason = "built from other inputs" if found.returncode == 0 else "not found"
     print(f"Building {BUILD_IMAGE} ({reason})...", file=sys.stderr, flush=True)
+    cgroup = os.environ.get(CGROUP_PARENT_VAR, "").strip()
     try:
         built = subprocess.run(
-            [
-                "docker",
-                "build",
-                "-f",
-                str(repo_root / DOCKERFILE),
-                "--label",
-                f"{BUILD_INPUTS_LABEL}={want}",
-                "-t",
-                BUILD_IMAGE,
-                str(repo_root),
-            ],
+            build_image_argv(repo_root, want, cgroup=cgroup),
             stdout=sys.stderr,
             timeout=_BUILD_TIMEOUT_S,
             check=False,
