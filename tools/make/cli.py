@@ -18,7 +18,7 @@ import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NoReturn
 
-from . import container, output, runner, targets
+from . import container, images, output, runner, smoke, targets
 from .commands import gate as gate_commands
 
 if TYPE_CHECKING:
@@ -145,6 +145,30 @@ def _configure_clean(p: argparse.ArgumentParser) -> None:
     p.add_argument("--all", action="store_true", help=f"Also remove {container.BUILD_IMAGE}")
 
 
+def _cmd_images(root: Path, args: argparse.Namespace) -> int:
+    """Build every image into the local daemon, tagged the version and latest."""
+    output.header("Outrider Images")
+    version: str = args.version
+    commit: str = args.commit
+    return 0 if images.build_images(root, version, commit) else 1
+
+
+def _configure_images(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--version", required=True, help="The version to tag and stamp, as in VERSION")
+    p.add_argument("--commit", default="HEAD", help="The commit to stamp (default: HEAD)")
+
+
+def _cmd_smoke(root: Path, args: argparse.Namespace) -> int:
+    """Start compose.yaml's set from the local images and check it is healthy."""
+    output.header("Outrider Smoke")
+    version: str = args.version
+    return 0 if smoke.run_smoke(root, version, smoke.TIMEOUT_S) else 1
+
+
+def _configure_smoke(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--version", required=True, help="The image tag to start, as `images` built it")
+
+
 GROUPS: tuple[tuple[str, tuple[CommandSpec, ...]], ...] = (
     (
         "Gate",
@@ -188,6 +212,25 @@ GROUPS: tuple[tuple[str, tuple[CommandSpec, ...]], ...] = (
                 summary="Move image digests to what their tags name now",
                 configure=gate_commands.configure_pin_images,
                 handler=gate_commands.cmd_pin_images,
+            ),
+        ),
+    ),
+    (
+        "Images",
+        (
+            CommandSpec(
+                name="images",
+                display="images --version <v>",
+                summary="Build every image into the local daemon as <v> and latest",
+                configure=_configure_images,
+                handler=_cmd_images,
+            ),
+            CommandSpec(
+                name="smoke",
+                display="smoke --version <v>",
+                summary="Start compose.yaml's set from the <v> images and check its health",
+                configure=_configure_smoke,
+                handler=_cmd_smoke,
             ),
         ),
     ),

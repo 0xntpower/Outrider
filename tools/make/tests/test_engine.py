@@ -82,9 +82,16 @@ def test_steps_for_buildtools_by_phase() -> None:
     ]
 
 
-def test_steps_for_repo_runs_the_pins_check() -> None:
-    assert labels(gate.steps_for(Path(), REPO)) == ["pins"]
-    assert gate.steps_for(Path(), REPO, "test") == []
+def test_steps_for_repo_runs_pins_first_then_the_tree_checks(tmp_path: Path) -> None:
+    assert labels(gate.steps_for(tmp_path, REPO)) == ["pins", "hadolint", "compose config"]
+    (tmp_path / ".github" / "workflows").mkdir(parents=True)
+    assert labels(gate.steps_for(tmp_path, REPO)) == [
+        "pins",
+        "actionlint",
+        "hadolint",
+        "compose config",
+    ]
+    assert gate.steps_for(tmp_path, REPO, "test") == []
 
 
 def test_steps_for_server_by_phase() -> None:

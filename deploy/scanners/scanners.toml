@@ -1,0 +1,18 @@
+# The scanners Outrider bundles, one [[scanner]] table each. Only
+# /scanner-upgrade moves an entry, after the scanner's contract tests pass.
+#
+# Each table holds, all as strings:
+#
+#   name      The scanner's short name. Its image is
+#             ghcr.io/0xntpower/outrider-<name> and its container
+#             outrider-<name>.
+#   image     The upstream image its Dockerfile builds FROM, as repo:tag.
+#   releases  Where its new releases are looked up: "github:<owner>/<repo>"
+#             for GitHub releases, or "registry" for the image's tags.
+#   channel   "lts" when the project publishes an LTS line. Otherwise
+#             "stable", the newest stable release, never a pre-release,
+#             nightly or weekly build.
+#   version   The pinned upstream version.
+#   digest    The pinned image's index digest, sha256:<hex>.
+#
+# No scanner is bundled yet.
