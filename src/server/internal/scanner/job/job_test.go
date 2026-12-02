@@ -1,0 +1,191 @@
+package job_test
+
+import (
+	"bytes"
+	"encoding/hex"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"strings"
+	"testing"
+
+	"outrider/internal/scanner/job"
+)
+
+func TestLevelAndStateText(t *testing.T) {
+	levels := map[string]job.Level{"safe": job.Safe, "attack": job.Attack}
+	for name, want := range levels {
+		got, err := job.ParseLevel(name)
+		if err != nil {
+			t.Fatalf("ParseLevel(%q): %v", name, err)
+		}
+		if got != want || got.String() != name {
+			t.Fatalf("ParseLevel(%q) = %v, want %v", name, got, want)
+		}
+		text, err := got.MarshalText()
+		if err != nil || string(text) != name {
+			t.Fatalf("MarshalText() = %q, %v, want %q", text, err, name)
+		}
+		var back job.Level
+		if err := back.UnmarshalText(text); err != nil || back != want {
+			t.Fatalf("UnmarshalText(%q) = %v, %v, want %v", text, back, err, want)
+		}
+	}
+	for _, bad := range []string{"", "Safe", "active"} {
+		if _, err := job.ParseLevel(bad); err == nil {
+			t.Fatalf("ParseLevel(%q) succeeded", bad)
+		}
+	}
+	var level job.Level
+	if _, err := level.MarshalText(); err == nil {
+		t.Fatal("MarshalText of the unset level succeeded")
+	}
+
+	states := map[string]job.State{
+		"running":   job.Running,
+		"completed": job.Completed,
+		"failed":    job.Failed,
+		"cancelled": job.Cancelled,
+		"timed_out": job.TimedOut,
+	}
+	for name, want := range states {
+		if got := want.String(); got != name {
+			t.Fatalf("String() = %q, want %q", got, name)
+		}
+		text, err := want.MarshalText()
+		if err != nil || string(text) != name {
+			t.Fatalf("MarshalText() = %q, %v, want %q", text, err, name)
+		}
+		var back job.State
+		if err := back.UnmarshalText(text); err != nil || back != want {
+			t.Fatalf("UnmarshalText(%q) = %v, %v, want %v", text, back, err, want)
+		}
+		if got := want.Terminal(); got != (want != job.Running) {
+			t.Fatalf("%v.Terminal() = %v", want, got)
+		}
+	}
+	var state job.State
+	if err := state.UnmarshalText([]byte("done")); err == nil {
+		t.Fatal(`UnmarshalText("done") succeeded`)
+	}
+	if _, err := state.MarshalText(); err == nil {
+		t.Fatal("MarshalText of the unset state succeeded")
+	}
+	if state.Terminal() {
+		t.Fatal("the unset state is terminal")
+	}
+	if !job.TimedOut.Terminal() || job.Running.Terminal() {
+		t.Fatal("TimedOut must be terminal and Running must not")
+	}
+}
+
+const secret = "s3ss10n-t0ken"
+
+func sessionHeaders() job.Headers {
+	return job.Headers{
+		{Name: "Cookie", Value: "sid=" + secret},
+		{Name: "Authorization", Value: "Bearer " + secret},
+	}
+}
+
+func TestHeadersNeverShowValues(t *testing.T) {
+	headers := sessionHeaders()
+	secretHex := hex.EncodeToString([]byte(secret))
+	leaks := func(out string) bool {
+		return strings.Contains(out, secret) || strings.Contains(strings.ToLower(out), secretHex)
+	}
+
+	named := map[string]string{
+		"Sprint(header)": fmt.Sprint(headers[0]),
+		"%v %+v":         fmt.Sprintf("%v %+v", headers, headers),
+	}
+	for what, out := range named {
+		if !strings.Contains(out, "Cookie") || leaks(out) {
+			t.Fatalf("%s = %q, want the names without the values", what, out)
+		}
+	}
+
+	values := map[string]any{
+		"header":         headers[0],
+		"header pointer": &headers[0],
+		"headers":        headers,
+		"job":            job.Job{ID: "7-zap", Headers: headers},
+		"job pointer":    &job.Job{ID: "7-zap", Headers: headers},
+	}
+	for what, v := range values {
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%X", "%d"} {
+			if out := fmt.Sprintf(verb, v); leaks(out) {
+				t.Fatalf("%s with %s shows a value: %s", what, verb, out)
+			}
+		}
+	}
+
+	var buf bytes.Buffer
+	handlers := map[string]slog.Handler{
+		"json": slog.NewJSONHandler(&buf, nil),
+		"text": slog.NewTextHandler(&buf, nil),
+	}
+	for name, h := range handlers {
+		buf.Reset()
+		slog.New(h).InfoContext(t.Context(), "job",
+			"headers", headers,
+			"header", headers[0],
+			"job", job.Job{ID: "7-zap", Level: job.Safe, Headers: headers},
+		)
+		out := buf.String()
+		if !strings.Contains(out, "Cookie") || !strings.Contains(out, "Authorization") || leaks(out) {
+			t.Fatalf("%s log line = %s, want the names without the values", name, out)
+		}
+	}
+}
+
+func TestValidateHeadersRejectsInjection(t *testing.T) {
+	eleven := make(job.Headers, 0, 11)
+	for i := range 11 {
+		eleven = append(eleven, job.Header{Name: "X-Session-" + strconv.Itoa(i), Value: "v"})
+	}
+	ten := eleven[:10]
+	accepted := map[string]job.Headers{
+		"none":                    nil,
+		"cookie and bearer token": {{Name: "Cookie", Value: "a=b, c=d"}, {Name: "Authorization", Value: "Bearer x"}},
+		"ten headers":             ten,
+		"value of 8 KiB":          {{Name: "Cookie", Value: strings.Repeat("a", 8*1024)}},
+		"token punctuation":       {{Name: "X-Api_Key.v2!#$%&'*+^`|~", Value: "x"}},
+	}
+	for name, h := range accepted {
+		if err := job.ValidateHeaders(h); err != nil {
+			t.Fatalf("%s: ValidateHeaders: %v", name, err)
+		}
+	}
+
+	good := job.Header{Name: "Cookie", Value: "a=b"}
+	refused := []struct {
+		name     string
+		headers  job.Headers
+		position int
+	}{
+		{"empty name", job.Headers{good, {Name: "", Value: "tok3n"}}, 2},
+		{"space in name", job.Headers{{Name: "X Session", Value: "tok3n"}}, 1},
+		{"colon in name", job.Headers{good, {Name: "Authorization: Bearer tok3n", Value: ""}}, 2},
+		{"non-ASCII name", job.Headers{{Name: "X-Sessión", Value: "tok3n"}}, 1},
+		{"CR in value", job.Headers{good, good, {Name: "Cookie", Value: "tok3n\rX: y"}}, 3},
+		{"LF in value", job.Headers{{Name: "Cookie", Value: "tok3n\nSet-Cookie: y"}}, 1},
+		{"NUL in value", job.Headers{good, {Name: "Cookie", Value: "tok3n\x00"}}, 2},
+		{"more than 10 headers", eleven, 11},
+		{"value over 8 KiB", job.Headers{{Name: "Cookie", Value: "tok3n" + strings.Repeat("a", 8*1024)}}, 1},
+	}
+	for _, c := range refused {
+		t.Run(c.name, func(t *testing.T) {
+			err := job.ValidateHeaders(c.headers)
+			if err == nil {
+				t.Fatal("ValidateHeaders succeeded")
+			}
+			if want := "header " + strconv.Itoa(c.position) + ":"; !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q does not name %q", err, want)
+			}
+			if strings.Contains(err.Error(), "tok3n") {
+				t.Fatalf("error %q shows the session", err)
+			}
+		})
+	}
+}
