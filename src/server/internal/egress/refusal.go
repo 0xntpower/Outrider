@@ -16,6 +16,12 @@ import (
 // maxRefusalLogSize caps a read of one scan's refusal log.
 const maxRefusalLogSize = 16 << 20
 
+// maxRefusals caps the records one read returns. Egress logs each host, port
+// and reason at most once per scan, so a real log stays far below it. Without
+// it, a log egress filled with tiny lines that decode would cost the server
+// millions of records.
+const maxRefusals = 10000
+
 // refusalLogExt ends the name of every scan's refusal log.
 const refusalLogExt = ".jsonl"
 
@@ -59,30 +65,36 @@ func AppendRefusal(dir string, r Refusal) error {
 }
 
 // ReadRefusals reads the refusals of one scan in the order egress logged
-// them. A missing log is an empty list, and a log over 16 MiB is an error.
+// them. A missing log is an empty list. A log over 16 MiB, or with more than
+// 10000 refusals, is an error.
 //
 // The last line may still lack its newline while egress writes it. It is left
 // for the next read, since a line is whole only once its newline is there.
 func ReadRefusals(dir string, scanID int64) ([]Refusal, error) {
 	name := refusalLog(scanID)
+	path := filepath.Join(dir, name)
 	var b []byte
 	err := inDir(dir, func(r *os.Root) (err error) {
 		b, _, err = readCapped(r, name, maxRefusalLogSize)
 		return err
 	})
 	if err != nil {
-		return nil, fmt.Errorf("read refusal log %s: %w", filepath.Join(dir, name), err)
+		return nil, fmt.Errorf("read refusal log %s: %w", path, err)
 	}
-	out := make([]Refusal, 0, bytes.Count(b, []byte("\n")))
+	// Egress writes the file, so its line count sizes nothing past the cap.
+	out := make([]Refusal, 0, min(bytes.Count(b, []byte("\n")), maxRefusals))
 	n := 0
 	for line := range bytes.Lines(b) {
 		n++
 		if !bytes.HasSuffix(line, []byte("\n")) {
 			break
 		}
+		if len(out) == maxRefusals {
+			return nil, fmt.Errorf("refusal log %s holds more than %d refusals", path, maxRefusals)
+		}
 		var r Refusal
 		if err := json.Unmarshal(line, &r); err != nil {
-			return nil, fmt.Errorf("decode refusal log %s line %d: %w", filepath.Join(dir, name), n, err)
+			return nil, fmt.Errorf("decode refusal log %s line %d: %w", path, n, err)
 		}
 		out = append(out, r)
 	}
