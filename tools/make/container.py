@@ -4,9 +4,13 @@ outrider-build:local image, on every OS.
 The image is the only build environment: the same toolchain and gate steps run
 on a workstation and in CI. Host prerequisites are Docker and Python 3.11 or
 later, which runs this module and nothing else. The repo is bind-mounted at
-/workspace, the Docker socket is mounted so the gate can build images and run
-compose through the host's daemon, and the Go, golangci-lint and npm caches and
-src/web/node_modules live in named volumes.
+/workspace, and the Go, golangci-lint and npm caches and src/web/node_modules
+live in named volumes.
+
+The host's Docker socket is mounted only for a command that needs the daemon
+(images, smoke, pin-images, flagged in cli.py's registry). The socket is root
+on the host to whoever holds it, and the gate runs third-party npm code, so
+every other command runs without it.
 
 Everything here runs on the host's Python, so it stays on the standard library
 and Python 3.11.
@@ -128,21 +132,24 @@ def host_user() -> HostUser | None:
         socket_gid: int | None = os.stat(DOCKER_SOCKET).st_gid
     except OSError:
         # No socket at the default path: the run gets no group for it, and a
-        # docker step in the gate fails on docker's own error.
+        # command that needs the daemon fails on docker's own error.
         socket_gid = None
     return HostUser(uid=os.getuid(), gid=os.getgid(), socket_gid=socket_gid)
 
 
 def user_args(user: HostUser | None) -> list[str]:
-    """`docker run` options that run as user, none for root or no user.
-
-    A uid other than root also joins the socket's group, or every docker step
-    in the gate is refused the socket.
-    """
+    """`docker run` options that run as user, none for root or no user."""
     if user is None or user.uid == 0:
         return []
-    args = [f"--user={user.uid}:{user.gid}"]
-    if user.socket_gid is not None:
+    return [f"--user={user.uid}:{user.gid}"]
+
+
+def daemon_args(user: HostUser | None) -> list[str]:
+    """`docker run` options that hand a command run as user the host's daemon:
+    the socket, and for a uid other than root the socket's group, or every
+    docker call it makes is refused the socket."""
+    args = ["-v", f"{DOCKER_SOCKET}:{DOCKER_SOCKET}"]
+    if user is not None and user.uid != 0 and user.socket_gid is not None:
         args.append(f"--group-add={user.socket_gid}")
     return args
 
@@ -236,6 +243,7 @@ def docker_run_args(
     Pure: everything it reads comes in as an argument. env is the host
     environment the CI and proxy variables are taken from. user is host_user()'s
     answer. options are further `docker run` options, placed before the mounts.
+    No socket is mounted unless options carry daemon_args.
 
     The repo path goes in as the host spells it. The command reaches docker
     through subprocess with no shell, so Git Bash's MSYS path conversion never
@@ -256,8 +264,6 @@ def docker_run_args(
         *options,
         "-v",
         f"{repo_root}:{WORKSPACE}",
-        "-v",
-        f"{DOCKER_SOCKET}:{DOCKER_SOCKET}",
         *volume_args(user, repo_root),
         "-e",
         f"{IN_CONTAINER_VAR}=1",
@@ -468,9 +474,9 @@ def _run_to_exit(args: Sequence[str]) -> int:
             return proc.wait()
 
 
-def exec_in_container(repo_root: Path) -> int:
+def exec_in_container(repo_root: Path, *, docker: bool) -> int:
     """Run this make.py invocation (sys.argv) in the build container and return
-    its exit code.
+    its exit code. docker says whether the command needs the host's daemon.
 
     The single owner of the invocation contract: CI and every workflow call
     make.py and inherit it, never a hand-rolled docker run.
@@ -484,12 +490,13 @@ def exec_in_container(repo_root: Path) -> int:
     # piped stdin, and a piped stdout (CI, tee, Git Bash's mintty) must not
     # receive terminal control sequences.
     tty = ["-it"] if sys.stdin.isatty() and sys.stdout.isatty() else []
+    daemon = daemon_args(user) if docker else []
     args = docker_run_args(
         repo_root,
         sys.argv[1:],
         os.environ,
         user=user,
-        options=[*tty, *_git_args(repo_root)],
+        options=[*tty, *daemon, *_git_args(repo_root)],
     )
     sys.stdout.flush()
     sys.stderr.flush()
