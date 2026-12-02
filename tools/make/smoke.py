@@ -44,28 +44,35 @@ def smoke_override(
     project: str, services: Sequence[str], *, ci_run: str = "", cgroup: str = ""
 ) -> str:
     """The compose override that lets project run beside a live install: each
-    service named <service>-<project> and publishing no port, and the data
-    volume declared.
+    service named <service>-<project>, publishing no port and never restarted,
+    and the data volume declared.
 
-    ci_run, when not empty, labels every container with the CI run that
-    removes it if the run is cancelled. cgroup, when not empty, is the parent
-    cgroup every container goes under. Both are what make.py gives every
-    container it starts.
+    No restart policy: compose.yaml's would bring a hard-killed smoke run
+    back with the daemon. ci_run, when not empty, labels every container, the
+    default network and the data volume with the CI run whose cleanup removes
+    them if the run is cancelled. cgroup, when not empty, is the parent cgroup
+    every container goes under. Both are what make.py gives every container
+    it starts.
     """
+    # A JSON string is a valid YAML scalar, quoted, so neither value can be
+    # read as a number or break the document.
+    label = ["    labels:", f"      {container.CI_RUN_LABEL}: {json.dumps(ci_run)}"]
     lines = ["services:"]
     for service in services:
         lines += [
             f"  {service}:",
             f"    container_name: {service}-{project}",
             "    ports: !reset []",
+            '    restart: "no"',
         ]
-        # A JSON string is a valid YAML scalar, quoted, so neither value can
-        # be read as a number or break the document.
         if cgroup:
             lines.append(f"    cgroup_parent: {json.dumps(cgroup)}")
         if ci_run:
-            lines += ["    labels:", f"      {container.CI_RUN_LABEL}: {json.dumps(ci_run)}"]
-    lines += ["volumes:", f"  {DATA_VOLUME}: {{}}"]
+            lines += label
+    if ci_run:
+        lines += ["networks:", "  default:", *label, "volumes:", f"  {DATA_VOLUME}:", *label]
+    else:
+        lines += ["volumes:", f"  {DATA_VOLUME}: {{}}"]
     return "\n".join(lines) + "\n"
 
 
