@@ -182,8 +182,8 @@ python make.py release-check
    gh pr checks <number> --repo 0xntpower/Outrider --watch
    ```
 
-   Once CI passes, merge with a merge commit, so `main` stays an ancestor of
-   `dev`:
+   Once CI passes, merge with a merge commit, so `dev`'s released head stays
+   in `main`'s history and the next release's merge has `dev`'s tree:
 
    ```bash
    gh pr merge <number> --repo 0xntpower/Outrider --merge

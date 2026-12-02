@@ -116,7 +116,7 @@ Dependabot never watches Dockerfiles, and it skips `@biomejs/biome`, whose versi
 - Workflows call `make.py`. Never add hand-copied check steps to one.
 - `VERSION` holds plain SemVer, `X.Y.Z`. A release raises it above the newest `v*` tag, and `CHANGELOG.md` gives it a `## X.Y.Z` section. `make.py release-check` checks both.
 - `.github/workflows/release.yml` runs on every push to `main`. It publishes only when the push is the merge of one pull request from `dev` whose head passed the `gate` check and has this commit's tree, and `release-check` passes. Then it builds every image, runs `make.py smoke`, pushes `<version>` and `latest` to GHCR, and creates the GitHub Release `v<VERSION>` with `compose.yaml`, `env.example` and the version's `CHANGELOG.md` section as its notes.
-- Merge a release pull request with a merge commit, so `main` stays an ancestor of `dev` and the next release's merge has `dev`'s tree.
+- Merge a release pull request with a merge commit, so `dev`'s released head stays in `main`'s history and the next release's merge has `dev`'s tree.
 - **A release that changes `compose.yaml` says so at the top of its `CHANGELOG.md` section,** with the step to fetch the new file, for example: "Download `compose.yaml` from this release over the one beside your `.env`, then run `docker compose up -d`." Pulling images never brings a compose change to an install.
 - Actions are pinned by commit SHA with the version in a comment, and each workflow takes the least `permissions` it needs.
 
