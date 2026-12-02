@@ -214,15 +214,23 @@ func TestDirNeverFollowsALinkOutside(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	for _, name := range []string{job.CancelFile, job.StatusFile, job.FindingsFile} {
+	for _, name := range []string{job.CancelFile, job.StatusFile, job.FindingsFile, job.JobFile + ".tmp"} {
 		if err := os.Symlink(outside, filepath.Join(dir, name)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	d := job.NewDir(dir)
 
-	if err := d.Cancel(); err == nil {
-		t.Fatal("Cancel wrote through a link out of the directory")
+	if err := d.Submit(sampleJob()); err == nil {
+		t.Fatal("Submit wrote through a link out of the directory")
+	}
+	// Cancel renames its file over the link, so the link goes and the file
+	// outside stays as it was.
+	if err := d.Cancel(); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+	if fi, err := os.Lstat(filepath.Join(dir, job.CancelFile)); err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("cancel after Cancel: %v, %v", fi, err)
 	}
 	if _, _, err := d.Status(); err == nil {
 		t.Fatal("Status read through a link out of the directory")
