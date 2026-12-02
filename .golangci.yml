@@ -157,8 +157,8 @@ linters:
           - gocritic
         text: 'hugeParam'
 formatters:
-  # gofmt is the formatting authority. No edit hook formats Go here, so a
-  # drifted file fails the gate.
+  # gofmt is the formatting authority. The goimports edit hook is best-effort
+  # and runs only where the host has goimports, so a drifted file fails the gate.
   enable:
     - gofmt
   exclusions:
