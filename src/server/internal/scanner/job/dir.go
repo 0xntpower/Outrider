@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -18,6 +19,14 @@ const (
 	FindingsFile = "findings.json"
 	CancelFile   = "cancel"
 	WorkDir      = "work"
+)
+
+// The most a read takes from each file. The scanner side can write every file
+// in the directory, so a larger file is an error, never a truncated parse.
+const (
+	maxJobSize      = 1 << 20
+	maxStatusSize   = 64 << 10
+	maxFindingsSize = 64 << 20
 )
 
 // ErrPending is returned by Submit while the directory still holds a job.
@@ -75,7 +84,7 @@ func (d Dir) Submit(j Job) error {
 // Status reads status.json. ok is false while the runner has not written one.
 // A status without a state is an error.
 func (d Dir) Status() (s Status, ok bool, err error) {
-	s, ok, err = read[Status](d, StatusFile)
+	s, ok, err = read[Status](d, StatusFile, maxStatusSize)
 	if err != nil || !ok {
 		return Status{}, false, err
 	}
@@ -88,7 +97,7 @@ func (d Dir) Status() (s Status, ok bool, err error) {
 // Findings reads findings.json. A missing file is an error that matches
 // fs.ErrNotExist.
 func (d Dir) Findings() ([]finding.Finding, error) {
-	found, ok, err := read[[]finding.Finding](d, FindingsFile)
+	found, ok, err := read[[]finding.Finding](d, FindingsFile, maxFindingsSize)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +132,7 @@ func (d Dir) Clear() error {
 
 // Job reads job.json. ok is false while no job is pending.
 func (d Dir) Job() (Job, bool, error) {
-	return read[Job](d, JobFile)
+	return read[Job](d, JobFile, maxJobSize)
 }
 
 // WriteStatus replaces status.json with s.
@@ -185,15 +194,24 @@ func (d Dir) in(fn func(*os.Root) error) error {
 	return nil
 }
 
-// read decodes the named file. ok is false when the file does not exist.
-func read[T any](d Dir, name string) (v T, ok bool, err error) {
+// read decodes the named file, refusing one larger than limit bytes. ok is
+// false when the file does not exist.
+func read[T any](d Dir, name string, limit int64) (v T, ok bool, err error) {
 	err = d.in(func(r *os.Root) error {
-		b, err := r.ReadFile(name)
+		f, err := r.Open(name)
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		if err != nil {
 			return err
+		}
+		defer f.Close()
+		b, err := io.ReadAll(io.LimitReader(f, limit+1))
+		if err != nil {
+			return fmt.Errorf("read %s: %w", name, err)
+		}
+		if int64(len(b)) > limit {
+			return fmt.Errorf("%s is larger than %d bytes", name, limit)
 		}
 		if err := json.Unmarshal(b, &v); err != nil {
 			return fmt.Errorf("decode %s: %w", name, err)
