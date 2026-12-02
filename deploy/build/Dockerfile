@@ -60,6 +60,18 @@ RUN . /tmp/tool-versions.env \
  && echo "${HADOLINT_SHA256}  /usr/local/bin/hadolint" | sha256sum -c - \
  && chmod 0755 /usr/local/bin/hadolint
 
+# actionlint finds shellcheck on PATH and runs it on every run: script. When it
+# is missing actionlint says nothing and skips that check, so the version call
+# fails the build on a binary that cannot run here.
+RUN . /tmp/tool-versions.env \
+ && curl -fsSL -o /tmp/shellcheck.tar.gz \
+      "https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.gz" \
+ && echo "${SHELLCHECK_SHA256}  /tmp/shellcheck.tar.gz" | sha256sum -c - \
+ && tar -xzf /tmp/shellcheck.tar.gz -C /usr/local/bin --strip-components=1 \
+      "shellcheck-${SHELLCHECK_VERSION}/shellcheck" \
+ && rm /tmp/shellcheck.tar.gz \
+ && shellcheck --version
+
 # ldconfig registers the copied libpython. The import check fails the build
 # when a base image bump drops a shared library the copied interpreter needs.
 # pyright comes from npm, since the PyPI wrapper downloads Node at first run.

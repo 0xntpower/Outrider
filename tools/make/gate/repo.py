@@ -45,7 +45,8 @@ def pins(root: Path) -> TaskResult:
 
 
 def actionlint(root: Path) -> TaskResult:
-    """actionlint over every workflow, which it finds from the repo root."""
+    """actionlint over every workflow, which it finds from the repo root, with
+    the image's shellcheck on their run: scripts."""
     run = runner.run(["actionlint"], cwd=root, timeout_s=_STEP_TIMEOUT_S)
     return TaskResult.from_run(run, "actionlint")
 
