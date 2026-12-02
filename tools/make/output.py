@@ -14,6 +14,7 @@ class Color(Enum):
     BOLD = "\033[1m"
     RED = "\033[38;5;203m"
     GREEN = "\033[38;5;114m"
+    YELLOW = "\033[38;5;221m"
     CYAN = "\033[38;5;116m"
     GRAY = "\033[38;5;245m"
     WHITE = "\033[38;5;252m"
@@ -53,6 +54,19 @@ def error(msg: str, detail_text: str = "") -> None:
 def detail(msg: str) -> None:
     """Print an indented gray detail line."""
     print(f"       {c(Color.GRAY, msg)}")
+
+
+_SECONDS_PER_MINUTE = 60.0
+
+
+def format_duration(seconds: float) -> str:
+    """Elapsed seconds as 850ms, 4.2s or 1m 3.0s."""
+    if seconds < 1.0:
+        return f"{seconds * 1000:.0f}ms"
+    if seconds < _SECONDS_PER_MINUTE:
+        return f"{seconds:.1f}s"
+    minutes = int(seconds // _SECONDS_PER_MINUTE)
+    return f"{minutes}m {seconds % _SECONDS_PER_MINUTE:.1f}s"
 
 
 def header(title: str) -> None:

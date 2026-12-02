@@ -7,6 +7,7 @@ the host, and otherwise runs the command in the build container, where
 tools.make.cli dispatches it.
 """
 
+import os
 import sys
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -26,15 +27,19 @@ class _Reconfigurable(Protocol):
     """A stream whose encoding can be changed once open, as io.TextIOWrapper's
     can. A replaced stream (a test's capture, say) may not offer it."""
 
-    def reconfigure(self, *, encoding: str) -> None: ...
+    def reconfigure(self, *, encoding: str, line_buffering: bool) -> None: ...
 
 
 # Emit UTF-8 regardless of the host locale: piped output on Windows defaults to
 # the legacy code page, which cannot encode the CLI's box-drawing glyphs, and
 # `python make.py -h | more` would crash before reaching the container.
+# Line buffering: inside the container stdout is always a pipe, which Python
+# buffers by the block. The gate's step lines would then appear only when the
+# run ends (and never, if CI cancels it), and after the stderr lines written
+# beside them.
 for _stream in (sys.stdout, sys.stderr):
     if isinstance(_stream, _Reconfigurable):
-        _stream.reconfigure(encoding="utf-8")
+        _stream.reconfigure(encoding="utf-8", line_buffering=True)
 
 
 if __name__ == "__main__":
@@ -48,17 +53,23 @@ if __name__ == "__main__":
     # these imports cannot precede it.
     from tools.make import cli, container
 
-    if not sys.argv[1:] or sys.argv[1] in ("-h", "--help"):
-        cli.print_help()
-        sys.exit(0)
-
-    if not sys.argv[1].startswith("-") and sys.argv[1] not in cli.COMMAND_NAMES:
-        cli.suggest_command(sys.argv[1])
-
     try:
+        if not sys.argv[1:] or sys.argv[1] in ("-h", "--help"):
+            cli.print_help()
+            sys.exit(0)
+
+        if not sys.argv[1].startswith("-") and sys.argv[1] not in cli.COMMAND_NAMES:
+            cli.suggest_command(sys.argv[1])
+
         if container.should_use_container() and sys.argv[1] not in cli.HOST_COMMANDS:
             sys.exit(container.exec_in_container(REPO_ROOT))
         sys.exit(cli.main(REPO_ROOT))
     except KeyboardInterrupt:
         print("\nCancelled", file=sys.stderr)
         sys.exit(130)
+    except BrokenPipeError:
+        # The reader went away (`make.py -h | head`). Point stdout at devnull
+        # so the interpreter's last flush cannot raise again, as the Python
+        # docs on SIGPIPE advise, and stop.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
