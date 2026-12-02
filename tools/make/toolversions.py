@@ -75,25 +75,39 @@ def check_versions(root: Path) -> list[str]:
     return problems
 
 
-def _consumers(root: Path) -> list[tuple[Path, Checker]]:
-    """Every pin consumer that exists, with the check that applies to it.
+def repo_files(root: Path) -> list[Path]:
+    """Every file in the tree a pin can sit in, directory by directory, each
+    sorted by name.
 
-    go.mod files and Dockerfiles are found wherever they sit. A directory
-    holding its own .git is a nested checkout (a worktree under
-    .claude/worktrees, say), pinned by its own branch, and is not entered.
+    .git, node_modules and _dist are pruned. A directory holding its own .git
+    is a nested checkout (a worktree under .claude/worktrees, say), pinned by
+    its own branch, and is not entered.
     """
-    found: list[tuple[Path, Checker]] = []
+    found: list[Path] = []
     top = os.fspath(root)
     for dirpath, dirnames, filenames in os.walk(top):
         if dirpath != top and (".git" in dirnames or ".git" in filenames):
             dirnames.clear()
             continue
         dirnames[:] = sorted(d for d in dirnames if d not in _PRUNED_DIRS)
-        for name in sorted(filenames):
-            if name == "go.mod":
-                found.append((Path(dirpath, name), _check_go_mod))
-            elif name == "Dockerfile" or name.endswith(".Dockerfile"):
-                found.append((Path(dirpath, name), _check_dockerfile))
+        found.extend(Path(dirpath, name) for name in sorted(filenames))
+    return found
+
+
+def is_dockerfile(name: str) -> bool:
+    """A file name docker build reads as a Dockerfile."""
+    return name == "Dockerfile" or name.endswith(".Dockerfile")
+
+
+def _consumers(root: Path) -> list[tuple[Path, Checker]]:
+    """Every pin consumer that exists, with the check that applies to it.
+    go.mod files and Dockerfiles are found wherever repo_files finds them."""
+    found: list[tuple[Path, Checker]] = []
+    for path in repo_files(root):
+        if path.name == "go.mod":
+            found.append((path, _check_go_mod))
+        elif is_dockerfile(path.name):
+            found.append((path, _check_dockerfile))
     web: tuple[tuple[str, Checker], ...] = (
         ("package.json", _check_package_json),
         ("biome.json", _check_biome_schema),
