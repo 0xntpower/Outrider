@@ -146,7 +146,7 @@ def _configure_clean(p: argparse.ArgumentParser) -> None:
 
 
 def _cmd_images(root: Path, args: argparse.Namespace) -> int:
-    """Build every image into the local daemon, tagged the version and latest."""
+    """Build every image into the local daemon, tagged the version alone."""
     output.header("Outrider Images")
     version: str = args.version
     commit: str = args.commit
@@ -220,8 +220,8 @@ GROUPS: tuple[tuple[str, tuple[CommandSpec, ...]], ...] = (
         (
             CommandSpec(
                 name="images",
-                display="images --version <v>",
-                summary="Build every image into the local daemon as <v> and latest",
+                display="images --version <v> [--commit <sha>]",
+                summary="Build every image into the local daemon, tagged <v> alone",
                 configure=_configure_images,
                 handler=_cmd_images,
             ),
@@ -263,7 +263,8 @@ HOST_COMMANDS: frozenset[str] = frozenset(spec.name for spec in _SPECS if spec.h
 
 _SPEC_BY_NAME: dict[str, CommandSpec] = {spec.name: spec for spec in _SPECS}
 
-_CMD_COL_WIDTH = 28
+# Spaces between the widest command form and its summary.
+_CMD_COL_GAP = 2
 
 _SUGGEST_CUTOFF = 0.6
 
@@ -275,10 +276,11 @@ def print_help() -> None:
     print()
     print(f"  {output.c(output.Color.GRAY, 'Usage:')} make.py <command> [options]")
     print()
+    width = max(len(spec.shown) for spec in _SPECS) + _CMD_COL_GAP
     for group_name, specs in GROUPS:
         print(f"  {output.c(output.Color.CYAN, group_name)}")
         for spec in specs:
-            print(f"    {spec.shown:<{_CMD_COL_WIDTH}}{output.c(output.Color.GRAY, spec.summary)}")
+            print(f"    {spec.shown:<{width}}{output.c(output.Color.GRAY, spec.summary)}")
         print()
     names = ", ".join([*(target.name for target in targets.TARGETS), targets.ALL])
     print(f"  {output.c(output.Color.GRAY, 'Targets:')} {names}")
