@@ -79,7 +79,7 @@ Every command except `clean` re-executes inside `outrider-build:local`, built fr
 - The repo is bind-mounted at `/workspace`. Only `images`, `smoke` and `pin-images` get the host's Docker socket, through the `docker` flag on their `CommandSpec` in `cli.py`. The socket is root on the host to whoever holds it, and the gate runs third-party npm code, so every other command runs without it. `src/web/.npmrc` sets `ignore-scripts`, so no dependency runs code when it installs.
 - The Go module, Go build, golangci-lint and npm caches are named volumes shared by every checkout of one user. `src/web/node_modules` is a volume per checkout, named from a hash of the checkout's path, because `npm ci` empties the tree before it installs and a shared volume would vanish under another worktree's gate. `make.py clean` removes them all.
 - On a Linux host the container runs as the host's uid. Docker Desktop runs it as root.
-- `OUTRIDER_BUILD_CGROUP_PARENT` puts every container `make.py` starts under one cgroup, which is how Beast's CI memory cap reaches them. `OUTRIDER_CI_RUN` labels them so a CI job can remove what a cancelled run left behind. Both are unset outside CI.
+- `OUTRIDER_BUILD_CGROUP_PARENT` puts every container `make.py` starts, and the steps of every image it builds, `outrider-build:local` included, under one cgroup, which is how Beast's CI memory cap reaches them. `OUTRIDER_CI_RUN` labels them so a CI job can remove what a cancelled run left behind. Both are unset outside CI.
 
 ### What the gate holds you to
 
