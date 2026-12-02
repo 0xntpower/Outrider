@@ -1,0 +1,295 @@
+// Package job is the contract between the server and the runner inside each
+// scanner container. The two share no network. Each scanner has a volume that
+// only it and the server mount, and one job at a time passes through a
+// directory on it (see Dir). Both sides import this package, so the file names
+// and formats cannot drift apart.
+//
+// A Job carries the owner's session headers. They reach the runner through
+// job.json and nowhere else: Header, Headers and Job redact the values in every
+// fmt verb and in slog output, and only their JSON form keeps them.
+//
+// The types are plain values with no synchronization.
+package job
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Level is how hard a scan may hit a site. The zero value means unset and is
+// not a level, so it neither marshals nor parses.
+type Level int
+
+// The levels.
+const (
+	// Safe crawls and runs passive and non-intrusive checks only.
+	Safe Level = iota + 1
+	// Attack adds active attack payloads, such as injection and XSS.
+	Attack
+)
+
+var levelNames = [...]string{
+	Safe:   "safe",
+	Attack: "attack",
+}
+
+// ParseLevel reads the text form, "safe" or "attack", in lowercase only.
+// Anything else is an error.
+func ParseLevel(s string) (Level, error) {
+	for l := Safe; l <= Attack; l++ {
+		if levelNames[l] == s {
+			return l, nil
+		}
+	}
+	return 0, fmt.Errorf("unknown level %q", s)
+}
+
+func (l Level) valid() bool {
+	return l >= Safe && l <= Attack
+}
+
+// String returns the text form, or Level(n) for a value that is not a level.
+func (l Level) String() string {
+	if !l.valid() {
+		return "Level(" + strconv.Itoa(int(l)) + ")"
+	}
+	return levelNames[l]
+}
+
+// MarshalText returns the text form. It fails on a value that is not a level,
+// the unset zero included, so no job is written without one.
+func (l Level) MarshalText() ([]byte, error) {
+	if !l.valid() {
+		return nil, fmt.Errorf("marshal %v: not a level", l)
+	}
+	return []byte(levelNames[l]), nil
+}
+
+// UnmarshalText parses the text form as ParseLevel does, and leaves l
+// unchanged on an error.
+func (l *Level) UnmarshalText(b []byte) error {
+	v, err := ParseLevel(string(b))
+	if err != nil {
+		return err
+	}
+	*l = v
+	return nil
+}
+
+// State is where a job stands, as the runner reports it in status.json. The
+// zero value means unset and is not a state, so it neither marshals nor
+// parses.
+type State int
+
+// The states. A job starts Running and ends in one of the others.
+const (
+	Running State = iota + 1
+	Completed
+	Failed
+	Cancelled
+	TimedOut
+)
+
+var stateNames = [...]string{
+	Running:   "running",
+	Completed: "completed",
+	Failed:    "failed",
+	Cancelled: "cancelled",
+	TimedOut:  "timed_out",
+}
+
+func (s State) valid() bool {
+	return s >= Running && s <= TimedOut
+}
+
+// Terminal reports whether the job has ended: every state but Running. The
+// unset zero has not ended.
+func (s State) Terminal() bool {
+	return s.valid() && s != Running
+}
+
+// String returns the text form, or State(n) for a value that is not a state.
+func (s State) String() string {
+	if !s.valid() {
+		return "State(" + strconv.Itoa(int(s)) + ")"
+	}
+	return stateNames[s]
+}
+
+// MarshalText returns the text form. It fails on a value that is not a state,
+// the unset zero included.
+func (s State) MarshalText() ([]byte, error) {
+	if !s.valid() {
+		return nil, fmt.Errorf("marshal %v: not a state", s)
+	}
+	return []byte(stateNames[s]), nil
+}
+
+// UnmarshalText parses one of "running", "completed", "failed", "cancelled"
+// or "timed_out", and leaves s unchanged on an error.
+func (s *State) UnmarshalText(b []byte) error {
+	for v := Running; v <= TimedOut; v++ {
+		if stateNames[v] == string(b) {
+			*s = v
+			return nil
+		}
+	}
+	return fmt.Errorf("unknown state %q", b)
+}
+
+// Header is one session header the owner pasted, such as a Cookie or an
+// Authorization header. Its value is a credential. String, Format and
+// LogValue show the name only, and the JSON form, which job.json uses, is the
+// one place the value appears.
+type Header struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+// String returns "Name: [redacted]".
+func (h Header) String() string {
+	return h.Name + ": [redacted]"
+}
+
+// Format prints String under every verb, %#v and %x included, so no fmt
+// verb reaches the value.
+func (h Header) Format(f fmt.State, verb rune) {
+	fmt.Fprintf(f, fmt.FormatString(f, verb), h.String())
+}
+
+// LogValue logs String. slog's JSON handler would otherwise encode the header
+// as JSON, value included.
+func (h Header) LogValue() slog.Value {
+	return slog.StringValue(h.String())
+}
+
+// Headers is a session: the headers every request of a scan carries. Each
+// element formats through Header, and the slice logs its names only.
+type Headers []Header
+
+// LogValue logs the header names only.
+func (h Headers) LogValue() slog.Value {
+	names := make([]string, 0, len(h))
+	for _, hd := range h {
+		names = append(names, hd.Name)
+	}
+	return slog.AnyValue(names)
+}
+
+const (
+	maxHeaders     = 10
+	maxHeaderValue = 8 << 10
+)
+
+// ValidateHeaders checks a session where the owner enters it. It allows at
+// most 10 headers. Each name must be an RFC 9110 token, and each value at most
+// 8 KiB of RFC 9110 field-value characters, which rules out CR, LF, NUL and
+// every other control character but tab, so no header can smuggle in another.
+// The error names the 1-based position of the first bad header and never
+// holds a value, or a name that failed the check, since either may hold the
+// session.
+func ValidateHeaders(h Headers) error {
+	if len(h) > maxHeaders {
+		return fmt.Errorf("header %d: at most %d headers are allowed", maxHeaders+1, maxHeaders)
+	}
+	for i, hd := range h {
+		if err := hd.validate(); err != nil {
+			return fmt.Errorf("header %d: %w", i+1, err)
+		}
+	}
+	return nil
+}
+
+func (h Header) validate() error {
+	switch {
+	case h.Name == "":
+		return errors.New("the name is empty")
+	case !isToken(h.Name):
+		return errors.New("the name may hold only letters, digits and !#$%&'*+-.^_`|~")
+	case len(h.Value) > maxHeaderValue:
+		return fmt.Errorf("the value is longer than %d bytes", maxHeaderValue)
+	case !isFieldValue(h.Value):
+		return errors.New("the value holds CR, LF, NUL or another control character")
+	}
+	return nil
+}
+
+// isToken reports whether s is an RFC 9110 token.
+func isToken(s string) bool {
+	for _, r := range s {
+		switch {
+		case 'a' <= r && r <= 'z', 'A' <= r && r <= 'Z', '0' <= r && r <= '9':
+		case strings.ContainsRune("!#$%&'*+-.^_`|~", r):
+		default:
+			return false
+		}
+	}
+	return s != ""
+}
+
+// isFieldValue reports whether s holds only RFC 9110 field-value characters:
+// visible ASCII, bytes from 0x80 up, space and tab.
+func isFieldValue(s string) bool {
+	for i := range len(s) {
+		if b := s[i]; (b < ' ' && b != '\t') || b == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// Rate bounds how hard a scanner drives the site during one job.
+type Rate struct {
+	RequestsPerSecond int `json:"requests_per_second"`
+	Concurrency       int `json:"concurrency"`
+}
+
+// Job is one scanner's share of a scan, as the server writes it to job.json.
+// ID is "<scan id>-<scanner>". Proxy is the egress address the scanner must
+// send every request through, and Deadline the time by which the job must
+// have ended. Headers is the session, if the scan has one.
+type Job struct {
+	ID       string    `json:"id"`
+	ScanID   int64     `json:"scan_id"`
+	Scanner  string    `json:"scanner"`
+	Level    Level     `json:"level"`
+	URLs     []string  `json:"urls"`
+	Headers  Headers   `json:"headers,omitempty"`
+	Proxy    string    `json:"proxy"`
+	Deadline time.Time `json:"deadline"`
+	Rate     Rate      `json:"rate"`
+}
+
+// LogValue logs every field with the headers reduced to their names. slog's
+// JSON handler would otherwise encode the job as job.json holds it, session
+// included.
+func (j Job) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("id", j.ID),
+		slog.Int64("scan_id", j.ScanID),
+		slog.String("scanner", j.Scanner),
+		slog.String("level", j.Level.String()),
+		slog.Any("urls", j.URLs),
+		slog.Any("headers", j.Headers),
+		slog.String("proxy", j.Proxy),
+		slog.Time("deadline", j.Deadline),
+		slog.Int("requests_per_second", j.Rate.RequestsPerSecond),
+		slog.Int("concurrency", j.Rate.Concurrency),
+	)
+}
+
+// Status is what the runner reports in status.json, rewritten while the job
+// runs. Phase is a short progress text such as "spidering", Version the
+// scanner's own version, and Error the reason a job Failed.
+type Status struct {
+	JobID     string    `json:"job_id"`
+	State     State     `json:"state"`
+	Phase     string    `json:"phase,omitempty"`
+	Version   string    `json:"version,omitempty"`
+	Error     string    `json:"error,omitempty"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
