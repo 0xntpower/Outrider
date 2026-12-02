@@ -62,7 +62,8 @@ if __name__ == "__main__":
             cli.suggest_command(sys.argv[1])
 
         if container.should_use_container() and sys.argv[1] not in cli.HOST_COMMANDS:
-            sys.exit(container.exec_in_container(REPO_ROOT))
+            docker = sys.argv[1] in cli.DOCKER_COMMANDS
+            sys.exit(container.exec_in_container(REPO_ROOT, docker=docker))
         sys.exit(cli.main(REPO_ROOT))
     except KeyboardInterrupt:
         print("\nCancelled", file=sys.stderr)

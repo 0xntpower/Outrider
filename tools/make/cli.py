@@ -47,7 +47,8 @@ class CommandSpec:
 
     A host command runs on the host's Python instead of in the build container,
     for work the container cannot do on itself, such as removing the volumes it
-    has mounted.
+    has mounted. A docker command gets the host's Docker socket in the build
+    container, and no other command does.
     """
 
     name: str
@@ -56,6 +57,7 @@ class CommandSpec:
     display: str = ""  # help-screen command form, defaults to name
     configure: ConfigureFn | None = None  # adds the subparser's arguments
     host: bool = False
+    docker: bool = False
 
     @property
     def shown(self) -> str:
@@ -229,6 +231,7 @@ GROUPS: tuple[tuple[str, tuple[CommandSpec, ...]], ...] = (
                 summary="Move image digests to what their tags name now",
                 configure=gate_commands.configure_pin_images,
                 handler=gate_commands.cmd_pin_images,
+                docker=True,
             ),
         ),
     ),
@@ -241,6 +244,7 @@ GROUPS: tuple[tuple[str, tuple[CommandSpec, ...]], ...] = (
                 summary="Build every image into the local daemon, tagged <v> alone",
                 configure=_configure_images,
                 handler=_cmd_images,
+                docker=True,
             ),
             CommandSpec(
                 name="smoke",
@@ -248,6 +252,7 @@ GROUPS: tuple[tuple[str, tuple[CommandSpec, ...]], ...] = (
                 summary="Start compose.yaml's set from the <v> images and check its health",
                 configure=_configure_smoke,
                 handler=_cmd_smoke,
+                docker=True,
             ),
         ),
     ),
@@ -294,6 +299,9 @@ COMMAND_NAMES: tuple[str, ...] = tuple(spec.name for spec in _SPECS)
 
 # Commands make.py runs on the host instead of in the build container.
 HOST_COMMANDS: frozenset[str] = frozenset(spec.name for spec in _SPECS if spec.host)
+
+# Commands whose build container gets the host's Docker socket.
+DOCKER_COMMANDS: frozenset[str] = frozenset(spec.name for spec in _SPECS if spec.docker)
 
 _SPEC_BY_NAME: dict[str, CommandSpec] = {spec.name: spec for spec in _SPECS}
 

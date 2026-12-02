@@ -1,8 +1,8 @@
 # Outrider build container: every tool the make.py gate runs.
 #
 # make.py builds it and re-executes inside it on every OS, with the repo
-# bind-mounted at /workspace and the Docker socket mounted, so the gate can
-# also build images and run compose through the host's daemon. By hand:
+# bind-mounted at /workspace. Only the commands that need the host's daemon
+# (images, smoke, pin-images) also get its Docker socket. By hand:
 #
 #   docker build -f deploy/build/Dockerfile -t outrider-build:local .
 #

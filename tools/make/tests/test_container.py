@@ -3,7 +3,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 
-from tools.make import container
+from tools.make import cli, container
 
 LINUX_USER = container.HostUser(uid=1000, gid=1000, socket_gid=998)
 
@@ -33,18 +33,69 @@ def test_docker_run_args_without_a_user_runs_as_root_on_shared_volumes() -> None
     args = container.docker_run_args(Path("/w"), ["list"], {})
     assert not [a for a in args if a.startswith(("--user", "--group-add"))]
     assert "outrider-go-mod:/cache/go-mod" in args
-    assert "/var/run/docker.sock:/var/run/docker.sock" in args
     assert args[args.index("-w") + 1] == "/workspace"
 
 
-def test_docker_run_args_linux_user_gets_its_own_volumes_and_the_socket_group() -> None:
+def test_docker_run_args_linux_user_gets_its_own_volumes() -> None:
     args = container.docker_run_args(Path("/w"), ["list"], {}, user=LINUX_USER)
     assert "--user=1000:1000" in args
-    assert "--group-add=998" in args
     assert "outrider-go-mod-1000:/cache/go-mod" in args
     assert "outrider-npm-1000:/cache/npm" in args
     node_modules = container.node_modules_volume(LINUX_USER, Path("/w"))
     assert f"{node_modules}:/workspace/src/web/node_modules" in args
+
+
+def _socket_and_group(args: list[str]) -> tuple[bool, bool]:
+    return "/var/run/docker.sock:/var/run/docker.sock" in args, "--group-add=998" in args
+
+
+@pytest.mark.parametrize(("command", "docker"), [("check", False), ("images", True)])
+def test_exec_in_container_hands_the_socket_only_to_a_docker_command(
+    monkeypatch: pytest.MonkeyPatch, command: str, docker: bool
+) -> None:
+    # The gate runs third-party npm code. The socket is root on the host to
+    # whoever holds it, so a command that does not need the daemon never gets it.
+    ran: list[list[str]] = []
+
+    def ready(*_args: object) -> bool:
+        return True
+
+    def no_git_mounts(_root: Path) -> list[str]:
+        return []
+
+    def run_to_exit(args: list[str]) -> int:
+        ran.append(args)
+        return 0
+
+    monkeypatch.setattr(container, "ensure_build_image", ready)
+    monkeypatch.setattr(container, "host_user", lambda: LINUX_USER)
+    monkeypatch.setattr(container, "_open_workspace_volumes", ready)
+    monkeypatch.setattr(container, "_git_args", no_git_mounts)
+    monkeypatch.setattr(container, "_run_to_exit", run_to_exit)
+    monkeypatch.setattr("sys.argv", ["make.py", command])
+    assert container.exec_in_container(Path("/w"), docker=docker) == 0
+    assert _socket_and_group(ran[0]) == (docker, docker)
+    assert "--user=1000:1000" in ran[0]
+
+
+def test_only_the_daemon_commands_get_the_socket() -> None:
+    assert frozenset({"images", "smoke", "pin-images"}) == cli.DOCKER_COMMANDS
+
+
+def test_daemon_args_mount_the_socket_and_add_its_group() -> None:
+    assert container.daemon_args(LINUX_USER) == [
+        "-v",
+        "/var/run/docker.sock:/var/run/docker.sock",
+        "--group-add=998",
+    ]
+
+
+def test_daemon_args_need_no_group_as_root_or_without_a_socket() -> None:
+    socket_only = ["-v", "/var/run/docker.sock:/var/run/docker.sock"]
+    assert container.daemon_args(None) == socket_only
+    assert container.daemon_args(container.HostUser(uid=0, gid=0, socket_gid=998)) == socket_only
+    no_socket = container.HostUser(uid=1000, gid=1000, socket_gid=None)
+    assert container.daemon_args(no_socket) == socket_only
 
 
 def test_node_modules_volume_is_per_checkout_and_stable() -> None:
@@ -77,13 +128,8 @@ def test_user_args_root_needs_no_user() -> None:
     assert container.user_args(container.HostUser(uid=0, gid=0, socket_gid=998)) == []
 
 
-def test_user_args_adds_the_socket_group() -> None:
-    assert container.user_args(LINUX_USER) == ["--user=1000:1000", "--group-add=998"]
-
-
-def test_user_args_without_a_socket_adds_no_group() -> None:
-    user = container.HostUser(uid=1000, gid=1000, socket_gid=None)
-    assert container.user_args(user) == ["--user=1000:1000"]
+def test_user_args_run_as_the_uid_and_never_add_the_socket_group() -> None:
+    assert container.user_args(LINUX_USER) == ["--user=1000:1000"]
 
 
 def test_volume_name_is_per_uid_except_for_root() -> None:
