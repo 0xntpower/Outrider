@@ -37,15 +37,24 @@ var refused = []netip.Prefix{
 	netip.MustParsePrefix("ff00::/8"),
 }
 
+// globalUnicast is the only IPv6 space egress connects to. The rest is
+// unassigned, reserved or never routed on the internet, IPv4-compatible
+// addresses such as ::7f00:1 among it.
+var globalUnicast = netip.MustParsePrefix("2000::/3")
+
 // IsPublic reports whether egress may connect to a, that is whether a lies
-// outside every refused range. An IPv4-mapped IPv6 address is judged by its
-// IPv4 form. A zone is dropped first, since netip.Prefix.Contains matches no
-// zoned address. The zero Addr is not public.
+// outside every refused range and, for IPv6, inside global unicast space,
+// 2000::/3. An IPv4-mapped IPv6 address is judged by its IPv4 form. A zone is
+// dropped first, since netip.Prefix.Contains matches no zoned address. The
+// zero Addr is not public.
 func IsPublic(a netip.Addr) bool {
 	if !a.IsValid() {
 		return false
 	}
 	a = a.Unmap().WithZone("")
+	if a.Is6() && !globalUnicast.Contains(a) {
+		return false
+	}
 	for _, p := range refused {
 		if p.Contains(a) {
 			return false

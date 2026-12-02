@@ -9,11 +9,13 @@ import (
 )
 
 func TestScopeAdmits(t *testing.T) {
-	base := egress.Scope{ScanID: 7, Hosts: []string{"example.com", "198.51.100.7", "2001:db8::7"}, Ports: []int{8443}}
+	base := egress.Scope{ScanID: 7, Hosts: []string{"example.com", "198.51.100.7", "2001:db8::7"}, Ports: []int{80, 443, 8443}}
 	oob := base
 	oob.AllowOOB = true
 	httpsOnly := base
 	httpsOnly.HTTPSOnly = true
+	only443 := base
+	only443.Ports = []int{443}
 	noPorts := base
 	noPorts.Ports = nil
 
@@ -33,9 +35,14 @@ func TestScopeAdmits(t *testing.T) {
 		{"subdomain", base, "www.example.com", 443, false, egress.ReasonOutOfScope},
 		{"in-scope name as a prefix", base, "example.com.evil.net", 443, false, egress.ReasonOutOfScope},
 		{"other IPv4 literal", base, "198.51.100.8", 443, false, egress.ReasonOutOfScope},
-		{"listed port", base, "example.com", 8443, false, ""},
+		{"listed port 80", base, "example.com", 80, false, ""},
+		{"listed port 443", base, "example.com", 443, false, ""},
+		{"listed port 8443", base, "example.com", 8443, false, ""},
 		{"unlisted port", base, "example.com", 8080, false, egress.ReasonPort},
-		{"port not listed in this scope", noPorts, "example.com", 8443, false, egress.ReasonPort},
+		{"80 not listed", only443, "example.com", 80, false, egress.ReasonPort},
+		{"plain HTTP on 80 not listed", only443, "example.com", 80, true, egress.ReasonPort},
+		{"443 listed alone", only443, "example.com", 443, false, ""},
+		{"no port built in", noPorts, "example.com", 443, false, egress.ReasonPort},
 		{"OOB domain without AllowOOB", base, "oast.pro", 443, false, egress.ReasonOutOfScope},
 		{"OOB subdomain without AllowOOB", base, "c59e3crp82ke7bcnedq0.oast.fun", 443, false, egress.ReasonOutOfScope},
 		{"OOB subdomain", oob, "c59e3crp82ke7bcnedq0.oast.fun", 443, false, ""},

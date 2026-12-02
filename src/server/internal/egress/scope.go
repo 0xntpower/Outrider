@@ -54,8 +54,9 @@ type Scope struct {
 	// Hosts are the host names and IP literals of the scan's start URLs,
 	// normalized as finding.NormalizeHost spells them.
 	Hosts []string `json:"hosts"`
-	// Ports are the ports the start URLs name besides 80 and 443, which
-	// every scope admits.
+	// Ports are the only ports egress admits for the scan. None is built in:
+	// the server lists 80 and 443 itself, and leaves 80 out of a session
+	// scan.
 	Ports []int `json:"ports"`
 	// AllowOOB admits the OOBDomains. Only attack scans set it.
 	AllowOOB bool `json:"allow_oob"`
@@ -81,7 +82,7 @@ func (s Scope) Admits(host string, port int, plainHTTP bool) (bool, string) {
 	if !inScope && (!s.AllowOOB || !isOOB(host)) {
 		return false, ReasonOutOfScope
 	}
-	if port != 80 && port != 443 && !slices.Contains(s.Ports, port) {
+	if !slices.Contains(s.Ports, port) {
 		return false, ReasonPort
 	}
 	if plainHTTP && s.HTTPSOnly {

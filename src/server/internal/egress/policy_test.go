@@ -11,7 +11,8 @@ func TestIsPublic(t *testing.T) {
 	// Each refused range with its last address, which a range one bit
 	// narrower misses, and the addresses just below and just above it, one of
 	// which a range one bit wider takes in. An address beside the range that
-	// another range refuses, or that does not exist, is left empty.
+	// is refused anyway, by another range or by lying outside 2000::/3, or
+	// that does not exist, is left empty.
 	ranges := []struct{ prefix, inside, below, above string }{
 		{"0.0.0.0/8", "0.255.255.255", "", "1.0.0.0"},
 		{"10.0.0.0/8", "10.255.255.255", "9.255.255.255", "11.0.0.0"},
@@ -29,15 +30,15 @@ func TestIsPublic(t *testing.T) {
 		{"224.0.0.0/4", "239.255.255.255", "223.255.255.255", ""},
 		{"240.0.0.0/4", "255.255.255.255", "", ""},
 		{"::/128", "::", "", ""},
-		{"::1/128", "::1", "", "::2"},
-		{"64:ff9b::/96", "64:ff9b::ffff:ffff", "64:ff9a:ffff:ffff:ffff:ffff:ffff:ffff", "64:ff9b::1:0:0"},
-		{"64:ff9b:1::/48", "64:ff9b:1:ffff:ffff:ffff:ffff:ffff", "64:ff9b:0:ffff:ffff:ffff:ffff:ffff", "64:ff9b:2::"},
-		{"100::/64", "100::ffff:ffff:ffff:ffff", "ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "100:0:0:1::"},
+		{"::1/128", "::1", "", ""},
+		{"64:ff9b::/96", "64:ff9b::ffff:ffff", "", ""},
+		{"64:ff9b:1::/48", "64:ff9b:1:ffff:ffff:ffff:ffff:ffff", "", ""},
+		{"100::/64", "100::ffff:ffff:ffff:ffff", "", ""},
 		{"2001::/23", "2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff", "2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "2001:200::"},
 		{"2001:db8::/32", "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff", "2001:db7:ffff:ffff:ffff:ffff:ffff:ffff", "2001:db9::"},
 		{"2002::/16", "2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "2001:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "2003::"},
-		{"fc00::/7", "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "fe00::"},
-		{"fe80::/10", "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff", ""},
+		{"fc00::/7", "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "", ""},
+		{"fe80::/10", "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "", ""},
 		{"fec0::/10", "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "", ""},
 		{"ff00::/8", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "", ""},
 	}
@@ -71,6 +72,15 @@ func TestIsPublic(t *testing.T) {
 		// An IPv4-mapped address is judged by its IPv4 form.
 		{netip.MustParseAddr("::ffff:10.0.0.1"), false},
 		{netip.MustParseAddr("::ffff:8.8.8.8"), true},
+		// IPv6 outside global unicast, 2000::/3, that no range names:
+		// unassigned, reserved and IPv4-compatible addresses.
+		{netip.MustParseAddr("::2"), false},
+		{netip.MustParseAddr("fe00::"), false},
+		{netip.MustParseAddr("::7f00:1"), false},
+		{netip.MustParseAddr("1fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), false},
+		{netip.MustParseAddr("4000::"), false},
+		{netip.MustParseAddr("2000::"), true},
+		{netip.MustParseAddr("3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), true},
 		// A zone would keep the address out of every prefix.
 		{netip.MustParseAddr("fe80::1%eth0"), false},
 		{netip.Addr{}, false},
