@@ -285,10 +285,11 @@ The rules most often broken. These are non-negotiable.
 - **`createEffect` is for side effects outside Solid's graph (6.11).** Never fetch in an effect.
 - **Lists go through `<For>`, never `Array.map` in JSX (6.7).** A list of server records is keyed by the record's id.
 - **Tokens come from `src/web/src/styles.css` (3.6 to 3.8, 4.2).** No colour value outside its two theme blocks and the `@theme inline` mapping, no `style` attribute, no `dark:` utility in application code, no Tailwind default type size, no radius off the ladder, no `tailwind.config` file. `src/web/src/style-guard.test.ts` fails on most of these.
-- **Light and dark themes of equal completeness (4.1):** every view that loads data handles loading, empty, error and loaded, read from the query's status (7.1).
+- **Light and dark themes of equal completeness (4.1).** A dark theme that only partly overrides the light one does not count.
+- **Four states for every view that loads data (7.1):** loading, empty, error and loaded, read from the query's own status, never from a loading flag kept by hand.
 - **No `any`.** Use `unknown` and narrow. No `@ts-ignore` or `@ts-expect-error` without a reason.
 - **Terse, factual UI copy in sentence case (10):** no exclamation marks, emoji or marketing language.
-- **Outrider's own marks (1.2):** the UI follows HRW's palette, type and surfaces as written. Its marks are its own name, logo and icon, and no other product's name, wordmark or link appears in the UI or the repo.
+- **Outrider's own marks (1.2):** the UI follows HRW's palette, type and surfaces as written. Its marks are its own name, logo and icon, and no other product's name, wordmark or logo appears in the UI. Outside the UI the repo names what it needs to, the scanners it runs among them. The one name it never carries, in the product or the repo, is that of the company whose codebase the standards were adapted from.
 
 ---
 
@@ -321,7 +322,7 @@ No change is complete until every analyzer and test passes with zero issues. Fix
 - **Fix the root cause.** Never restructure code to confuse an analyzer while keeping the problem.
 - **Suspect the lint cache when results look wrong.** golangci-lint caches by file hash in a named volume. Hundreds of findings that shouldn't exist usually mean a stale cache after a config change, and `python make.py clean` empties the cache volumes. Never add `//nolint` directives or exclusions to cover a cache artifact.
 - **govulncheck must pass.** Zero known vulnerabilities in reachable code. A standard library advisory calls for a Go bump (`/goupgrade`), a module advisory for a dependency bump (`/fix-dependabot-alerts`).
-- **nilaway is a blocking step.** Real findings fail `make.py check server`.
+- **nilaway is a blocking step.** Any finding it reports fails `make.py check server`. Nothing filters its output.
 
 ### Python: zero tolerance
 
@@ -336,7 +337,7 @@ Python here is `make.py` and `tools/make/`, the `buildtools` target. `python mak
 | 5 | pytest | `tools/make/tests/` |
 
 - **No `# noqa` without naming the rule and saying why,** the same standard as `//nolint`.
-- **No disabling ruff rules in config.** Fix the code, or justify the one line.
+- **No new ruff ignore in config without a reason comment beside it,** as each per-file ignore in `tools/make/ruff.toml` has. Prefer fixing the code, or justifying the one line.
 - **Both type checkers must pass.** They check different things, and passing one does not excuse the other.
 
 ## What not to do
@@ -364,4 +365,6 @@ Python here is `make.py` and `tools/make/`, the `buildtools` target. `python mak
 - Treat the fork guard in `ci.yml` as a convenience. It is not a security boundary on its own, because a fork's pull request can rewrite the workflow's `if`. The boundary is the repository setting for workflows from fork pull requests, together with removing the self-hosted runner.
 - Make the GHCR packages public, so an install pulls without credentials. The icon URL in `compose.yaml` works once the repo itself is public.
 - Turn on CodeQL, secret scanning and push protection.
+- Drop `Bash(*)` from the permissions in the shared `.claude/settings.json`.
+- Set `persist-credentials: false` on the release workflow's checkout. The guard keeps the checkout's credentials only to fetch dev's head and compare its tree with the merge's, so have it compare the two trees through the API instead.
 - Remove what the standards still carry from the codebase they were adapted from: HRW Appendix A names its private reference panel, and HRA's motivating findings use that codebase's vocabulary.
