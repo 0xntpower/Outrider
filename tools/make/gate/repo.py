@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .. import runner, toolversions
+from .. import runner, smoke, toolversions
 from ..results import TaskResult
 
 if TYPE_CHECKING:
@@ -20,7 +20,6 @@ if TYPE_CHECKING:
 
 WORKFLOWS = ".github/workflows"
 DEPLOY = "deploy"
-COMPOSE_FILE = "compose.yaml"
 
 # Each is a second or two. A step still going after this is hung.
 _STEP_TIMEOUT_S = 120.0
@@ -76,10 +75,16 @@ def hadolint(root: Path) -> TaskResult:
 def compose_config(root: Path) -> TaskResult:
     """`docker compose config -q` on compose.yaml with an empty env file in
     place of .env, so the check is of the defaults a fresh install runs on,
-    whatever .env the checkout holds."""
+    whatever .env the checkout holds.
+
+    Anything compose writes to stderr fails the step too. compose reports a
+    variable with no value and no default only as a warning, blanks it and
+    exits 0, and a fresh install would run on that blank.
+    """
     with tempfile.TemporaryDirectory(prefix="outrider-compose-") as scratch:
         empty = Path(scratch, "empty.env")
         empty.touch()
-        argv = ["docker", "compose", "-f", COMPOSE_FILE, "--env-file", str(empty), "config", "-q"]
-        run = runner.run(argv, cwd=root, timeout_s=_STEP_TIMEOUT_S)
-    return TaskResult.from_run(run, "compose config")
+        compose = ["docker", "compose", "-f", smoke.COMPOSE_FILE, "--env-file", str(empty)]
+        run = runner.run([*compose, "config", "-q"], cwd=root, timeout_s=_STEP_TIMEOUT_S)
+    ok = run.ok and not run.stderr.strip()
+    return TaskResult(ok=ok, label="compose config", error_output="" if ok else run.combined)
