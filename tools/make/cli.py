@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, NoReturn
 
 from . import container, output, runner, targets
+from .commands import gate as gate_commands
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -143,6 +144,44 @@ def _configure_clean(p: argparse.ArgumentParser) -> None:
 
 
 GROUPS: tuple[tuple[str, tuple[CommandSpec, ...]], ...] = (
+    (
+        "Gate",
+        (
+            CommandSpec(
+                name="check",
+                display="check [target]",
+                summary="Every gate step of the target (default: all)",
+                configure=gate_commands.configure_target,
+                handler=gate_commands.cmd_check,
+            ),
+            CommandSpec(
+                name="lint",
+                display="lint [target]",
+                summary="The lint steps only",
+                configure=gate_commands.configure_target,
+                handler=gate_commands.cmd_lint,
+            ),
+            CommandSpec(
+                name="test",
+                display="test [target]",
+                summary="The test steps only",
+                configure=gate_commands.configure_target,
+                handler=gate_commands.cmd_test,
+            ),
+            CommandSpec(
+                name="build",
+                display="build [target]",
+                summary="The build steps only",
+                configure=gate_commands.configure_target,
+                handler=gate_commands.cmd_build,
+            ),
+            CommandSpec(
+                name="pins",
+                summary="Check every pin against tools/make/tool-versions.env",
+                handler=gate_commands.cmd_pins,
+            ),
+        ),
+    ),
     (
         "Utilities",
         (
