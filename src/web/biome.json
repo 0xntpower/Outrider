@@ -31,6 +31,10 @@
       },
       "performance": {
         "useSolidForComponent": "error"
+      },
+      "suspicious": {
+        "noDuplicatedSpreadProps": "error",
+        "noReactSpecificProps": "error"
       }
     }
   }
