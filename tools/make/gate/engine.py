@@ -85,32 +85,19 @@ def excerpt_failure(error_output: str) -> list[str]:
     return [*lines[:_EXCERPT_HEAD], f"... {elided} line(s) elided ...", *lines[-_EXCERPT_TAIL:]]
 
 
-def print_skipped(target: Target, reason: str) -> None:
-    """The line for a target the gate did not run, and why."""
-    print(f"\n  {output.bold(target.name)}")
-    print(
-        f"  {output.c(output.Color.YELLOW, '⊘')} {target.name}  "
-        f"{output.c(output.Color.YELLOW, 'skipped')}: {reason}"
-    )
-
-
-def verdict(noun: str, failed: Sequence[str], skipped: Sequence[str]) -> str:
-    """The run's last line. `ALL <noun> PASSED` only when nothing failed and
-    nothing was skipped. Otherwise it names what failed and what was skipped."""
-    skips = f"SKIPPED: {', '.join(skipped)}" if skipped else ""
+def verdict(noun: str, failed: Sequence[str]) -> str:
+    """The run's last line: `ALL <noun> PASSED`, or the targets that failed."""
     if failed:
-        return ", ".join(part for part in (f"FAILED: {', '.join(failed)}", skips) if part)
-    if skipped:
-        return f"PASSED, {skips}"
+        return f"FAILED: {', '.join(failed)}"
     return f"ALL {noun} PASSED"
 
 
-def print_summary(noun: str, failed: Sequence[str], skipped: Sequence[str], elapsed: float) -> None:
+def print_summary(noun: str, failed: Sequence[str], elapsed: float) -> None:
     """The closing bar with the verdict, coloured by how the run went."""
-    color = output.Color.RED if failed else output.Color.YELLOW if skipped else output.Color.GREEN
+    color = output.Color.RED if failed else output.Color.GREEN
     width = min(shutil.get_terminal_size().columns, 64)
     bar = output.c(output.Color.GRAY, "─" * width)
     duration = output.c(output.Color.GRAY, output.format_duration(elapsed))
     print(f"\n{bar}")
-    print(f"  {output.c(color, verdict(noun, failed, skipped))}  {duration}")
+    print(f"  {output.c(color, verdict(noun, failed))}  {duration}")
     print(bar)

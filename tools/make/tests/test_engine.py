@@ -1,6 +1,8 @@
 from collections.abc import Callable
 from pathlib import Path
 
+import pytest
+
 from tools.make import gate, targets
 from tools.make.gate import engine
 from tools.make.results import TaskResult
@@ -42,25 +44,24 @@ def test_run_target_passes_when_every_step_passes() -> None:
     assert ran == ["a", "b"]
 
 
-def test_verdict_all_passed_only_without_failures_or_skips() -> None:
-    assert engine.verdict("CHECKS", [], []) == "ALL CHECKS PASSED"
-
-
-def test_verdict_names_the_skips_and_never_says_all_passed() -> None:
-    line = engine.verdict("CHECKS", [], ["server (src/server/go.mod does not exist yet)"])
-    assert "ALL CHECKS PASSED" not in line
-    assert "server (src/server/go.mod does not exist yet)" in line
+def test_verdict_all_passed_without_failures() -> None:
+    assert engine.verdict("CHECKS", []) == "ALL CHECKS PASSED"
 
 
 def test_verdict_names_the_failures() -> None:
-    line = engine.verdict("CHECKS", ["buildtools"], ["web (no package.json)"])
-    assert line.startswith("FAILED")
-    assert "buildtools" in line
-    assert "web (no package.json)" in line
+    assert engine.verdict("CHECKS", ["server", "buildtools"]) == "FAILED: server, buildtools"
 
 
 def labels(steps: list[engine.Step]) -> list[str]:
     return [label for label, _ in steps]
+
+
+def tree(root: Path) -> Path:
+    """root holding the manifests the go and web targets need."""
+    for manifest in ("src/server/go.mod", "src/web/package.json"):
+        (root / manifest).parent.mkdir(parents=True, exist_ok=True)
+        (root / manifest).write_text("{}\n", encoding="utf-8")
+    return root
 
 
 def test_steps_for_buildtools_by_phase() -> None:
@@ -94,8 +95,8 @@ def test_steps_for_repo_runs_pins_first_then_the_tree_checks(tmp_path: Path) -> 
     assert gate.steps_for(tmp_path, REPO, "test") == []
 
 
-def test_steps_for_server_by_phase() -> None:
-    root = Path()
+def test_steps_for_server_by_phase(tmp_path: Path) -> None:
+    root = tree(tmp_path)
     assert labels(gate.steps_for(root, SERVER, "build")) == ["go build"]
     assert labels(gate.steps_for(root, SERVER, "test")) == ["go test -race"]
     assert labels(gate.steps_for(root, SERVER, "lint")) == [
@@ -114,19 +115,24 @@ def test_steps_for_server_by_phase() -> None:
     ]
 
 
-def test_steps_for_web_runs_npm_ci_before_every_phase() -> None:
-    root = Path()
+def test_steps_for_web_runs_npm_ci_before_every_phase(tmp_path: Path) -> None:
+    root = tree(tmp_path)
     assert labels(gate.steps_for(root, WEB, "lint")) == ["npm ci", "tsc", "biome"]
     assert labels(gate.steps_for(root, WEB, "test")) == ["npm ci", "vitest"]
     assert labels(gate.steps_for(root, WEB, "build")) == ["npm ci", "vite build"]
     assert labels(gate.steps_for(root, WEB)) == ["npm ci", "tsc", "biome", "vitest", "vite build"]
 
 
-def test_skip_reason_names_the_missing_source(tmp_path: Path) -> None:
-    reason = gate.skip_reason(tmp_path, SERVER)
-    assert reason is not None
-    assert "src/server/go.mod" in reason
-    (tmp_path / "src/server").mkdir(parents=True)
-    (tmp_path / "src/server/go.mod").write_text("module outrider\n", encoding="utf-8")
-    assert gate.skip_reason(tmp_path, SERVER) is None
-    assert gate.skip_reason(tmp_path, BUILDTOOLS) is None
+@pytest.mark.parametrize(
+    ("target", "manifest"), [(SERVER, "src/server/go.mod"), (WEB, "src/web/package.json")]
+)
+@pytest.mark.parametrize("phase", [None, "build", "lint", "test"])
+def test_steps_for_fails_a_target_whose_manifest_is_missing(
+    tmp_path: Path, target: targets.Target, manifest: str, phase: engine.Phase | None
+) -> None:
+    steps = gate.steps_for(tmp_path, target, phase)
+    assert labels(steps) == [manifest]
+    result = steps[0][1]()
+    assert not result.ok
+    assert f"{manifest} does not exist" in result.error_output
+    assert engine.run_target(target, steps) is False
