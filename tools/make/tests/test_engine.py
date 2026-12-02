@@ -9,6 +9,7 @@ SOME_TARGET = targets.Target("some", "python", "some")
 BUILDTOOLS = targets.Target("buildtools", "python", "tools/make")
 REPO = targets.Target("repo", "repo", ".")
 SERVER = targets.Target("server", "go", "src/server")
+WEB = targets.Target("web", "web", "src/web")
 
 
 def fail_and_record(ran: list[str], label: str) -> Callable[[], TaskResult]:
@@ -86,12 +87,32 @@ def test_steps_for_repo_runs_the_pins_check() -> None:
     assert gate.steps_for(Path(), REPO, "test") == []
 
 
+def test_steps_for_server_by_phase() -> None:
+    root = Path()
+    assert labels(gate.steps_for(root, SERVER, "build")) == ["go build"]
+    assert labels(gate.steps_for(root, SERVER, "test")) == ["go test -race"]
+    assert labels(gate.steps_for(root, SERVER, "lint")) == [
+        "go vet",
+        "golangci-lint",
+        "govulncheck",
+        "nilaway",
+    ]
+    assert labels(gate.steps_for(root, SERVER)) == [
+        "go vet",
+        "go build",
+        "golangci-lint",
+        "go test -race",
+        "govulncheck",
+        "nilaway",
+    ]
+
+
 def test_steps_for_a_kind_without_steps_fails_clearly() -> None:
-    steps = gate.steps_for(Path(), SERVER, "test")
+    steps = gate.steps_for(Path(), WEB, "test")
     assert len(steps) == 1
     result = steps[0][1]()
     assert not result.ok
-    assert "go" in result.error_output
+    assert "web" in result.error_output
 
 
 def test_skip_reason_names_the_missing_source(tmp_path: Path) -> None:
