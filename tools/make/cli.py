@@ -18,7 +18,7 @@ import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NoReturn
 
-from . import container, images, output, runner, smoke, targets
+from . import container, images, output, release, runner, smoke, targets
 from .commands import gate as gate_commands
 
 if TYPE_CHECKING:
@@ -169,6 +169,23 @@ def _configure_smoke(p: argparse.ArgumentParser) -> None:
     p.add_argument("--version", required=True, help="The image tag to start, as `images` built it")
 
 
+def _cmd_release_check(root: Path, _args: argparse.Namespace) -> int:
+    """Check that VERSION can be released: above every tag, with notes."""
+    output.header("Outrider Release Check")
+    return 0 if release.check(root) else 1
+
+
+def _cmd_release_notes(root: Path, args: argparse.Namespace) -> int:
+    """Print a version's CHANGELOG.md notes, the GitHub Release's body. No
+    header: stdout is the notes alone."""
+    version: str | None = args.version
+    return 0 if release.print_notes(root, version) else 1
+
+
+def _configure_release_notes(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--version", help="The version whose notes to print (default: VERSION)")
+
+
 GROUPS: tuple[tuple[str, tuple[CommandSpec, ...]], ...] = (
     (
         "Gate",
@@ -231,6 +248,23 @@ GROUPS: tuple[tuple[str, tuple[CommandSpec, ...]], ...] = (
                 summary="Start compose.yaml's set from the <v> images and check its health",
                 configure=_configure_smoke,
                 handler=_cmd_smoke,
+            ),
+        ),
+    ),
+    (
+        "Release",
+        (
+            CommandSpec(
+                name="release-check",
+                summary="Check VERSION is above every tag and has CHANGELOG.md notes",
+                handler=_cmd_release_check,
+            ),
+            CommandSpec(
+                name="release-notes",
+                display="release-notes [--version <v>]",
+                summary="Print the CHANGELOG.md notes of <v> (default: VERSION)",
+                configure=_configure_release_notes,
+                handler=_cmd_release_notes,
             ),
         ),
     ),
