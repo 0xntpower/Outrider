@@ -180,6 +180,13 @@ GROUPS: tuple[tuple[str, tuple[CommandSpec, ...]], ...] = (
                 summary="Check every pin against tools/make/tool-versions.env",
                 handler=gate_commands.cmd_pins,
             ),
+            CommandSpec(
+                name="pin-images",
+                display="pin-images [KEY ...]",
+                summary="Move image digests to what their tags name now",
+                configure=gate_commands.configure_pin_images,
+                handler=gate_commands.cmd_pin_images,
+            ),
         ),
     ),
     (

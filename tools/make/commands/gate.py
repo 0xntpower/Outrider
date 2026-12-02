@@ -1,15 +1,16 @@
-"""Gate commands: check, lint, test, build and pins."""
+"""Gate commands: check, lint, test, build, pins and pin-images."""
 
 from __future__ import annotations
 
 import time
 from typing import TYPE_CHECKING
 
-from .. import gate, output, targets, toolversions
+from .. import gate, imagedigests, output, targets, toolversions
 from ..gate import engine, repo
 
 if TYPE_CHECKING:
     import argparse
+    from collections.abc import Sequence
     from pathlib import Path
 
     from ..gate.engine import Phase
@@ -82,3 +83,33 @@ def cmd_pins(root: Path, _args: argparse.Namespace) -> int:
         return 1
     output.detail(f"every pin matches {toolversions.MANIFEST}")
     return 0
+
+
+def configure_pin_images(p: argparse.ArgumentParser) -> None:
+    """The optional image keys pin-images takes."""
+    p.add_argument("keys", nargs="*", metavar="KEY", help="An _IMAGE key (default: every one)")
+
+
+def cmd_pin_images(root: Path, args: argparse.Namespace) -> int:
+    """Move each image key's digest to the one its tag names now, and every
+    reference with it."""
+    output.header("Outrider Pin Images")
+    keys: list[str] = args.keys
+    try:
+        moved = imagedigests.pin_images(
+            root, keys or None, lambda ref: imagedigests.docker_digest(root, ref)
+        )
+    except imagedigests.PinImagesError as exc:
+        _report_moved(root, exc.changed)
+        output.error("cannot pin every image", str(exc))
+        return 1
+    if not moved:
+        output.detail("no digest moved")
+    _report_moved(root, moved)
+    return 0
+
+
+def _report_moved(root: Path, moved: Sequence[str]) -> None:
+    manifest = toolversions.load_tool_versions(root)
+    for key in moved:
+        output.detail(f"{key} moved to {manifest[key]}")
