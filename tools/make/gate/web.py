@@ -19,10 +19,16 @@ if TYPE_CHECKING:
 
     from .engine import Step, Tag
 
-# The digest of the package-lock.json the last successful npm ci installed.
-# It lives inside node_modules, so it travels with the volume that holds the
-# install, and npm ci, which empties node_modules first, removes it.
-STAMP = "node_modules/.outrider-lock-sha256"
+# The digest of the package.json and package-lock.json the last successful
+# npm ci installed. It lives inside node_modules, so it travels with the volume
+# that holds the install, and npm ci, which empties node_modules first,
+# removes it.
+STAMP = "node_modules/.outrider-install-sha256"
+
+# Both, not the lock alone: npm ci fails when package.json and the lock
+# disagree, and a hand edit to package.json must reach that check here as it
+# would on a clean volume.
+_INSTALL_INPUTS = ("package.json", "package-lock.json")
 
 _NPM_CI = ["npm", "ci", "--no-audit", "--no-fund"]
 
@@ -65,22 +71,28 @@ def steps(web: Path) -> list[tuple[Tag, Step]]:
 
 
 def npm_ci(web: Path) -> TaskResult:
-    """npm ci in web, skipped when package-lock.json is the one the last
-    successful install stamped. A failed install writes no stamp, so the next
-    run installs again."""
-    lock = web / "package-lock.json"
-    try:
-        digest = hashlib.sha256(lock.read_bytes()).hexdigest()
-    except OSError as exc:
-        return TaskResult(ok=False, label="npm ci", error_output=f"cannot read {lock}: {exc}")
+    """npm ci in web, skipped when package.json and package-lock.json are the
+    ones the last successful install stamped. A failed install writes no
+    stamp, so the next run installs again."""
+    digest = hashlib.sha256()
+    for name in _INSTALL_INPUTS:
+        path = web / name
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            return TaskResult(ok=False, label="npm ci", error_output=f"cannot read {path}: {exc}")
+        # Framed by length, so bytes cannot move from one file to the other
+        # unnoticed.
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
     stamp = web / STAMP
-    if _read_stamp(stamp) == digest:
+    if _read_stamp(stamp) == digest.hexdigest():
         return TaskResult(ok=True, label="npm ci")
     result = TaskResult.from_run(runner.run(_NPM_CI, cwd=web, timeout_s=_STEP_TIMEOUT_S), "npm ci")
     if not result.ok:
         return result
     try:
-        stamp.write_text(f"{digest}\n", encoding="utf-8")
+        stamp.write_text(f"{digest.hexdigest()}\n", encoding="utf-8")
     except OSError as exc:
         return TaskResult(
             ok=False,
