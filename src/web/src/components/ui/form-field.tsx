@@ -44,7 +44,7 @@ export function FormField(props: FormFieldProps) {
       <Show when={invalid()}>
         <FieldError
           id={errorId}
-          class="first-letter:uppercase"
+          class="wrap-break-word first-letter:uppercase"
           errors={props.errors?.map((message) => ({ message }))}
         />
       </Show>

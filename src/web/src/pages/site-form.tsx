@@ -10,6 +10,7 @@ import { Card, CardContent } from "~/components/primitives/card"
 import { Input } from "~/components/primitives/input"
 import { Skeleton } from "~/components/primitives/skeleton"
 import { Textarea } from "~/components/primitives/textarea"
+import { BackLink } from "~/components/ui/back-link"
 import { Button } from "~/components/ui/button"
 import { FormField } from "~/components/ui/form-field"
 import { LoadError } from "~/components/ui/load-error"
@@ -34,6 +35,7 @@ export function EditSitePage() {
   }))
   return (
     <>
+      <BackLink href="/">Sites</BackLink>
       <h1 class="text-display font-semibold">Edit site</h1>
       <Switch>
         <Match when={site.isPending}>
@@ -55,18 +57,19 @@ export function EditSitePage() {
   )
 }
 
+/** A start URL as the form sends it, and the line of the text area it came
+ *  from. */
+type SentUrl = { url: string; line: number }
+
 /** The URLs in the text area, one per line, trimmed, with blank lines left
- *  out, and the line number each one came from. */
-function parseUrls(text: string): { urls: string[]; lines: number[] } {
-  const urls: string[] = []
-  const lines: number[] = []
+ *  out. */
+function parseUrls(text: string): SentUrl[] {
+  const sent: SentUrl[] = []
   for (const [index, line] of text.split("\n").entries()) {
     const url = line.trim()
-    if (url === "") continue
-    urls.push(url)
-    lines.push(index + 1)
+    if (url !== "") sent.push({ url, line: index + 1 })
   }
-  return { urls, lines }
+  return sent
 }
 
 const urlKey = /^urls\[(\d+)\]$/
@@ -81,9 +84,11 @@ const urlKey = /^urls\[(\d+)\]$/
 function SiteForm(props: { site?: Site }) {
   const queryClient = useQueryClient()
   const navigate = useNavigate()
-  // The line each URL of the last submit came from. The server names a bad
-  // URL by its index in the list sent, and blank lines are not sent.
-  const [sentLines, setSentLines] = createSignal<number[]>([])
+  // The URLs of the last submit with their lines. The server names a bad URL
+  // by its index in the list sent, and blank lines are not sent. An error
+  // quotes the URL beside its line, since a long URL wraps onto more than one
+  // row of the text area.
+  const [sent, setSent] = createSignal<SentUrl[]>([])
   const save = useMutation(() => ({
     mutationFn: (request: { id: number | undefined; draft: SiteDraft }) =>
       request.id === undefined ? createSite(request.draft) : updateSite(request.id, request.draft),
@@ -104,8 +109,10 @@ function SiteForm(props: { site?: Site }) {
     for (const [key, message] of Object.entries(fields())) {
       if (key === "urls") found.push({ line: 0, message })
       const index = urlKey.exec(key)?.[1]
-      const line = index === undefined ? undefined : sentLines()[Number(index)]
-      if (line !== undefined) found.push({ line, message: `Line ${line}: ${message}` })
+      const url = index === undefined ? undefined : sent()[Number(index)]
+      if (url !== undefined) {
+        found.push({ line: url.line, message: `Line ${url.line}, ${url.url}: ${message}` })
+      }
     }
     return found.sort((a, b) => a.line - b.line).map((e) => e.message)
   }
@@ -123,9 +130,12 @@ function SiteForm(props: { site?: Site }) {
       const value = form.get(key)
       return typeof value === "string" ? value : ""
     }
-    const { urls, lines } = parseUrls(text("urls"))
-    setSentLines(lines)
-    save.mutate({ id: props.site?.id, draft: { name: text("name"), urls } })
+    const urls = parseUrls(text("urls"))
+    setSent(urls)
+    save.mutate({
+      id: props.site?.id,
+      draft: { name: text("name"), urls: urls.map((u) => u.url) },
+    })
   }
 
   return (

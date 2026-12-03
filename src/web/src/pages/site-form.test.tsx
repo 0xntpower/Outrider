@@ -73,9 +73,13 @@ test("a refused site shows each error next to its field, a URL's by its line", a
   const urls = screen.getByRole("textbox", { name: "Start URLs" })
   expect(urls).toBeInvalid()
   expect(urls).toHaveAccessibleDescription(
-    expect.stringContaining("Line 1: the URL does not start with http:// or https://"),
+    expect.stringContaining(
+      "Line 1, ftp://example.com: the URL does not start with http:// or https://",
+    ),
   )
-  expect(urls).toHaveAccessibleDescription(expect.stringContaining("Line 3: the URL has no host"))
+  expect(urls).toHaveAccessibleDescription(
+    expect.stringContaining("Line 3, https://: the URL has no host"),
+  )
   // The owner fixes the lines in place, so what they typed stays.
   expect(urls).toHaveValue("ftp://example.com\n\nhttps://")
   expect(screen.queryByText("the site is not valid")).not.toBeInTheDocument()
@@ -127,7 +131,11 @@ test("a failure that names no field shows above the buttons", async () => {
   await user.click(screen.getByRole("button", { name: "Add site" }))
   const alert = await screen.findByRole("alert")
   expect(within(alert).getByText("Site not saved")).toBeInTheDocument()
-  expect(within(alert).getByText("internal error")).toBeInTheDocument()
+  expect(
+    within(alert).getByText(
+      "Outrider failed on this request. Check its log for the cause, then retry.",
+    ),
+  ).toBeInTheDocument()
 })
 
 test("editing a site starts from its saved values and saves them with PUT", async () => {
@@ -177,6 +185,20 @@ test("a failed background refetch of the site keeps the edit form and what was t
   await vi.advanceTimersByTimeAsync(10_000)
   expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Example draft")
   expect(screen.queryByText("Site could not be loaded")).not.toBeInTheDocument()
+})
+
+test("an edit page for a site that does not exist offers the way back", async () => {
+  stubApi({ "GET /api/v1/sites/9": json({ error: "no such site", fields: {} }, 404) })
+  history.pushState(null, "", "/sites/9/edit")
+  render(() => <App />)
+  const alert = await screen.findByRole("alert")
+  expect(within(alert).getByText("Site could not be loaded")).toBeInTheDocument()
+  expect(
+    within(alert).getByText(
+      "no such site. Go back to the sites list, as it may have been deleted.",
+    ),
+  ).toBeInTheDocument()
+  expect(screen.getByRole("link", { name: "Sites" })).toHaveAttribute("href", "/")
 })
 
 test("Cancel on a new site goes back to the sites list", async () => {

@@ -48,15 +48,16 @@ export function SitesList() {
             </Repeat>
           </Card>
         </Match>
-        <Match when={sites.isError}>
+        <Match when={sites.isLoadingError}>
           <LoadError title="Sites could not be loaded" query={sites} />
         </Match>
-        <Match when={sites.isSuccess && sites.data.length === 0}>
+        {/* A failed background refetch keeps the sites the query holds. */}
+        <Match when={(sites.isSuccess || sites.isRefetchError) && sites.data.length === 0}>
           <Card class="px-4">
             <p class="text-muted-foreground">No sites saved. Add a site to scan it.</p>
           </Card>
         </Match>
-        <Match when={sites.isSuccess}>
+        <Match when={sites.isSuccess || sites.isRefetchError}>
           <Card class="px-2 py-1">
             <Table>
               <TableHeader>
@@ -70,7 +71,7 @@ export function SitesList() {
                 <For each={sites.data} keyed={(site) => site.id}>
                   {(site) => (
                     <TableRow>
-                      <TableCell data-label="Name" class="min-w-40">
+                      <TableCell data-label="Name" class="min-w-40 wrap-break-word">
                         <a
                           href={`/sites/${site().id}`}
                           class="font-medium underline-offset-4 hover:underline"
@@ -78,7 +79,10 @@ export function SitesList() {
                           {site().name}
                         </a>
                       </TableCell>
-                      <TableCell data-label="Hosts" class="font-mono text-muted-foreground">
+                      <TableCell
+                        data-label="Hosts"
+                        class="font-mono wrap-break-word text-muted-foreground"
+                      >
                         {site().hosts.join(", ")}
                       </TableCell>
                       <TableCell data-label="Added" class="whitespace-nowrap text-muted-foreground">

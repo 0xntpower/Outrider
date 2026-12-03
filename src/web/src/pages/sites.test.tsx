@@ -2,7 +2,7 @@ import { render, screen, within } from "@solidjs/testing-library"
 import userEvent from "@testing-library/user-event"
 import { expect, test, vi } from "vitest"
 import { App } from "~/App"
-import { json, pending, stubApi } from "~/test/api"
+import { type Handler, json, pending, stubApi } from "~/test/api"
 
 const example = {
   id: 1,
@@ -44,10 +44,45 @@ test("a failed sites list says what failed and retries on request", async () => 
   await vi.advanceTimersByTimeAsync(10_000)
   const alert = await screen.findByRole("alert")
   expect(within(alert).getByText("Sites could not be loaded")).toBeInTheDocument()
-  expect(within(alert).getByText("internal error")).toBeInTheDocument()
+  expect(
+    within(alert).getByText(
+      "Outrider failed on this request. Check its log for the cause, then retry.",
+    ),
+  ).toBeInTheDocument()
   stubApi({ "GET /api/v1/sites": json([example]) })
   await userEvent.click(screen.getByRole("button", { name: "Retry" }))
   expect(await screen.findByRole("link", { name: "Example" })).toBeInTheDocument()
+})
+
+test("a request that times out is not retried", async () => {
+  // A retry would wait out the 10 s timeout again, three more times.
+  const requests = stubApi({
+    "GET /api/v1/sites": () => {
+      throw new DOMException("The operation timed out.", "TimeoutError")
+    },
+  })
+  render(() => <App />)
+  const alert = await screen.findByRole("alert")
+  expect(
+    within(alert).getByText(
+      "Outrider did not answer within 10 s. Check that it is running, then retry.",
+    ),
+  ).toBeInTheDocument()
+  expect(requests.filter((r) => r.path === "/api/v1/sites")).toHaveLength(1)
+})
+
+test("a failed refetch keeps the loaded sites", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  let answer: Handler = json([example])
+  stubApi({ "GET /api/v1/sites": (init) => answer(init) })
+  render(() => <App />)
+  await screen.findByRole("link", { name: "Example" })
+  answer = json({ error: "internal error", fields: {} }, 500)
+  // The owner comes back to the tab, which refetches the stale list.
+  window.dispatchEvent(new Event("visibilitychange"))
+  await vi.advanceTimersByTimeAsync(10_000)
+  expect(screen.getByRole("link", { name: "Example" })).toBeInTheDocument()
+  expect(screen.queryByText("Sites could not be loaded")).not.toBeInTheDocument()
 })
 
 test("the sites list shows each site with its hosts and links to it", async () => {

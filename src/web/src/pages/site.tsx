@@ -1,4 +1,4 @@
-import { ChevronLeft, Pencil, Trash2 } from "@lucide/solid"
+import { Pencil, Trash2 } from "@lucide/solid"
 import { useNavigate, useParams } from "@solidjs/router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/solid-query"
 import { For, Match, Repeat, Show, Switch } from "solid-js"
@@ -26,6 +26,7 @@ import {
   TableHeader,
   TableRow,
 } from "~/components/primitives/table"
+import { BackLink } from "~/components/ui/back-link"
 import { Button } from "~/components/ui/button"
 import { LoadError } from "~/components/ui/load-error"
 import { ScanStatusBadge } from "~/components/ui/status-badge"
@@ -44,13 +45,7 @@ export function SitePage() {
   }))
   return (
     <>
-      <a
-        href="/"
-        class="flex w-fit items-center gap-1 text-data text-muted-foreground hover:text-foreground"
-      >
-        <ChevronLeft class="size-4" aria-hidden="true" />
-        Sites
-      </a>
+      <BackLink href="/">Sites</BackLink>
       <Switch>
         <Match when={site.isPending}>
           <div role="status" aria-label="Loading the site" class="flex flex-col gap-6">
@@ -61,10 +56,12 @@ export function SitePage() {
             </Card>
           </div>
         </Match>
-        <Match when={site.isError}>
+        <Match when={site.isLoadingError}>
           <LoadError title="Site could not be loaded" query={site} />
         </Match>
-        <Match when={site.isSuccess}>
+        {/* A failed background refetch keeps the site the query holds, and
+            with it the page and an open delete dialog. */}
+        <Match when={site.isSuccess || site.isRefetchError}>
           <div class="flex flex-wrap items-start justify-between gap-4">
             <h1 class="min-w-0 text-display font-semibold wrap-break-word">{site.data.name}</h1>
             <div class="flex gap-2">
@@ -137,15 +134,16 @@ function SiteScans(props: { siteId: number }) {
             </Repeat>
           </Card>
         </Match>
-        <Match when={scans.isError}>
+        <Match when={scans.isLoadingError}>
           <LoadError title="Scans could not be loaded" query={scans} />
         </Match>
-        <Match when={scans.isSuccess && scans.data.length === 0}>
+        {/* A failed background refetch keeps the scans the query holds. */}
+        <Match when={(scans.isSuccess || scans.isRefetchError) && scans.data.length === 0}>
           <Card class="px-4">
             <p class="text-muted-foreground">No scans of this site yet.</p>
           </Card>
         </Match>
-        <Match when={scans.isSuccess}>
+        <Match when={scans.isSuccess || scans.isRefetchError}>
           <Card class="px-2 py-1">
             <Table>
               <TableHeader>

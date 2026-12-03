@@ -1,6 +1,6 @@
 import { expect, test, vi } from "vitest"
 import { json, noContent, sentBody, stubApi } from "~/test/api"
-import { ApiError, apiFetch } from "./client"
+import { ApiError, ApiTimeoutError, apiFetch } from "./client"
 
 const isNumber = (value: unknown): value is number => typeof value === "number"
 const isNothing = (value: unknown): value is undefined => value === undefined
@@ -55,7 +55,10 @@ test("apiFetch gives up after 10 s", async () => {
   })
   vi.stubGlobal("fetch", fetch)
   const timeout = vi.spyOn(AbortSignal, "timeout")
-  await expect(apiFetch("/api/v1/answer", isNumber)).rejects.toThrow(
+  const error = await apiFetch("/api/v1/answer", isNumber).catch((e: unknown) => e)
+  expect(error).toBeInstanceOf(ApiTimeoutError)
+  expect(error).toHaveProperty(
+    "message",
     "Outrider did not answer within 10 s. Check that it is running, then retry.",
   )
   expect(timeout).toHaveBeenCalledWith(10_000)
@@ -92,24 +95,56 @@ test("apiFetch builds an ApiError from the error body", async () => {
   })
 })
 
-test("apiFetch names the status of an error answer that is not the API's", async () => {
+test("apiFetch names the status of a refusal that is not the API's, and the next step", async () => {
   // The request guard answers a refusal with its status text, not JSON.
   stubApi({ "GET /api/v1/answer": () => new Response("Forbidden", { status: 403 }) })
   const error = await apiFetch("/api/v1/answer", isNumber).catch((e: unknown) => e)
   expect(error).toBeInstanceOf(ApiError)
-  expect(error).toMatchObject({ status: 403, message: "Outrider answered 403.", fields: {} })
+  expect(error).toMatchObject({
+    status: 403,
+    message: "Outrider refused the request with 403. Reload the page, then retry.",
+    fields: {},
+  })
+})
+
+test("apiFetch names the status of a failure that is not the API's, and the next step", async () => {
+  // A proxy in front of Outrider answers this way when Outrider is down.
+  stubApi({ "GET /api/v1/answer": () => new Response("Bad Gateway", { status: 502 }) })
+  const error = await apiFetch("/api/v1/answer", isNumber).catch((e: unknown) => e)
+  expect(error).toMatchObject({
+    status: 502,
+    message: "Outrider answered 502. Check that it is running, then retry.",
+  })
+})
+
+test("apiFetch replaces the server's internal error with the next step", async () => {
+  stubApi({ "GET /api/v1/answer": json({ error: "internal error", fields: {} }, 500) })
+  const error = await apiFetch("/api/v1/answer", isNumber).catch((e: unknown) => e)
+  expect(error).toMatchObject({
+    status: 500,
+    message: "Outrider failed on this request. Check its log for the cause, then retry.",
+  })
+})
+
+test("apiFetch adds the way back to a record that is gone", async () => {
+  stubApi({ "GET /api/v1/sites/9": json({ error: "no such site", fields: {} }, 404) })
+  const error = await apiFetch("/api/v1/sites/9", isNumber).catch((e: unknown) => e)
+  expect(error).toMatchObject({
+    status: 404,
+    message: "no such site. Go back to the sites list, as it may have been deleted.",
+  })
 })
 
 test("apiFetch refuses an answer of the wrong shape", async () => {
   stubApi({ "GET /api/v1/answer": json("forty-two") })
   await expect(apiFetch("/api/v1/answer", isNumber)).rejects.toThrow(
-    "Outrider's answer to /api/v1/answer has an unexpected shape.",
+    "Outrider's answer to /api/v1/answer has an unexpected shape. Reload the page, then retry.",
   )
 })
 
 test("apiFetch refuses an answer that is not JSON", async () => {
   stubApi({ "GET /api/v1/answer": () => new Response("<html>", { status: 200 }) })
   await expect(apiFetch("/api/v1/answer", isNumber)).rejects.toThrow(
-    "Outrider's answer to /api/v1/answer is not JSON.",
+    "Outrider's answer to /api/v1/answer is not JSON. Reload the page, then retry.",
   )
 })

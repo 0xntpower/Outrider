@@ -10,7 +10,8 @@ type LoadErrorProps = {
 }
 
 /** A query that failed: what failed, the reason, and a retry (HRW 7.2). The
- *  reason is the error's message, which names the next step itself. */
+ *  reason is the error's message. Every error apiFetch throws has a message
+ *  that names the next step, so a query fetched through it needs no more. */
 export function LoadError(props: LoadErrorProps) {
   return (
     <div class="flex flex-col items-start gap-3">

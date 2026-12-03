@@ -16,8 +16,10 @@ import { cn } from "~/lib/utils"
 // colour rather than black (HRW 3.6), the surface is bordered with --border
 // like a card rather than ringed in the foreground, radii are on the ladder
 // (HRW 3.4), the title is a title-step semibold head (HRW 5.5), text sizes
-// are the type steps (HRW 3.5), and the content's outline-none is gone, so
-// the one global focus outline shows when focus lands on it (HRW 8.1).
+// are the type steps (HRW 3.5), the content's outline-none is gone, so the
+// one global focus outline shows when focus lands on it (HRW 8.1), and the
+// footer stacks its buttons in DOM order on narrow screens, so Cancel, first
+// in focus order, is first on screen too (HRW 8.2).
 
 type AlertDialogProps = ComponentProps<typeof SdkAlertDialog>
 const AlertDialog: Component<AlertDialogProps> = (props) => <SdkAlertDialog {...props} />
@@ -75,7 +77,7 @@ const AlertDialogFooter = (props: AlertDialogFooterProps) => (
     data-slot="alert-dialog-footer"
     {...props}
     class={cn(
-      "-mx-4 -mb-4 rounded-b-lg border-t bg-muted/50 p-4 flex flex-col-reverse gap-2 group-data-[size=sm]/alert-dialog-content:grid group-data-[size=sm]/alert-dialog-content:grid-cols-2 sm:flex-row sm:justify-end",
+      "-mx-4 -mb-4 rounded-b-lg border-t bg-muted/50 p-4 flex flex-col gap-2 group-data-[size=sm]/alert-dialog-content:grid group-data-[size=sm]/alert-dialog-content:grid-cols-2 sm:flex-row sm:justify-end",
       props.class,
     )}
   />
