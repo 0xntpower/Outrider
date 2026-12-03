@@ -36,11 +36,13 @@ def run(
     cwd: Path,
     timeout_s: float,
     env: Mapping[str, str] | None = None,
+    stdin_text: str | None = None,
 ) -> RunResult:
     """Run cmd to completion in cwd and capture its output as UTF-8.
 
     env is added to the inherited environment, overriding a variable of the
-    same name. The child's stdin is closed. Raises nothing: a command that
+    same name. stdin_text, when given, is the child's whole stdin, and
+    otherwise its stdin is closed. Raises nothing: a command that
     cannot start, or runs past timeout_s seconds and is killed, comes back as a
     failed RunResult saying so.
     """
@@ -54,7 +56,8 @@ def run(
             env=merged,
             # The gate is non-interactive: a child that reads stdin (a prompt,
             # a TUI probe) must see EOF, not a pipe that never closes.
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL if stdin_text is None else None,
+            input=stdin_text,
             capture_output=True,
             text=True,
             encoding="utf-8",

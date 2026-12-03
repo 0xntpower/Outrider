@@ -18,7 +18,7 @@ import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NoReturn
 
-from . import container, images, output, release, runner, smoke, targets
+from . import container, contract, images, output, release, runner, scanners, smoke, targets
 from .commands import gate as gate_commands
 
 if TYPE_CHECKING:
@@ -66,6 +66,7 @@ class CommandSpec:
 
 
 _DOCKER_TIMEOUT_S = 120.0
+_ALL_SCANNERS = "all"
 
 
 def _cmd_list(_root: Path, _args: argparse.Namespace) -> int:
@@ -171,6 +172,42 @@ def _configure_smoke(p: argparse.ArgumentParser) -> None:
     p.add_argument("--version", required=True, help="The image tag to start, as `images` built it")
 
 
+def _cmd_scanners(root: Path, args: argparse.Namespace) -> int:
+    """Run the contract tests of one bundled scanner, or of all of them."""
+    output.header("Outrider Scanner Tests")
+    try:
+        bundled = [pin.name for pin in scanners.load(root)]
+    except (OSError, ValueError) as exc:
+        output.error(f"cannot read {scanners.MANIFEST}", str(exc))
+        return 1
+    if not bundled:
+        output.detail(f"no scanner is bundled yet, {scanners.MANIFEST} has no entries")
+        return 0
+    name: str = args.name
+    if name != _ALL_SCANNERS and name not in bundled:
+        output.error(
+            f"{scanners.MANIFEST} has no scanner {name}", f"scanners: {', '.join(bundled)}"
+        )
+        return 2
+    version: str | None = args.version
+    if version is None:
+        try:
+            version = (root / release.VERSION_FILE).read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError) as exc:
+            output.error(f"cannot read {release.VERSION_FILE}", str(exc))
+            return 1
+    names = bundled if name == _ALL_SCANNERS else [name]
+    return 0 if contract.run_contract(root, version, names) else 1
+
+
+def _configure_scanners(p: argparse.ArgumentParser) -> None:
+    p.add_argument("action", choices=["test"], help="test: run the contract tests")
+    p.add_argument("name", help=f"A scanner in {scanners.MANIFEST}, or {_ALL_SCANNERS}")
+    p.add_argument(
+        "--version", help="The image tag to test, as `images` built it (default: VERSION)"
+    )
+
+
 def _cmd_release_check(root: Path, _args: argparse.Namespace) -> int:
     """Check that VERSION can be released: above every tag, with notes."""
     output.header("Outrider Release Check")
@@ -252,6 +289,14 @@ GROUPS: tuple[tuple[str, tuple[CommandSpec, ...]], ...] = (
                 summary="Start compose.yaml's set from the <v> images and check its health",
                 configure=_configure_smoke,
                 handler=_cmd_smoke,
+                docker=True,
+            ),
+            CommandSpec(
+                name="scanners",
+                display="scanners test <name|all> [--version <v>]",
+                summary="Run a scanner's contract tests on the <v> images (default: VERSION)",
+                configure=_configure_scanners,
+                handler=_cmd_scanners,
                 docker=True,
             ),
         ),
