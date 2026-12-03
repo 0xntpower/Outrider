@@ -317,7 +317,7 @@ func newServer(logger *slog.Logger, cfg config, database *sql.DB) (*http.Server,
 	mux.Handle("GET /healthz", health.Handler(buildinfo.Version))
 	site.Routes(mux, sites)
 	finding.Routes(mux, findings)
-	scan.Routes(mux, scans)
+	scan.Routes(mux, scans, buildinfo.Version)
 	mux.HandleFunc("GET /api/", noSuchRoute)
 	mux.Handle("GET /", webui.Handler())
 	return &http.Server{

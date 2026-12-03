@@ -2,6 +2,7 @@ package scan_test
 
 import (
 	"encoding/json"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -10,10 +11,16 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"outrider/internal/report"
 	"outrider/internal/scan"
 	"outrider/internal/scanner/job"
+	"outrider/internal/scanner/nuclei"
+	"outrider/internal/scanner/testssl"
 	"outrider/internal/scanner/zap"
 )
+
+// testVersion is the Outrider version the tests' scan API puts in an export.
+const testVersion = "9.8.7-test"
 
 // errorBody is the shape of every error the API answers with.
 type errorBody struct {
@@ -29,7 +36,7 @@ type api struct {
 
 func (f *fixture) api() api {
 	mux := http.NewServeMux()
-	scan.Routes(mux, f.svc)
+	scan.Routes(mux, f.svc, testVersion)
 	return api{t: f.t, mux: mux}
 }
 
@@ -78,6 +85,16 @@ func wantEmpty(t *testing.T, rec *httptest.ResponseRecorder, status int) {
 	if rec.Code != status || rec.Body.Len() != 0 {
 		t.Fatalf("status = %d with body %q, want %d and no body", rec.Code, rec.Body.String(), status)
 	}
+}
+
+// wantReport checks that rec is an export's answer, a 200 with an HTML
+// document, and returns the document.
+func wantReport(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	if ct := rec.Header().Get("Content-Type"); rec.Code != http.StatusOK || ct != "text/html; charset=utf-8" {
+		t.Fatalf("export = %d %s (body %.200s), want 200 text/html", rec.Code, ct, rec.Body.String())
+	}
+	return rec.Body.String()
 }
 
 // The 409s, one message for each action the scan's state refuses, each saying
@@ -251,6 +268,92 @@ func TestDeleteRunningScanConflicts(t *testing.T) {
 	wantEmpty(t, a.do(http.MethodDelete, scanPath(sc.ID), ""), http.StatusNoContent)
 }
 
+func TestExportRoute(t *testing.T) {
+	f := newFixture(t)
+	a := f.api()
+	shop := f.site(`Shop "Main"; v2`, "https://shop.example/")
+	at := "https://shop.example/"
+	kept := fnd(zap.Name, "10038", "shop.example", at)
+	hidden := fnd(nuclei.Name, "git-config", "shop.example", at)
+	sc := running(t, f, shop, kept, hidden)
+	for _, r := range []scan.Run{
+		{Scanner: nuclei.Name, State: scan.RunFailed, Version: "3.4.10", Error: "nuclei exited with status 2"},
+		{Scanner: testssl.Name, State: scan.RunTimedOut, Version: "3.2.1"},
+		{Scanner: zap.Name, State: scan.RunCompleted, Version: "2.16.1"},
+	} {
+		updateRun(t, f.store, sc.ID, r)
+	}
+	refused := []scan.Refused{{Host: "cdn.example.net", Port: 443, Reason: "host out of scope"}}
+	if err := f.store.SaveRefusals(t.Context(), sc.ID, refused); err != nil {
+		t.Fatalf("SaveRefusals: %v", err)
+	}
+	finish(t, f.store, sc.ID, scan.Completed, "")
+	if err := f.findings.Dismiss(t.Context(), shop.ID, hidden.Fingerprint(), "served on purpose"); err != nil {
+		t.Fatalf("Dismiss: %v", err)
+	}
+
+	rec := a.do(http.MethodGet, scanPath(sc.ID)+"/export", "")
+	body := wantReport(t, rec)
+	headers := map[string]string{
+		"Content-Security-Policy": report.ContentSecurityPolicy + "; sandbox",
+		"X-Content-Type-Options":  "nosniff",
+		"Cache-Control":           "no-store",
+	}
+	for name, want := range headers {
+		if got := rec.Header().Get(name); got != want {
+			t.Errorf("%s = %q, want %q", name, got, want)
+		}
+	}
+	// The site's name holds quotes and a semicolon, and neither reaches the
+	// header.
+	raw := rec.Header().Get("Content-Disposition")
+	disposition, params, err := mime.ParseMediaType(raw)
+	file := "outrider-shop-main-v2-scan-" + strconv.FormatInt(sc.ID, 10) + ".html"
+	if err != nil || disposition != "attachment" || len(params) != 1 || params["filename"] != file {
+		t.Errorf("Content-Disposition = %q (%v), want an attachment named %s alone", raw, err, file)
+	}
+
+	// The scan as it was queued and ran, field by field.
+	for _, want := range []string{
+		`<h1>Shop &#34;Main&#34;; v2</h1>`,
+		`<li class="url">https://shop.example/</li>`,
+		"<dt>Level</dt><dd>Safe:",
+		"<dt>Session</dt><dd>No, the scan ran logged out.</dd>",
+		"<dt>Status</dt><dd>Completed</dd>",
+		"by Outrider " + testVersion + "</dd>",
+		`<th scope="row">nuclei</th><td>3.4.10</td><td class="result">Failed</td><td>nuclei exited with status 2</td>`,
+		`<th scope="row">testssl</th><td>3.2.1</td><td class="result">Timed out</td>`,
+		`<th scope="row">zap</th><td>2.16.1</td><td class="result">Completed</td>`,
+		"2 of 3 scanners did not complete",
+		"<h2>Coverage cut short</h2>",
+		`<td class="url">cdn.example.net</td><td>443</td><td>host out of scope</td>`,
+		"<p>1 finding.</p>", "10038", "1 dismissed finding is not listed.",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the export lacks %q", want)
+		}
+	}
+	for _, absent := range []string{"git-config", "served on purpose"} {
+		if strings.Contains(body, absent) {
+			t.Errorf("the export holds %q, of the dismissed finding", absent)
+		}
+	}
+	if strings.Contains(body, "Not yet") {
+		t.Error("the export of a scan that ran lacks its start or end time")
+	}
+
+	// A queued scan exports too, and says it has not started.
+	queued := decode[scan.Scan](t, a.do(http.MethodPost, sitePath(shop.ID), `{"level":"safe"}`), http.StatusCreated)
+	if early := wantReport(t, a.do(http.MethodGet, scanPath(queued.ID)+"/export", "")); !strings.Contains(early,
+		"This scan had not started when this report was made") {
+		t.Errorf("a queued scan's export does not say it has not started:\n%s", early)
+	}
+
+	for _, p := range []string{scanPath(queued.ID+100) + "/export", "/api/v1/scans/0/export", "/api/v1/scans/x/export"} {
+		wantError(t, a.do(http.MethodGet, p, ""), http.StatusNotFound, "no such scan")
+	}
+}
+
 func TestScanResponsesNeverContainSessionValue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		logs := captureLogs(t)
@@ -287,6 +390,10 @@ func TestScanResponsesNeverContainSessionValue(t *testing.T) {
 		}
 		decode[[]scan.Scan](t, clean(a.do(http.MethodGet, sitePath(shop.ID), "")), http.StatusOK)
 		decode[scan.FindingsView](t, clean(a.do(http.MethodGet, scanPath(sc.ID)+"/findings", "")), http.StatusOK)
+		if body := wantReport(t, clean(a.do(http.MethodGet, scanPath(sc.ID)+"/export", ""))); !strings.Contains(body,
+			"Yes, the scan ran logged in.") {
+			t.Fatalf("the export of a scan with a session does not say so:\n%s", body)
+		}
 		wantEmpty(t, clean(a.do(http.MethodPost, scanPath(sc.ID)+"/cancel", "")), http.StatusAccepted)
 		synctest.Wait()
 
@@ -305,11 +412,12 @@ func TestScanResponsesNeverContainSessionValue(t *testing.T) {
 		if got := decode[scan.FindingsView](t, clean(a.do(http.MethodGet, scanPath(sc.ID)+"/findings", "")), http.StatusOK); len(got.Findings) != 1 {
 			t.Fatalf("the scan has %d findings, want zap's 1", len(got.Findings))
 		}
+		wantReport(t, clean(a.do(http.MethodGet, scanPath(sc.ID)+"/export", "")))
 		wantError(t, clean(a.do(http.MethodPost, scanPath(sc.ID)+"/cancel", "")), http.StatusConflict, cancelEnded)
 		wantEmpty(t, clean(a.do(http.MethodDelete, scanPath(sc.ID), "")), http.StatusNoContent)
 		wantError(t, clean(a.do(http.MethodGet, scanPath(sc.ID), "")), http.StatusNotFound, "no such scan")
 
-		if answered != 12 {
+		if answered != 14 {
 			t.Fatalf("checked %d answers, want one of every route", answered)
 		}
 		if strings.Contains(logs.String(), secret) {

@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"outrider/internal/platform/buildinfo"
 	"outrider/internal/platform/httpserve"
 )
 
@@ -222,8 +223,18 @@ func TestRunServerRunsScansAndStopsItsWorker(t *testing.T) {
 		t.Fatalf("POST /api/v1/sites = %d %s, want 201 with the site", code, body)
 	}
 	scansURL := base + "/api/v1/sites/" + strconv.FormatInt(created.ID, 10) + "/scans"
-	if code, body := call(t, http.MethodPost, scansURL, `{"level":"safe"}`); code != http.StatusCreated {
-		t.Fatalf("POST %s = %d %s, want 201", scansURL, code, body)
+	code, body = call(t, http.MethodPost, scansURL, `{"level":"safe"}`)
+	var started struct {
+		ID int64 `json:"id"`
+	}
+	if code != http.StatusCreated || json.Unmarshal([]byte(body), &started) != nil {
+		t.Fatalf("POST %s = %d %s, want 201 with the scan", scansURL, code, body)
+	}
+	// The export is mounted, and names the version the binary carries.
+	exportURL := base + "/api/v1/scans/" + strconv.FormatInt(started.ID, 10) + "/export"
+	code, body = call(t, http.MethodGet, exportURL, "")
+	if code != http.StatusOK || !strings.Contains(body, "by Outrider "+buildinfo.Version) {
+		t.Fatalf("GET %s = %d %.200s, want 200 with the report naming Outrider %s", exportURL, code, body, buildinfo.Version)
 	}
 
 	// The worker runs: it publishes the scope and hands each scanner its job.
@@ -393,6 +404,8 @@ func TestServerGuardsEveryRoute(t *testing.T) {
 		{http.MethodGet, "/api/v1/sites/1/scans", "evil.example:8730", "", http.StatusForbidden},
 		{http.MethodGet, "/api/v1/scans/1", "127.0.0.1:8730", "", http.StatusNotFound},
 		{http.MethodGet, "/api/v1/scans/1/findings", "127.0.0.1:8730", "", http.StatusNotFound},
+		{http.MethodGet, "/api/v1/scans/1/export", "127.0.0.1:8730", "", http.StatusNotFound},
+		{http.MethodGet, "/api/v1/scans/1/export", "evil.example:8730", "", http.StatusForbidden},
 		{http.MethodPost, "/api/v1/scans/1/cancel", "127.0.0.1:8730", "", http.StatusNotFound},
 		{http.MethodPost, "/api/v1/scans/1/cancel", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
 		{http.MethodDelete, "/api/v1/scans/1", "127.0.0.1:8730", "", http.StatusNotFound},
