@@ -80,19 +80,12 @@ func TestCommandUsesProxyAndProxyDNS(t *testing.T) {
 	}
 }
 
+// job.Job.ProxyAddress's tests hold every proxy it refuses.
 func TestCommandRefusesABadProxy(t *testing.T) {
-	for _, p := range []string{
-		"",
-		"outrider-egress:3128",
-		"http://outrider-egress",
-		"https://outrider-egress:3128",
-		"socks5://outrider-egress:1080",
-	} {
-		j := testJob("https://site.example/")
-		j.Proxy = p
-		if _, err := testssl.New().Command(t.Context(), j, t.TempDir()); err == nil {
-			t.Errorf("Command accepted the proxy %q", p)
-		}
+	j := testJob("https://site.example/")
+	j.Proxy = "outrider-egress:3128"
+	if _, err := testssl.New().Command(t.Context(), j, t.TempDir()); err == nil {
+		t.Errorf("Command accepted the proxy %q", j.Proxy)
 	}
 }
 

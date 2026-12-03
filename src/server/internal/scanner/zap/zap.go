@@ -112,7 +112,7 @@ func New() Adapter {
 // at a time, so its threads per host bound what it has in flight, as the
 // spider's threads bound what the spider has.
 func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, error) {
-	host, port, err := proxyAddress(j.Proxy)
+	host, port, err := j.ProxyAddress()
 	if err != nil {
 		return nil, err
 	}
@@ -153,19 +153,6 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 	cmd := exec.Command(tool, args...) //nolint:gosec,noctx // gosec G204: see above. noctx: the runner owns the process and stops it itself, ctx bounds only this preparation
 	cmd.Dir = work
 	return cmd, nil
-}
-
-// proxyAddress returns the host and port of proxy, which must be
-// http://host:port.
-func proxyAddress(proxy string) (host, port string, err error) {
-	u, err := url.Parse(proxy)
-	if err != nil {
-		return "", "", fmt.Errorf("the proxy: %w", err)
-	}
-	if u.Scheme != "http" || u.Hostname() == "" || u.Port() == "" {
-		return "", "", fmt.Errorf("the proxy %q is not http://host:port", proxy)
-	}
-	return u.Hostname(), u.Port(), nil
 }
 
 // Progress returns the job of the plan ZAP starts, or how many URLs the

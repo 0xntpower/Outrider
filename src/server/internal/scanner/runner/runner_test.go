@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io/fs"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -153,6 +155,8 @@ type fakeAdapter struct {
 	// answers once versionAnswer is closed.
 	versionAsked  chan struct{}
 	versionAnswer chan struct{}
+	// found, when set, gives the findings in place of the tool's.
+	found func(job.Job) []finding.Finding
 
 	commandDeadline     time.Time
 	findingsHasDeadline bool
@@ -196,6 +200,9 @@ func (a *fakeAdapter) Findings(ctx context.Context, j job.Job, work string) ([]f
 	}
 	if a.findingsErr != nil {
 		return nil, a.findingsErr
+	}
+	if a.found != nil {
+		return a.found(j), nil
 	}
 	b, err := os.ReadFile(filepath.Join(work, outFile))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -838,6 +845,119 @@ func TestRunnerAbandonedWhileReadingFindings(t *testing.T) {
 	close(release)
 	h.waitLog(abandonedMsg)
 	h.wantNextJobCompleted()
+}
+
+// A tool's findings quote what the site sent back, which can echo the
+// session: whole, one cookie of it, or escaped as a URL or as HTML. Every
+// string of every finding loses all of those before findings.json is
+// written. A cookie's name and a piece under 4 bytes stay.
+func TestRunnerRedactsTheSessionFromFindings(t *testing.T) {
+	const (
+		cookie = "sid=Ab+c/d&e<f>g; theme=dark-mode; lang=abc"
+		piece  = "Ab+c/d&e<f>g"
+	)
+	h := newHarness(t)
+	h.start(&fakeAdapter{mode: "complete", found: func(job.Job) []finding.Finding {
+		return []finding.Finding{{
+			Scanner:     "fake",
+			RuleID:      "echo",
+			Host:        "site.example",
+			Title:       "Session echoed",
+			Severity:    finding.Low,
+			Description: cookie,
+			Solution:    "the theme is dark-mode and the lang is abc",
+			References:  []string{"https://site.example/?c=" + url.QueryEscape(cookie)},
+			Locations: []finding.Location{{
+				URL:      "https://site.example/search?q=" + url.QueryEscape(piece),
+				Param:    html.EscapeString(piece),
+				Evidence: "Set-Cookie: sid=" + piece + "<br>" + url.PathEscape(piece),
+			}},
+		}}
+	}})
+	j := sampleJob(time.Minute)
+	j.Headers = job.Headers{{Name: "Cookie", Value: cookie}}
+	if err := h.d.Submit(j); err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	wantState(t, h.finished(), job.Completed, "")
+
+	want := []finding.Finding{{
+		Scanner:     "fake",
+		RuleID:      "echo",
+		Host:        "site.example",
+		Title:       "Session echoed",
+		Severity:    finding.Low,
+		Description: "[redacted]",
+		Solution:    "the theme is [redacted] and the lang is abc",
+		References:  []string{"https://site.example/?c=[redacted]"},
+		Locations: []finding.Location{{
+			URL:      "https://site.example/search?q=[redacted]",
+			Param:    "[redacted]",
+			Evidence: "Set-Cookie: sid=[redacted]<br>[redacted]",
+		}},
+	}}
+	if got := h.findings(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("findings = %+v, want %+v", got, want)
+	}
+}
+
+// The pieces of a session a tool may echo on their own: each cookie's value
+// and the credentials after an auth scheme, each also URL- and HTML-escaped.
+// Cookie names and schemes stay, and so does a piece under 4 bytes, which
+// would match too much else.
+func TestRedactorCoversTheSessionsPieces(t *testing.T) {
+	r := runner.Redactor(job.Headers{
+		{Name: "Cookie", Value: "lang=abc; sid=s3cr3t-value; quoted=\"q-v4lue\""},
+		{Name: "Authorization", Value: "Bearer t0ken-abcdef"},
+		{Name: "proxy-authorization", Value: "Basic dXNlcjpwYXNz"},
+		{Name: "X-Api-Key", Value: "k3y & more"},
+	})
+	for in, want := range map[string]string{
+		"Bearer is the scheme, and t0ken-abcdef the token":                   "Bearer is the scheme, and [redacted] the token",
+		"Authorization: Bearer t0ken-abcdef":                                 "Authorization: [redacted]",
+		"sid=s3cr3t-value, lang=abc":                                         "sid=[redacted], lang=abc",
+		"quoted q-v4lue":                                                     "quoted [redacted]",
+		"user dXNlcjpwYXNz":                                                  "user [redacted]",
+		"key k3y+%26+more or k3y%20&%20more or k3y &amp; more or k3y & more": "key [redacted] or [redacted] or [redacted] or [redacted]",
+		"Cookie lang Basic":                                                  "Cookie lang Basic",
+	} {
+		if got := r.Replace(in); got != want {
+			t.Errorf("Replace(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// fillStrings sets every string, and every string in a slice of strings, of
+// the struct v points to, to s.
+func fillStrings(v reflect.Value, s string) {
+	for _, f := range v.Fields() {
+		switch {
+		case f.Kind() == reflect.String:
+			f.SetString(s)
+		case f.Kind() == reflect.Slice && f.Type().Elem().Kind() == reflect.String:
+			f.Set(reflect.ValueOf([]string{s}))
+		}
+	}
+}
+
+// Every string a finding carries, those of its locations included, loses the
+// session, so a field added to either type later is covered or fails here.
+func TestRedactFindingsCoversEveryString(t *testing.T) {
+	var f finding.Finding
+	var l finding.Location
+	fillStrings(reflect.ValueOf(&f).Elem(), "x "+secret+" x")
+	fillStrings(reflect.ValueOf(&l).Elem(), "x "+secret+" x")
+	f.Severity = finding.Low
+	f.Locations = []finding.Location{l}
+	found := []finding.Finding{f}
+	runner.RedactFindings(found, runner.Redactor(job.Headers{{Name: "Cookie", Value: secret}}))
+	out, err := json.Marshal(found)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), "s3cr3t") || !strings.Contains(string(out), "x [redacted] x") {
+		t.Fatalf("the findings keep the session: %s", out)
+	}
 }
 
 func TestRedactorPrefersTheLongerValue(t *testing.T) {

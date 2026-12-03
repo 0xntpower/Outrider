@@ -174,20 +174,13 @@ func TestCommandKeepsFindingsOffItsOutput(t *testing.T) {
 	}
 }
 
+// job.Job.ProxyAddress's tests hold every proxy it refuses, a list's comma
+// among them.
 func TestCommandRefusesABadProxy(t *testing.T) {
-	for _, p := range []string{
-		"",
-		"outrider-egress:3128",
-		"http://outrider-egress",
-		"https://outrider-egress:3128",
-		"socks5://outrider-egress:1080",
-		"http://a,b:3128",
-	} {
-		j := testJob(job.Safe, "https://site.example/")
-		j.Proxy = p
-		if _, err := nuclei.New().Command(t.Context(), j, t.TempDir()); err == nil {
-			t.Errorf("Command accepted the proxy %q", p)
-		}
+	j := testJob(job.Safe, "https://site.example/")
+	j.Proxy = "http://a,b:3128"
+	if _, err := nuclei.New().Command(t.Context(), j, t.TempDir()); err == nil {
+		t.Errorf("Command accepted the proxy %q", j.Proxy)
 	}
 }
 
