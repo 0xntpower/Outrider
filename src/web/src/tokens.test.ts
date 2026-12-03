@@ -44,6 +44,8 @@ const floors: readonly [foreground: string, background: string, ratio: number][]
   ["success-foreground", "success", 4.5],
   ["warning-foreground", "warning", 4.5],
   ["destructive-foreground", "destructive", 4.5],
+  // The muted badge, whose text sits on --muted.
+  ["muted-foreground", "muted", 4.5],
   // The bad alert's title is text-destructive on the card, and text on the
   // ground can take it too.
   ["destructive", "card", 4.5],

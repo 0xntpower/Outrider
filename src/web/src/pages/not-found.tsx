@@ -7,7 +7,7 @@ export function NotFound() {
       <p class="max-w-prose text-muted-foreground">
         There is no page at this address.{" "}
         <a href="/" class="text-primary underline underline-offset-4">
-          Go to the overview
+          Go to the sites list
         </a>
       </p>
     </div>
