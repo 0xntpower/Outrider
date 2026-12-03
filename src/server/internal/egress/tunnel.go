@@ -1,0 +1,177 @@
+package egress
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"maps"
+	"net"
+	"net/http"
+	"runtime/debug"
+	"slices"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	// tunnelIdle closes a CONNECT tunnel that has moved no byte either way
+	// for this long.
+	tunnelIdle = 5 * time.Minute
+)
+
+// CloseTunnels closes every open CONNECT tunnel and every tunnel opened after
+// it. http.Server.Shutdown leaves hijacked connections alone, so the server
+// registers it with RegisterOnShutdown.
+func (p *Proxy) CloseTunnels() {
+	p.mu.Lock()
+	p.closed = true
+	open := slices.Collect(maps.Keys(p.tunnels))
+	p.mu.Unlock()
+	for _, t := range open {
+		t.close()
+	}
+}
+
+// tunnel hijacks the client's connection, answers 200 and copies bytes both
+// ways between it and upstream until either side closes, the tunnel moves no
+// byte for tunnelIdle, or CloseTunnels runs. It closes both connections
+// before it returns.
+func (p *Proxy) tunnel(ctx context.Context, w http.ResponseWriter, d destination, upstream net.Conn) {
+	client, brw, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		upstream.Close()
+		p.Logger.ErrorContext(ctx, "cannot take over the client's connection", "host", d.host, "port", d.port, "error", err)
+		http.Error(w, "egress cannot open a tunnel", http.StatusInternalServerError)
+		return
+	}
+	t := &tunnel{client: client, upstream: upstream, start: time.Now()}
+	defer t.close()
+	if !p.track(t) {
+		p.Logger.InfoContext(ctx, "egress is shutting down, closing a new tunnel", "host", d.host, "port", d.port)
+		return
+	}
+	defer p.untrack(t)
+	// A hijacked connection keeps the read and write deadlines the server set
+	// for the request.
+	if err := client.SetDeadline(time.Time{}); err != nil {
+		p.Logger.WarnContext(ctx, "cannot clear the client's deadlines, closing the tunnel", "host", d.host, "port", d.port, "error", err)
+		return
+	}
+	if _, err := io.WriteString(client, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
+		p.Logger.WarnContext(ctx, "cannot answer the CONNECT, closing the tunnel", "host", d.host, "port", d.port, "error", err)
+		return
+	}
+	// The client may have sent more than the CONNECT already, and the
+	// hijack's reader holds it.
+	ended := t.run(ctx, p.Logger, brw.Reader)
+	p.Logger.DebugContext(ctx, "tunnel closed", "host", d.host, "port", d.port, "error", ended)
+}
+
+// track adds t to the open tunnels, unless CloseTunnels has run.
+func (p *Proxy) track(t *tunnel) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return false
+	}
+	if p.tunnels == nil {
+		p.tunnels = make(map[*tunnel]struct{})
+	}
+	p.tunnels[t] = struct{}{}
+	return true
+}
+
+func (p *Proxy) untrack(t *tunnel) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.tunnels, t)
+}
+
+// tunnel is one CONNECT tunnel: the client's connection and the one egress
+// opened upstream. Its methods are safe for concurrent use.
+type tunnel struct {
+	client, upstream net.Conn
+	start            time.Time
+	// last is when a byte last moved either way, as time since start.
+	last atomic.Int64
+}
+
+// close closes both ends. Their errors say only that an end was closed
+// already, by its peer or by an earlier close.
+func (t *tunnel) close() {
+	t.client.Close()
+	t.upstream.Close()
+}
+
+// run copies fromClient to upstream and upstream to the client until one copy
+// ends or the tunnel idles, closes both ends, and waits for both copies. It
+// returns the error that ended the first copy, nil for an EOF.
+func (t *tunnel) run(ctx context.Context, logger *slog.Logger, fromClient io.Reader) error {
+	done := make(chan error)
+	t.pipe(ctx, logger, done, t.upstream, fromClient)
+	t.pipe(ctx, logger, done, t.client, t.upstream)
+	idle := time.NewTimer(tunnelIdle)
+	defer idle.Stop()
+	var ended error
+	for running := 2; running > 0; {
+		select {
+		case err := <-done:
+			if running == 2 {
+				ended = err
+			}
+			running--
+			idle.Stop()
+			t.close()
+		case <-idle.C:
+			if quiet := t.quiet(); quiet < tunnelIdle {
+				idle.Reset(tunnelIdle - quiet)
+				continue
+			}
+			logger.InfoContext(ctx, "closing an idle tunnel", "idle", tunnelIdle.String())
+			t.close()
+		}
+	}
+	return ended
+}
+
+// pipe copies src to dst in a goroutine that run owns, marking the tunnel
+// active on every read, and sends the copy's end on done. The copy stops on
+// EOF, on an error, or when the tunnel closes its ends. A panic is logged and
+// ends the copy like an error.
+func (t *tunnel) pipe(ctx context.Context, logger *slog.Logger, done chan<- error, dst io.Writer, src io.Reader) {
+	go func() {
+		var err error
+		defer func() {
+			if v := recover(); v != nil {
+				logger.ErrorContext(ctx, "tunnel copy panicked", "panic", v, "stack", string(debug.Stack()))
+				err = fmt.Errorf("tunnel copy panicked: %v", v)
+			}
+			done <- err
+		}()
+		_, err = io.Copy(dst, activeReader{r: src, t: t})
+	}()
+}
+
+func (t *tunnel) touch() {
+	t.last.Store(int64(time.Since(t.start)))
+}
+
+// quiet is how long the tunnel has moved no byte.
+func (t *tunnel) quiet() time.Duration {
+	return time.Since(t.start) - time.Duration(t.last.Load())
+}
+
+// activeReader marks its tunnel active whenever a read returns bytes.
+type activeReader struct {
+	r io.Reader
+	t *tunnel
+}
+
+func (a activeReader) Read(b []byte) (int, error) {
+	n, err := a.r.Read(b)
+	if n > 0 {
+		a.t.touch()
+	}
+	return n, err
+}
