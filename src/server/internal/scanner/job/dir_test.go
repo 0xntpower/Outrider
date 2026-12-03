@@ -191,6 +191,47 @@ func TestClearRemovesEverything(t *testing.T) {
 	}
 }
 
+func TestRemoveWorkKeepsTheRest(t *testing.T) {
+	dir := t.TempDir()
+	d := job.NewDir(dir)
+	if err := d.Submit(sampleJob()); err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	work, err := d.Work()
+	if err != nil {
+		t.Fatalf("Work: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "report.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := d.RemoveWork(); err != nil {
+			t.Fatalf("RemoveWork: %v", err)
+		}
+		assertEntries(t, dir, job.JobFile)
+	}
+}
+
+// The tool can replace work/ with a link, and removing work/ must remove the
+// link, not what it leads to.
+func TestRemoveWorkNeverFollowsALinkOutside(t *testing.T) {
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "keep"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(dir, job.WorkDir)); err != nil {
+		t.Fatal(err)
+	}
+	if err := job.NewDir(dir).RemoveWork(); err != nil {
+		t.Fatalf("RemoveWork: %v", err)
+	}
+	assertEntries(t, dir)
+	if b, err := os.ReadFile(filepath.Join(outside, "keep")); err != nil || string(b) != "keep" {
+		t.Fatalf("the file outside holds %q, %v", b, err)
+	}
+}
+
 func TestCancelRequested(t *testing.T) {
 	d := job.NewDir(t.TempDir())
 	if d.CancelRequested() {
