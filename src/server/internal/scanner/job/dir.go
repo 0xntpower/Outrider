@@ -39,9 +39,9 @@ var ErrPending = errors.New("a job is already pending")
 // it. The runner rewrites status.json while the job runs, and writes
 // findings.json once at the end, before the terminal status, so a server that
 // sees a terminal state can read the findings. When the job ends the runner
-// removes job.json, which holds the session. The tool keeps its own files
-// under work/. The server clears the directory on start and once it has stored
-// a job's results.
+// removes job.json, which holds the session, and work/, where the tool keeps
+// its own files. The server clears the directory on start and once it has
+// stored a job's results.
 //
 // Every file is written to a temporary name in the directory and renamed into
 // place, so a reader never sees half of one.
@@ -169,6 +169,15 @@ func (d Dir) RemoveJob() error {
 			return err
 		}
 		return nil
+	})
+}
+
+// RemoveWork removes work/ and everything the tool left in it, which may
+// echo the session. A link in its place is removed, never followed. A missing
+// work/ is not an error, so the runner can repeat it.
+func (d Dir) RemoveWork() error {
+	return d.in(func(r *os.Root) error {
+		return r.RemoveAll(WorkDir)
 	})
 }
 
