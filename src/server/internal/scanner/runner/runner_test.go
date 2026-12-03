@@ -133,17 +133,22 @@ func toolFindings() []finding.Finding {
 	}}
 }
 
-// fakeAdapter starts the fake tool in mode. A missing out.json means no
-// findings.
+// fakeAdapter starts the fake tool in mode, or in the mode byJob names for
+// the job's id. A missing out.json means no findings.
 type fakeAdapter struct {
 	mode        string
+	byJob       map[string]string
 	findingsErr error
 	versionErr  error
 }
 
 func (a *fakeAdapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, error) {
+	mode := a.mode
+	if m, ok := a.byJob[j.ID]; ok {
+		mode = m
+	}
 	exe := "/nonexistent/fake-tool"
-	if a.mode != "missing" {
+	if mode != "missing" {
 		var err error
 		if exe, err = os.Executable(); err != nil {
 			return nil, err
@@ -153,7 +158,7 @@ func (a *fakeAdapter) Command(_ context.Context, j job.Job, work string) (*exec.
 	cmd.Dir = work
 	// A race-enabled binary sleeps a second before a clean exit, longer than
 	// the tests' stopGrace, which would turn every graceful stop into a kill.
-	cmd.Env = append(os.Environ(), toolEnv+"="+a.mode, echoEnv+"="+j.Headers[0].Value, "GORACE=atexit_sleep_ms=0")
+	cmd.Env = append(os.Environ(), toolEnv+"="+mode, echoEnv+"="+j.Headers[0].Value, "GORACE=atexit_sleep_ms=0")
 	return cmd, nil
 }
 
@@ -327,6 +332,17 @@ func (h *harness) finished() job.Status {
 		h.t.Fatalf("Run: %v", err)
 	}
 	return s
+}
+
+// waitLog waits for the runner's log to hold want.
+func (h *harness) waitLog(want string) {
+	h.t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !strings.Contains(h.log.String(), want); {
+		if time.Now().After(deadline) {
+			h.t.Fatalf("the runner did not log %s within 10s", want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func (h *harness) phase(phase string) job.Status {
@@ -614,4 +630,84 @@ func lengths(lines []string) []int {
 		n = append(n, len(l))
 	}
 	return n
+}
+
+// nextJob is the job the server submits after it gave up on sampleJob's.
+func nextJob() job.Job {
+	j := sampleJob(time.Minute)
+	j.ID, j.ScanID = "8-fake", 8
+	return j
+}
+
+// wantNextJobCompleted waits for nextJob's final status and checks that it
+// completed with the tool's findings.
+func (h *harness) wantNextJobCompleted() {
+	h.t.Helper()
+	s := h.finished()
+	if s.JobID != "8-fake" || s.State != job.Completed || s.Error != "" {
+		h.t.Fatalf("status = %+v, want job 8-fake completed", s)
+	}
+	if got := h.findings(); !reflect.DeepEqual(got, toolFindings()) {
+		h.t.Fatalf("findings = %+v, want %+v", got, toolFindings())
+	}
+	h.wantLeft(job.FindingsFile, job.StatusFile)
+	if n := strings.Count(h.log.String(), `"msg":"job ended"`); n != 1 {
+		h.t.Fatalf("the runner ended %d jobs, want only 8-fake:\n%s", n, h.log)
+	}
+}
+
+const abandonedMsg = `"msg":"job abandoned by the server","job_id":"7-fake"`
+
+// The server abandons a job by clearing the directory, as it does when it
+// restarts.
+func TestRunnerAbandonedJob(t *testing.T) {
+	h := newHarness(t)
+	h.start(&fakeAdapter{mode: "wait", byJob: map[string]string{"8-fake": "complete"}})
+	h.submit(time.Minute)
+	h.phase("waiting")
+
+	if err := h.d.Clear(); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+	h.waitLog(abandonedMsg)
+	if _, err := h.d.Findings(); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Findings() = %v, want no findings.json for the abandoned job", err)
+	}
+	// A heartbeat that checked job.json just before Clear removed it may
+	// land after, so a running status of the old job is the most that may
+	// be left.
+	if s, ok, err := h.d.Status(); err != nil || (ok && (s.JobID != "7-fake" || s.State != job.Running)) {
+		t.Fatalf("Status() = %+v, ok %v, %v, want none, or the old job still running", s, ok, err)
+	}
+	if _, err := os.Stat(filepath.Join(h.dir, job.WorkDir)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("work/ after the abandonment: %v, want it removed", err)
+	}
+
+	if err := h.d.Submit(nextJob()); err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	h.wantNextJobCompleted()
+}
+
+// The server can also put a new job in the place of one it gave up on before
+// the runner notices that the old one went.
+func TestRunnerReplacedJob(t *testing.T) {
+	h := newHarness(t)
+	h.start(&fakeAdapter{mode: "wait", byJob: map[string]string{"8-fake": "complete"}})
+	h.submit(time.Minute)
+	h.phase("waiting")
+
+	b, err := json.Marshal(nextJob())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(h.dir, "replacement.tmp")
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(h.dir, job.JobFile)); err != nil {
+		t.Fatal(err)
+	}
+	h.waitLog(abandonedMsg)
+	h.wantNextJobCompleted()
 }
