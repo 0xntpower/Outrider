@@ -16,10 +16,11 @@ import (
 // maxRefusalLogSize caps a read of one scan's refusal log.
 const maxRefusalLogSize = 16 << 20
 
-// maxRefusals caps the records one read returns. Egress logs each host, port
-// and reason at most once per scan, so a real log stays far below it. Without
-// it, a log egress filled with tiny lines that decode would cost the server
-// millions of records.
+// maxRefusals caps the records one read returns. While it runs, Proxy logs
+// each host, port and reason at most once per scan and stops logging a scan at
+// this many, so its log stays within the cap. Without the cap, a log egress
+// filled with tiny lines that decode would cost the server millions of
+// records.
 const maxRefusals = 10000
 
 // refusalLogExt ends the name of every scan's refusal log.

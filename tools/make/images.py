@@ -49,6 +49,7 @@ class Stamp:
 # Scanner images join as outrider-<scanner> when the first scanner lands.
 IMAGES: tuple[ImageSpec, ...] = (
     ImageSpec("outrider", "deploy/outrider/Dockerfile", "ghcr.io/0xntpower/outrider"),
+    ImageSpec("outrider-egress", "deploy/egress/Dockerfile", "ghcr.io/0xntpower/outrider-egress"),
 )
 
 # amd64 only for now. The base images are pinned by index digest, so arm64

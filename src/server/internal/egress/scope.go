@@ -2,10 +2,11 @@
 // their only way out, and this package holds what it decides by: the scope
 // file the server writes for the current scan, the policy that admits a
 // destination, and the log of the destinations egress refused, one file per
-// scan, which the server reads.
+// scan, which the server reads. Proxy, the forward proxy itself, is what
+// outrider-egress runs.
 //
-// The types are plain values with no synchronization. File functions take no
-// context, since the os package cannot cancel them.
+// The types other than Proxy are plain values with no synchronization. File
+// functions take no context, since the os package cannot cancel them.
 package egress
 
 import (
