@@ -2,9 +2,9 @@ import { Pencil, Radar, Trash2 } from "@lucide/solid"
 import { useNavigate, useParams } from "@solidjs/router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/solid-query"
 import { For, Match, Repeat, Show, Switch } from "solid-js"
-import { listSiteScans, scanEnded } from "~/api/scans"
+import { levelNames, listSiteScans, scanEnded } from "~/api/scans"
 import { deleteSite, getSite, siteKey, siteScansKey, sitesKey } from "~/api/sites"
-import type { Level, Site } from "~/api/types"
+import type { Site } from "~/api/types"
 import { Alert, AlertDescription, AlertTitle } from "~/components/primitives/alert"
 import {
   AlertDialog,
@@ -32,8 +32,6 @@ import { Button } from "~/components/ui/button"
 import { LoadError } from "~/components/ui/load-error"
 import { ScanStatusBadge } from "~/components/ui/status-badge"
 import { Time } from "~/components/ui/time"
-
-const levels: Record<Level, string> = { safe: "Safe", attack: "Attack" }
 
 /** One site: its start URLs and scope, its scans, starting a scan, and
  *  editing and deleting the site. */
@@ -129,6 +127,11 @@ function SiteScans(props: { siteId: number }) {
   return (
     <section class="flex flex-col gap-3">
       <h2 class="text-title font-semibold">Scans</h2>
+      {/* A failed poll keeps the scans the query holds, whose statuses may
+          then be out of date. */}
+      <Show when={scans.isRefetchError}>
+        <LoadError variant="warn" title="Scans could not be refreshed" query={scans} />
+      </Show>
       <Switch>
         <Match when={scans.isPending}>
           <Card role="status" aria-label="Loading scans" class="gap-4 px-4">
@@ -178,7 +181,7 @@ function SiteScans(props: { siteId: number }) {
                         </a>
                       </TableCell>
                       <TableCell data-label="Level" class="whitespace-nowrap">
-                        {levels[scan().level]}
+                        {levelNames[scan().level]}
                       </TableCell>
                       <TableCell data-label="Session" class="whitespace-nowrap">
                         {scan().has_session ? "Yes" : "No"}

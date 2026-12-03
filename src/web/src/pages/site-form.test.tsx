@@ -43,6 +43,13 @@ test("a new site sends one URL per line, trimmed, and opens the site", async () 
   })
 })
 
+test("the start URLs field is not spellchecked", async () => {
+  stubApi({})
+  openNewSite()
+  const urls = await screen.findByRole("textbox", { name: "Start URLs" })
+  expect(urls).toHaveAttribute("spellcheck", "false")
+})
+
 test("a refused site shows each error next to its field, a URL's by its line", async () => {
   stubApi({
     "POST /api/v1/sites": json(

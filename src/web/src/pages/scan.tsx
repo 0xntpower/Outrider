@@ -6,10 +6,19 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/solid-query"
-import { createMemo, createSignal, For, Match, Repeat, Show, Switch } from "solid-js"
-import { cancelScan, exportPath, getScan, scanEnded, scanKey } from "~/api/scans"
+import {
+  createMemo,
+  createSignal,
+  createUniqueId,
+  For,
+  Match,
+  Repeat,
+  Show,
+  Switch,
+} from "solid-js"
+import { cancelScan, exportPath, getScan, levelNames, scanEnded, scanKey } from "~/api/scans"
 import { getSite, siteKey } from "~/api/sites"
-import type { Level, Refusal, Run, ScanView } from "~/api/types"
+import type { Refusal, Run, ScanView } from "~/api/types"
 import { Alert, AlertDescription, AlertTitle } from "~/components/primitives/alert"
 import {
   AlertDialog,
@@ -37,8 +46,6 @@ import { Button } from "~/components/ui/button"
 import { LoadError } from "~/components/ui/load-error"
 import { RunStateBadge, ScanStatusBadge } from "~/components/ui/status-badge"
 import { Time } from "~/components/ui/time"
-
-const levels: Record<Level, string> = { safe: "Safe", attack: "Attack" }
 
 type CancelMutation = UseMutationResult<undefined, Error, number>
 
@@ -84,28 +91,37 @@ export function ScanPage() {
         <LoadError title="Scan could not be loaded" query={scan} />
       </Match>
       {/* A failed background refetch keeps the scan the query holds, and the
-          polling goes on while the scan it holds has not ended. */}
+          polling goes on while the scan it holds has not ended. The page says
+          so, since its status and phases may then be out of date. */}
       <Match when={scan.isSuccess || scan.isRefetchError}>
+        <SiteBackLink siteId={scan.data.site_id} />
+        <Show when={scan.isRefetchError}>
+          <LoadError variant="warn" title="Scan could not be refreshed" query={scan} />
+        </Show>
         <ScanBody scan={scan.data} />
       </Match>
     </Switch>
   )
 }
 
+/** The scan, and the state of cancelling it: the cancel's mutation and its
+ *  dialog, whose success closes the dialog and shows what it did. */
 function ScanBody(props: { scan: ScanView }) {
   const queryClient = useQueryClient()
+  const noticeId = createUniqueId()
+  const [cancelOpen, setCancelOpen] = createSignal(false)
   const cancel = useMutation(() => ({
     mutationFn: cancelScan,
     onSuccess: async (_: undefined, id: number) => {
+      setCancelOpen(false)
       await queryClient.invalidateQueries({ queryKey: scanKey(id), exact: true })
     },
   }))
   return (
     <>
-      <SiteBackLink siteId={props.scan.site_id} />
       <div class="flex flex-wrap items-start justify-between gap-4">
         <div class="flex flex-wrap items-center gap-3">
-          <h1 class="text-display font-semibold">{levels[props.scan.level]} scan</h1>
+          <h1 class="text-display font-semibold">{levelNames[props.scan.level]} scan</h1>
           <ScanStatusBadge status={props.scan.status} />
         </div>
         <div class="flex flex-wrap gap-2">
@@ -113,11 +129,22 @@ function ScanBody(props: { scan: ScanView }) {
             <Download aria-hidden="true" />
             Export report
           </a>
-          <CancelScan scan={props.scan} cancel={cancel} />
+          <CancelScan
+            scan={props.scan}
+            cancel={cancel}
+            open={cancelOpen()}
+            onOpenChange={(open) => {
+              setCancelOpen(open)
+              // A refusal shown at the last open is about that press.
+              if (open) cancel.reset()
+            }}
+            afterCancel={`#${noticeId}`}
+          />
         </div>
       </div>
       <Show when={cancel.isSuccess && !scanEnded(props.scan.status)}>
-        <Alert>
+        {/* Focus comes here from the cancel's dialog, whose trigger is gone. */}
+        <Alert id={noticeId} tabindex={-1}>
           <AlertTitle>Cancel requested</AlertTitle>
           <AlertDescription>The scan ends once its scanners have stopped.</AlertDescription>
         </Alert>
@@ -316,27 +343,33 @@ function RunDetails(props: { run: Run }) {
   )
 }
 
-/** The cancel button and its confirmation. It stays while its dialog is open
- *  even if the scan ends meanwhile, and the server's 409 then says so in the
- *  dialog. */
-function CancelScan(props: { scan: ScanView; cancel: CancelMutation }) {
-  const [open, setOpen] = createSignal(false)
+type CancelScanProps = {
+  scan: ScanView
+  cancel: CancelMutation
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  /** Where focus goes when the dialog closes after a cancel went through, a
+   *  CSS selector. */
+  afterCancel: string
+}
+
+/** The cancel button and its confirmation. The button goes once a cancel
+ *  went through, since another would do nothing and its dialog would reset
+ *  what the page says about the first. The dialog stays while it is open even
+ *  if the scan ends meanwhile, and the server's 409 then says so in it. */
+function CancelScan(props: CancelScanProps) {
   return (
-    <Show when={!scanEnded(props.scan.status) || open()}>
-      <AlertDialog
-        open={open()}
-        onOpenChange={(next) => {
-          setOpen(next)
-          if (next) props.cancel.reset()
-        }}
-      >
-        <AlertDialogTrigger
-          render={(trigger) => <PrimitiveButton {...trigger} variant="destructive" />}
-        >
-          <CircleStop aria-hidden="true" />
-          Cancel scan
-        </AlertDialogTrigger>
-        <AlertDialogContent>
+    <Show when={!scanEnded(props.scan.status) || props.open}>
+      <AlertDialog open={props.open} onOpenChange={(open) => props.onOpenChange(open)}>
+        <Show when={!props.cancel.isSuccess}>
+          <AlertDialogTrigger
+            render={(trigger) => <PrimitiveButton {...trigger} variant="destructive" />}
+          >
+            <CircleStop aria-hidden="true" />
+            Cancel scan
+          </AlertDialogTrigger>
+        </Show>
+        <AlertDialogContent finalFocus={props.cancel.isSuccess ? props.afterCancel : "trigger"}>
           <AlertDialogHeader>
             <AlertDialogTitle>Cancel this scan?</AlertDialogTitle>
             <AlertDialogDescription>
@@ -354,17 +387,12 @@ function CancelScan(props: { scan: ScanView; cancel: CancelMutation }) {
           </Show>
           <AlertDialogFooter>
             <AlertDialogCancel>Keep scan</AlertDialogCancel>
+            {/* A refusal keeps the dialog open and shows in it, through
+                cancel.error. */}
             <Button
               variant="destructive"
               busy={props.cancel.isPending}
-              onClick={() =>
-                props.cancel.mutate(props.scan.id).then(
-                  () => setOpen(false),
-                  // A refusal keeps the dialog open and shows in it, through
-                  // cancel.error.
-                  () => undefined,
-                )
-              }
+              onClick={() => props.cancel.mutate(props.scan.id)}
             >
               Cancel scan
             </Button>

@@ -7,6 +7,10 @@ type LoadErrorProps = {
   title: string
   /** The query that failed. */
   query: { error: Error | null; fetchStatus: FetchStatus; refetch: () => unknown }
+  /** bad, the default, when the view has nothing to show. warn when a
+   *  refetch failed and the view still shows what it loaded before, which
+   *  may be out of date. */
+  variant?: "bad" | "warn"
 }
 
 /** A query that failed: what failed, the reason, and a retry (HRW 7.2). The
@@ -16,7 +20,7 @@ type LoadErrorProps = {
 export function LoadError(props: LoadErrorProps) {
   return (
     <div class="flex flex-col items-start gap-3">
-      <Alert variant="bad" class="w-full">
+      <Alert variant={props.variant ?? "bad"} class="w-full">
         <AlertTitle>{props.title}</AlertTitle>
         <AlertDescription class="first-letter:uppercase">
           {props.query.error?.message}

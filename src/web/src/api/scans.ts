@@ -11,6 +11,9 @@ import {
 
 export const scanKey = (id: number) => ["scans", id] as const
 
+/** Each level's name as the pages show it. */
+export const levelNames: Record<Level, string> = { safe: "Safe", attack: "Attack" }
+
 /** Whether a scan in status has ended, so it changes no more and a page
  *  stops polling it. */
 export const scanEnded = (status: ScanStatus) =>
