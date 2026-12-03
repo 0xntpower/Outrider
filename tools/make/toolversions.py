@@ -8,6 +8,12 @@ and NODE_IMAGE tags to GO_VERSION and NODE_VERSION. It only reads files, so it c
 well under a second wherever the gate runs. A consumer that does not exist yet
 is skipped: there is nothing to drift.
 
+A scanner's upstream image is pinned in deploy/scanners/scanners.toml instead,
+which only /scanner-upgrade moves. Each deploy/scanners/<name>/Dockerfile takes
+that image as ARG SCANNER_IMAGE, and nuclei's takes its templates release as
+ARG TEMPLATES_VERSION and TEMPLATES_SHA256. check_versions holds each to the
+scanner's entry, and every entry to having a Dockerfile.
+
 Imported on the host through cli.py, so it stays on the standard library and
 Python 3.11.
 """
@@ -17,11 +23,14 @@ from __future__ import annotations
 import json
 import os
 import re
-from pathlib import Path
+from functools import partial
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, TypeGuard
 
+from . import scanners
+
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Collection, Mapping
 
     # (path relative to the root, the file's text, the manifest) -> problems
     Checker = Callable[[str, str, Mapping[str, str]], list[str]]
@@ -41,6 +50,13 @@ _FROM_ALIAS_WORDS = 3
 # (image key, version key, image repository): the image whose tag must start
 # with <repository>:<version>-, so a version bump cannot leave the image behind.
 _VERSIONED_IMAGES = (("GO_IMAGE", "GO_VERSION", "golang"), ("NODE_IMAGE", "NODE_VERSION", "node"))
+
+# deploy/scanners/<name>/Dockerfile, as path parts relative to the root.
+_SCANNER_DIR_PARTS = PurePosixPath(scanners.DIR).parts
+_SCANNER_DOCKERFILE = "Dockerfile"
+# The ARG a scanner's Dockerfile takes its upstream image as. It is pinned by
+# the scanner's entry, never by the manifest.
+_SCANNER_IMAGE_ARG = "SCANNER_IMAGE"
 
 
 def load_tool_versions(root: Path) -> dict[str, str]:
@@ -69,7 +85,17 @@ def check_versions(root: Path) -> list[str]:
     if not manifest:
         return [f"{MANIFEST} is missing or empty, and every pin is checked against it"]
     problems = _check_image_versions(manifest)
-    for path, checker in _consumers(root):
+    try:
+        pins = _scanner_pins(root)
+    except OSError as exc:
+        problems.append(f"{scanners.MANIFEST} cannot be read: {exc}")
+        pins = None
+    except ValueError as exc:
+        problems.append(str(exc))
+        pins = None
+    if pins is not None:
+        problems.extend(_check_scanner_entries(root, pins))
+    for path, checker in _consumers(root, pins):
         rel = path.relative_to(root).as_posix()
         try:
             text = path.read_text(encoding="utf-8")
@@ -121,15 +147,57 @@ def is_dockerfile(name: str) -> bool:
     return name == "Dockerfile" or name.endswith(".Dockerfile")
 
 
-def _consumers(root: Path) -> list[tuple[Path, Checker]]:
+def _scanner_pins(root: Path) -> dict[str, scanners.ScannerPin]:
+    """scanners.toml's entries by name, and none when the file does not exist.
+    Raises what scanners.load raises."""
+    if not (root / scanners.MANIFEST).is_file():
+        return {}
+    return {pin.name: pin for pin in scanners.load(root)}
+
+
+def _check_scanner_entries(root: Path, pins: Mapping[str, scanners.ScannerPin]) -> list[str]:
+    """Every scanners.toml entry must have the Dockerfile that builds it."""
+    problems: list[str] = []
+    for name in pins:
+        rel = PurePosixPath(scanners.DIR, name, _SCANNER_DOCKERFILE).as_posix()
+        if not (root / rel).is_file():
+            problems.append(
+                f"{scanners.MANIFEST} has an entry for {name}, but {rel} does not exist"
+            )
+    return problems
+
+
+def _scanner_name(root: Path, path: Path) -> str | None:
+    """The scanner path builds when it is deploy/scanners/<name>/Dockerfile,
+    or None for any other file."""
+    parts = path.relative_to(root).parts
+    prefix = len(_SCANNER_DIR_PARTS)
+    if (
+        len(parts) == prefix + 2
+        and parts[:prefix] == _SCANNER_DIR_PARTS
+        and parts[-1] == _SCANNER_DOCKERFILE
+    ):
+        return parts[prefix]
+    return None
+
+
+def _consumers(
+    root: Path, pins: Mapping[str, scanners.ScannerPin] | None
+) -> list[tuple[Path, Checker]]:
     """Every pin consumer that exists, with the check that applies to it.
-    go.mod files and Dockerfiles are found wherever repo_files finds them."""
+    go.mod files and Dockerfiles are found wherever repo_files finds them.
+    pins is None when scanners.toml cannot be read, which check_versions has
+    reported, so a scanner's Dockerfile is then held to the manifest alone."""
     found: list[tuple[Path, Checker]] = []
     for path in repo_files(root):
         if path.name == "go.mod":
             found.append((path, _check_go_mod))
         elif is_dockerfile(path.name):
-            found.append((path, _check_dockerfile))
+            name = _scanner_name(root, path)
+            if name is None:
+                found.append((path, _check_dockerfile))
+            else:
+                found.append((path, partial(_check_scanner_dockerfile, name, pins)))
     web: tuple[tuple[str, Checker], ...] = (
         ("package.json", _check_package_json),
         ("biome.json", _check_biome_schema),
@@ -163,10 +231,13 @@ def _check_go_mod(rel: str, text: str, manifest: Mapping[str, str]) -> list[str]
     return problems
 
 
-def _check_dockerfile(rel: str, text: str, manifest: Mapping[str, str]) -> list[str]:
+def _check_dockerfile(
+    rel: str, text: str, manifest: Mapping[str, str], *, exempt: Collection[str] = ()
+) -> list[str]:
     """Each `ARG <KEY>_IMAGE=<default>` must equal the manifest's KEY, and each
     literal FROM image must equal the manifest entry with the same repo:tag.
-    FROM ${VAR}, FROM <earlier stage> and FROM scratch name no image here."""
+    FROM ${VAR}, FROM <earlier stage> and FROM scratch name no image here. An
+    ARG named in exempt is pinned elsewhere and left alone."""
     by_ref = {
         value.partition("@")[0]: (key, value)
         for key, value in manifest.items()
@@ -182,7 +253,7 @@ def _check_dockerfile(rel: str, text: str, manifest: Mapping[str, str]) -> list[
         instruction = words[0].upper()
         if instruction == "ARG" and len(words) > 1:
             key, sep, value = words[1].partition("=")
-            if sep and key.endswith(_IMAGE_SUFFIX):
+            if sep and key.endswith(_IMAGE_SUFFIX) and key not in exempt:
                 problems.extend(_check_arg_image(where, key, value, manifest))
         elif instruction == "FROM":
             args = [word for word in words[1:] if not word.startswith("--")]
@@ -194,6 +265,62 @@ def _check_dockerfile(rel: str, text: str, manifest: Mapping[str, str]) -> list[
             if len(args) >= _FROM_ALIAS_WORDS and args[1].upper() == "AS":
                 stages.add(args[2].lower())
     return problems
+
+
+def _check_scanner_dockerfile(
+    name: str,
+    pins: Mapping[str, scanners.ScannerPin] | None,
+    rel: str,
+    text: str,
+    manifest: Mapping[str, str],
+) -> list[str]:
+    """A scanner's Dockerfile: its base images as every Dockerfile's, except
+    ARG SCANNER_IMAGE, which with ARG TEMPLATES_VERSION and TEMPLATES_SHA256
+    must equal the scanner's entry in scanners.toml. Only an ARG with a default
+    pins anything: a bare `ARG KEY` in a stage brings the global into scope."""
+    problems = _check_dockerfile(rel, text, manifest, exempt=(_SCANNER_IMAGE_ARG,))
+    if pins is None:
+        return problems
+    pin = pins.get(name)
+    if pin is None:
+        problems.append(
+            f"{rel} builds the scanner {name}, which has no entry in {scanners.MANIFEST}"
+        )
+        return problems
+    pinned = (
+        (_SCANNER_IMAGE_ARG, "image@digest", pin.ref()),
+        ("TEMPLATES_VERSION", "templates_version", pin.templates_version),
+        ("TEMPLATES_SHA256", "templates_sha256", pin.templates_sha256),
+    )
+    defaults = _arg_defaults(text)
+    for key, field, want in pinned:
+        entry_says = (
+            f"{name}'s {field} in {scanners.MANIFEST} is {want}"
+            if want
+            else f"{name} has no {field} in {scanners.MANIFEST}"
+        )
+        found = [(number, value) for number, arg, value in defaults if arg == key]
+        if not found and want:
+            problems.append(f"{rel} has no ARG {key}, but {entry_says}")
+        problems.extend(
+            f"{rel}:{number}: ARG {key}={value}, but {entry_says}"
+            for number, value in found
+            if value != want
+        )
+    return problems
+
+
+def _arg_defaults(text: str) -> list[tuple[int, str, str]]:
+    """Each `ARG KEY=default` of a Dockerfile as (line number, KEY, default).
+    A bare `ARG KEY` sets no default and is left out."""
+    found: list[tuple[int, str, str]] = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        words = line.split()
+        if len(words) > 1 and words[0].upper() == "ARG":
+            key, sep, value = words[1].partition("=")
+            if sep:
+                found.append((number, key, value))
+    return found
 
 
 def _check_arg_image(where: str, key: str, value: str, manifest: Mapping[str, str]) -> list[str]:

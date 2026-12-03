@@ -41,3 +41,48 @@ services:
     logging: *logging
     labels:
       net.unraid.docker.icon: https://raw.githubusercontent.com/0xntpower/Outrider/main/assets/outrider-512.png
+
+  # The forward proxy that is the scanners' only way out. It admits only the
+  # current scan's hosts and refuses every address that is not public.
+  outrider-egress:
+    image: ghcr.io/0xntpower/outrider-egress:${OUTRIDER_VERSION:-latest}
+    container_name: outrider-egress
+    restart: unless-stopped
+    networks:
+      - scan
+      - outbound
+    volumes:
+      - "scope:/scope:ro"
+      - "egress-log:/log"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    mem_limit: 128m
+    memswap_limit: -1
+    # Above egress's 15 s drain, so a stop never cuts a request short.
+    stop_grace_period: 20s
+    healthcheck:
+      test: ["CMD", "/outrider-egress", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *logging
+    labels:
+      net.unraid.docker.icon: https://raw.githubusercontent.com/0xntpower/Outrider/main/assets/outrider-512.png
+
+networks:
+  # The scanners and egress. No route out: a scanner reaches a site only
+  # through egress.
+  scan:
+    internal: true
+  # Egress's route out, which no other service joins.
+  outbound: {}
+
+volumes:
+  # The current scan's scope, which egress reads.
+  scope: {}
+  # The destinations egress refused, one file per scan.
+  egress-log: {}

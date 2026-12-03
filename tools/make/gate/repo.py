@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .. import runner, smoke, toolversions
+from .. import runner, teststack, toolversions
 from ..results import TaskResult
 
 if TYPE_CHECKING:
@@ -79,7 +79,7 @@ def compose_config(root: Path) -> TaskResult:
     with tempfile.TemporaryDirectory(prefix="outrider-compose-") as scratch:
         empty = Path(scratch, "empty.env")
         empty.touch()
-        compose = ["docker", "compose", "-f", smoke.COMPOSE_FILE, "--env-file", str(empty)]
+        compose = ["docker", "compose", "-f", teststack.COMPOSE_FILE, "--env-file", str(empty)]
         run = runner.run([*compose, "config", "-q"], cwd=root, timeout_s=_STEP_TIMEOUT_S)
     ok = run.ok and not run.stderr.strip()
     return TaskResult(ok=ok, label="compose config", error_output="" if ok else run.combined)

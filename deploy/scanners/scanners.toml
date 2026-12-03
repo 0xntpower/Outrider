@@ -15,4 +15,17 @@
 #   version   The pinned upstream version.
 #   digest    The pinned image's index digest, sha256:<hex>.
 #
+# And optionally, for nuclei alone, which bakes its templates into the image:
+#
+#   templates_version  The nuclei-templates release baked in. It moves with
+#                      nuclei.
+#   templates_sha256   The SHA-256 of that release's archive, which the image
+#                      build checks before it unpacks it.
+#
+# deploy/scanners/<name>/Dockerfile takes the image as
+# ARG SCANNER_IMAGE=<image>@<digest>, and nuclei's the templates as
+# ARG TEMPLATES_VERSION and ARG TEMPLATES_SHA256. `make.py pins` holds each to
+# its entry here. `make.py scanners test <name>` runs the scanner's contract
+# tests, against deploy/scanners/<name>/expect.toml.
+#
 # No scanner is bundled yet.
