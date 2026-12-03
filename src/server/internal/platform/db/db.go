@@ -34,8 +34,15 @@
 //     log.
 //
 // A schema change is the next NNNN_name.sql in migrations/, and a migration
-// that has shipped is never edited. Each runs inside a transaction, where
-// SQLite cannot change foreign_keys or journal_mode.
+// that has shipped is never edited. Each runs in one transaction with foreign
+// keys off, so it can rebuild a table the way SQLite's ALTER TABLE page
+// describes (create the new table, copy the rows, drop the old one, rename
+// the new one to the old name) without the drop deleting the old table's
+// children through ON DELETE CASCADE. PRAGMA foreign_key_check must find no
+// row pointing at a missing parent before the migration commits, and foreign
+// keys are back on before the connection returns to the pool, whether the
+// migration committed or failed. A migration cannot change foreign_keys or
+// journal_mode itself, since SQLite changes neither inside a transaction.
 //
 // The pool holds one connection. Inside a transaction use only the *sql.Tx:
 // a call on the *sql.DB waits for the connection the transaction holds until
@@ -46,6 +53,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"embed"
 	"errors"
 	"fmt"
@@ -78,6 +86,10 @@ const (
 	// milliseconds, so one still running after a minute is hung. A migration
 	// that rewrites a large table raises it.
 	migrateTimeout = time.Minute
+	// restoreTimeout bounds turning foreign keys back on after a migration.
+	// It runs on a context of its own, so a migration cut off by its deadline
+	// or a signal still leaves them on.
+	restoreTimeout = 5 * time.Second
 )
 
 //go:embed migrations/*.sql
@@ -236,9 +248,40 @@ func checkKnown(applied map[int64]bool, all []migration) error {
 	return nil
 }
 
-// apply runs m and records its version in one transaction.
+// apply runs m on the pool's one connection with foreign keys off, so a
+// migration can rebuild a table without the drop of the old one deleting
+// every child row through ON DELETE CASCADE. SQLite cannot change
+// foreign_keys inside a transaction, so they go off before applyInTx begins
+// one and come back on after it ends, committed or not.
 func apply(ctx context.Context, db *sql.DB, m migration) (err error) {
-	tx, err := db.BeginTx(ctx, nil)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("migration %s: take the connection: %w", m.name, err)
+	}
+	defer func() {
+		// A connection restoreForeignKeys discarded is closed already.
+		if cerr := conn.Close(); cerr != nil && !errors.Is(cerr, sql.ErrConnDone) {
+			err = errors.Join(err, fmt.Errorf("migration %s: release the connection: %w", m.name, cerr))
+		}
+	}()
+	// Deferred before foreign keys go off, so they come back on however the
+	// rest ends.
+	defer func() {
+		if rerr := restoreForeignKeys(ctx, conn); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("migration %s: %w", m.name, rerr))
+		}
+	}()
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+		return fmt.Errorf("migration %s: turn foreign keys off: %w", m.name, err)
+	}
+	return applyInTx(ctx, conn, m)
+}
+
+// applyInTx runs m, records its version and checks that no row points at a
+// missing parent, all in one transaction on conn, so a migration that fails
+// leaves nothing behind.
+func applyInTx(ctx context.Context, conn *sql.Conn, m migration) (err error) {
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin migration %s: %w", m.name, err)
 	}
@@ -257,8 +300,60 @@ func apply(ctx context.Context, db *sql.DB, m migration) (err error) {
 	); err != nil {
 		return fmt.Errorf("record migration %s: %w", m.name, err)
 	}
+	if err := checkForeignKeys(ctx, tx); err != nil {
+		return fmt.Errorf("migration %s: %w", m.name, err)
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit migration %s: %w", m.name, err)
+	}
+	return nil
+}
+
+// checkForeignKeys fails when a row points at a parent row that does not
+// exist. With foreign keys off, nothing else stops a migration leaving one.
+func checkForeignKeys(ctx context.Context, tx *sql.Tx) error {
+	var table, parent string
+	err := tx.QueryRowContext(ctx, `SELECT "table", parent FROM pragma_foreign_key_check LIMIT 1`).Scan(&table, &parent)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil
+	case err != nil:
+		return fmt.Errorf("foreign_key_check: %w", err)
+	}
+	return fmt.Errorf("a row of %s points at a %s row that does not exist", table, parent)
+}
+
+// restoreForeignKeys turns foreign keys back on for conn, on a context of its
+// own bounded by restoreTimeout. When they do not come on, it discards conn,
+// so the pool never hands it out again and opens a new connection, which the
+// DSN sets up, in its place.
+func restoreForeignKeys(ctx context.Context, conn *sql.Conn) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
+	defer cancel()
+	err := foreignKeysOn(ctx, conn)
+	if err == nil {
+		return nil
+	}
+	// Raw returns what its function returns, and driver.ErrBadConn makes
+	// database/sql close the connection instead of pooling it.
+	if derr := conn.Raw(func(any) error { return driver.ErrBadConn }); !errors.Is(derr, driver.ErrBadConn) {
+		err = errors.Join(err, fmt.Errorf("discard the connection: %w", derr))
+	}
+	return fmt.Errorf("turn foreign keys back on: %w", err)
+}
+
+// foreignKeysOn turns foreign keys on for conn and reads them back, since
+// inside a transaction SQLite ignores the PRAGMA without an error.
+func foreignKeysOn(ctx context.Context, conn *sql.Conn) error {
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = ON`); err != nil {
+		return fmt.Errorf("set: %w", err)
+	}
+	var on int
+	if err := conn.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&on); err != nil {
+		return fmt.Errorf("read back: %w", err)
+	}
+	if on != 1 {
+		return errors.New("PRAGMA foreign_keys still reads 0")
 	}
 	return nil
 }
