@@ -175,7 +175,7 @@ internal/
     zap/ nuclei/ testssl/   # one adapter per scanner
   egress/            # scope file, address policy, refusal log, proxy
   report/            # the HTML export
-  platform/          # buildinfo, db, httpguard, httpjson, safego
+  platform/          # buildinfo, db, httpguard, httpjson, httpserve, logging, safego
   webui/ health/     # thin HTTP packages, unchanged
 ```
 

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"outrider/internal/platform/httpserve"
 )
 
 func env(vars map[string]string) func(string) string {
@@ -67,7 +69,7 @@ func TestServeAnswersThenStopsWhenCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	exit := make(chan int, 1)
-	go func() { exit <- serve(ctx, logger, newServer(logger), ln) }()
+	go func() { exit <- httpserve.Serve(ctx, logger, newServer(logger), ln, shutdownTimeout) }()
 
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+ln.Addr().String()+"/healthz", nil)
 	if err != nil {
@@ -90,21 +92,5 @@ func TestServeAnswersThenStopsWhenCancelled(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("serve did not return after its context was cancelled")
-	}
-}
-
-func TestGoSafeDeliversAPanicAsAnError(t *testing.T) {
-	err := <-goSafe(func() error { panic("boom") })
-	if err == nil || !strings.Contains(err.Error(), "panic: boom") {
-		t.Fatalf("err = %v, want the panic delivered as an error", err)
-	}
-}
-
-func TestServeFailsWhenTheListenerFails(t *testing.T) {
-	logger := slog.New(slog.DiscardHandler)
-	ln := listen(t)
-	ln.Close()
-	if code := serve(t.Context(), logger, newServer(logger), ln); code != 1 {
-		t.Fatalf("serve exit = %d on a closed listener, want 1", code)
 	}
 }

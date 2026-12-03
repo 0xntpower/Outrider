@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"outrider/internal/egress"
+	"outrider/internal/platform/httpserve"
 )
 
 func env(vars map[string]string) func(string) string {
@@ -116,7 +117,7 @@ func TestHealthcheckPassesAgainstTheServerThenItStops(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	exit := make(chan int, 1)
-	go func() { exit <- serve(ctx, logger, newServer(logger, proxy), ln) }()
+	go func() { exit <- httpserve.Serve(ctx, logger, newServer(logger, proxy), ln, shutdownTimeout) }()
 
 	_, port, err := net.SplitHostPort(ln.Addr().String())
 	if err != nil {
@@ -161,7 +162,7 @@ func TestServeClosesTunnelsOnShutdown(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	exit := make(chan int, 1)
-	go func() { exit <- serve(ctx, logger, newServer(logger, proxy), ln) }()
+	go func() { exit <- httpserve.Serve(ctx, logger, newServer(logger, proxy), ln, shutdownTimeout) }()
 
 	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", ln.Addr().String())
 	if err != nil {
@@ -212,21 +213,5 @@ func TestHealthcheckExitsOneOnABadListenAddress(t *testing.T) {
 	var out bytes.Buffer
 	if got := healthcheck(t.Context(), getenv, &out); got != 1 {
 		t.Fatalf("exit = %d, want 1", got)
-	}
-}
-
-func TestServeFailsWhenTheListenerFails(t *testing.T) {
-	logger := slog.New(slog.DiscardHandler)
-	proxy, ln := newTestServer(t, logger)
-	ln.Close()
-	if code := serve(t.Context(), logger, newServer(logger, proxy), ln); code != 1 {
-		t.Fatalf("serve exit = %d on a closed listener, want 1", code)
-	}
-}
-
-func TestGoSafeDeliversAPanicAsAnError(t *testing.T) {
-	err := <-goSafe(func() error { panic("boom") })
-	if err == nil || !strings.Contains(err.Error(), "panic: boom") {
-		t.Fatalf("err = %v, want the panic delivered as an error", err)
 	}
 }
