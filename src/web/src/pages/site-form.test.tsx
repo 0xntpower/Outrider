@@ -193,11 +193,8 @@ test("an edit page for a site that does not exist offers the way back", async ()
   render(() => <App />)
   const alert = await screen.findByRole("alert")
   expect(within(alert).getByText("Site could not be loaded")).toBeInTheDocument()
-  expect(
-    within(alert).getByText(
-      "no such site. Go back to the sites list, as it may have been deleted.",
-    ),
-  ).toBeInTheDocument()
+  // What was not found is the message, and the page's own link is the way back.
+  expect(within(alert).getByText("no such site")).toBeInTheDocument()
   expect(screen.getByRole("link", { name: "Sites" })).toHaveAttribute("href", "/")
 })
 

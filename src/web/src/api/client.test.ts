@@ -126,12 +126,20 @@ test("apiFetch replaces the server's internal error with the next step", async (
   })
 })
 
-test("apiFetch adds the way back to a record that is gone", async () => {
+test("apiFetch keeps a missing record's 404 to what was not found", async () => {
+  // Each page gives its own way back, so the message names no page.
   stubApi({ "GET /api/v1/sites/9": json({ error: "no such site", fields: {} }, 404) })
   const error = await apiFetch("/api/v1/sites/9", isNumber).catch((e: unknown) => e)
+  expect(error).toMatchObject({ status: 404, message: "no such site" })
+})
+
+test("apiFetch tells a page that asks for a route Outrider lacks to reload", async () => {
+  // A page loaded before the server changed asks for a route it no longer has.
+  stubApi({ "GET /api/v1/gone": json({ error: "no such API route", fields: {} }, 404) })
+  const error = await apiFetch("/api/v1/gone", isNumber).catch((e: unknown) => e)
   expect(error).toMatchObject({
     status: 404,
-    message: "no such site. Go back to the sites list, as it may have been deleted.",
+    message: "no such API route. Reload the page, then retry.",
   })
 })
 
