@@ -2,7 +2,7 @@ import { render, screen, waitFor, within } from "@solidjs/testing-library"
 import { QueryClient, QueryClientProvider } from "@tanstack/solid-query"
 import userEvent from "@testing-library/user-event"
 import { createSignal } from "solid-js"
-import { expect, test } from "vitest"
+import { expect, test, vi } from "vitest"
 import type { Finding, FindingsView, MarkedFinding, Scan } from "~/api/types"
 import {
   type Handler,
@@ -451,7 +451,56 @@ test("a Fixed since section with nothing fixed says so", async () => {
   renderFindings({ [findingsPath]: json({ ...view, fixed: [] }) })
   const fixed = await screen.findByRole("region", { name: "Fixed since the earlier scan" })
   expect(
-    within(fixed).getByText("No finding of the earlier scan is fixed in this one."),
+    within(fixed).getByText("No finding of the scanners compared is fixed in this scan."),
+  ).toBeInTheDocument()
+})
+
+test("Fixed since says only scanners that completed in both scans are compared, naming those known not to have", async () => {
+  // nuclei timed out in this scan, and BREACH is testssl's finding marked
+  // unknown, so testssl did not complete in the earlier scan.
+  renderFindings(
+    {},
+    {
+      ...completed,
+      runs: [
+        { scanner: "nuclei", state: "timed_out" },
+        { scanner: "testssl", state: "completed" },
+        { scanner: "zap", state: "completed" },
+      ],
+    },
+  )
+  const fixed = await screen.findByRole("region", { name: "Fixed since the earlier scan" })
+  expect(
+    within(fixed).getByText(
+      "Only scanners that completed in both scans are compared, and nuclei and testssl have not.",
+    ),
+  ).toBeInTheDocument()
+})
+
+test("Fixed since names one scanner that has not completed in both scans", async () => {
+  // testssl was cancelled in this scan.
+  renderFindings({})
+  const fixed = await screen.findByRole("region", { name: "Fixed since the earlier scan" })
+  expect(
+    within(fixed).getByText(
+      "Only scanners that completed in both scans are compared, and testssl has not.",
+    ),
+  ).toBeInTheDocument()
+})
+
+test("Fixed since says which scanners are compared when every one is", async () => {
+  renderFindings(
+    {
+      [findingsPath]: json({
+        ...view,
+        findings: [exposedGit, xss, { ...breach, partial: false, unknown: false }, noCsp],
+      }),
+    },
+    { ...completed, runs: completed.runs.map((run) => ({ ...run, state: "completed" })) },
+  )
+  const fixed = await screen.findByRole("region", { name: "Fixed since the earlier scan" })
+  expect(
+    within(fixed).getByText("Only scanners that completed in both scans are compared."),
   ).toBeInTheDocument()
 })
 
@@ -510,6 +559,74 @@ test("a scan still running without findings says when they come", async () => {
   ).toBeInTheDocument()
 })
 
+test("a scan whose every finding is dismissed says where they are", async () => {
+  renderFindings({ [findingsPath]: json({ ...view, findings: [noCsp], dismissed_count: 1 }) })
+  expect(
+    await screen.findByText("Every finding is dismissed. Choose Dismissed to list them."),
+  ).toBeInTheDocument()
+})
+
+test("a refetch that fails keeps the findings under a warning, and Retry reads them again", async () => {
+  let answer: Handler = json(view)
+  renderFindings({ [findingsPath]: (init) => answer(init) })
+  const user = userEvent.setup()
+  await findingButton("BREACH")
+  answer = json({ error: "internal error", fields: {} }, 500)
+  // The owner comes back to the tab, which reads the stale findings again.
+  window.dispatchEvent(new Event("visibilitychange"))
+  const warning = await findAlert("Findings could not be refreshed")
+  expect(
+    within(warning).getByText(
+      "Outrider failed on this request. Check its log for the cause, then retry.",
+    ),
+  ).toBeInTheDocument()
+  expect(screen.getByRole("button", { name: /BREACH/ })).toBeInTheDocument()
+  answer = json(view)
+  await user.click(screen.getByRole("button", { name: "Retry" }))
+  await waitFor(() => expect(screen.queryByText("Findings could not be refreshed")).toBeNull())
+})
+
+test("an Undo that fails says the finding was not restored, and keeps Undo", async () => {
+  renderFindings({
+    "POST /api/v1/sites/1/dismissals": noContent,
+    [`DELETE /api/v1/sites/1/dismissals/${xss.fingerprint}`]: json(
+      { error: "internal error", fields: {} },
+      500,
+    ),
+  })
+  const user = userEvent.setup()
+  await user.click(await findingButton("Cross Site Scripting"))
+  await user.click(await screen.findByRole("button", { name: "Dismiss" }))
+  const notice = await findAlert("Finding dismissed")
+  await user.click(within(notice).getByRole("button", { name: "Undo" }))
+  const refused = await findAlert("Finding not restored")
+  expect(
+    within(refused).getByText(
+      "Outrider failed on this request. Check its log for the cause, then retry.",
+    ),
+  ).toBeInTheDocument()
+  expect(within(notice).getByRole("button", { name: "Undo" })).toBeInTheDocument()
+})
+
+test("a Restore that fails says the finding was not restored", async () => {
+  renderFindings({
+    [`DELETE /api/v1/sites/1/dismissals/${noCsp.fingerprint}`]: json(
+      { error: "no such site", fields: {} },
+      404,
+    ),
+  })
+  const user = userEvent.setup()
+  await findingButton("BREACH")
+  await user.click(screen.getByRole("radio", { name: "Dismissed 1" }))
+  await user.click(await findingButton("Missing Content-Security-Policy"))
+  await user.click(await screen.findByRole("button", { name: "Restore" }))
+  const refused = await findAlert("Finding not restored")
+  expect(within(refused).getByText("no such site")).toBeInTheDocument()
+  expect(
+    screen.getByRole("button", { name: /Missing Content-Security-Policy/ }),
+  ).toBeInTheDocument()
+})
+
 test("a filter with nothing in it says so", async () => {
   renderFindings({
     [findingsPath]: json({ ...view, findings: [exposedGit, breach], dismissed_count: 0 }),
@@ -533,16 +650,17 @@ test("the findings are read again when a scanner's run ends, and not otherwise",
       { scanner: "zap", state: "completed" },
     ],
   }
+  vi.useFakeTimers({ shouldAdvanceTime: true })
   const [scan, setScan] = createSignal(running)
   const requests = stubApi({ [findingsPath]: json(view) })
   mount(scan)
   const reads = () => requests.filter((r) => r.path === "/api/v1/scans/9/findings").length
-  const user = userEvent.setup()
+  const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
   await user.click(await findingButton("BREACH"))
   expect(reads()).toBe(1)
-  // A poll that brings the same runs, as a new object.
+  // A poll that brings the same runs, as a new object, then a long wait.
   setScan({ ...running, runs: running.runs.map((run) => ({ ...run })) })
-  await new Promise((resolve) => setTimeout(resolve, 50))
+  await vi.advanceTimersByTimeAsync(30_000)
   expect(reads()).toBe(1)
   setScan({
     ...running,
@@ -564,4 +682,37 @@ test("another scan's findings never stand in while a scan's own load", async () 
   setScan({ ...completed, id: 10 })
   expect(await screen.findByRole("status", { name: "Loading findings" })).toBeInTheDocument()
   expect(screen.queryByRole("button", { name: /BREACH/ })).toBeNull()
+})
+
+test("a read that fails after a run ends keeps the scan's last findings under a warning", async () => {
+  const running: Scan = {
+    ...completed,
+    status: "running",
+    runs: [
+      { scanner: "nuclei", state: "running" },
+      { scanner: "zap", state: "completed" },
+    ],
+  }
+  const [scan, setScan] = createSignal(running)
+  let answer: Handler = json(view)
+  stubApi({ [findingsPath]: (init) => answer(init) })
+  mount(scan)
+  const user = userEvent.setup()
+  await user.click(await findingButton("BREACH"))
+  answer = json({ error: "internal error", fields: {} }, 500)
+  setScan({
+    ...running,
+    runs: [
+      { scanner: "nuclei", state: "completed" },
+      { scanner: "zap", state: "completed" },
+    ],
+  })
+  expect(await findAlert("Findings could not be refreshed")).toBeInTheDocument()
+  expect(screen.queryByText("Findings could not be loaded")).toBeNull()
+  expect(screen.getByRole("button", { name: /BREACH/ })).toHaveAttribute("aria-expanded", "true")
+  expect(screen.getByRole("region", { name: "Fixed since the earlier scan" })).toBeInTheDocument()
+  answer = json(view)
+  await user.click(screen.getByRole("button", { name: "Retry" }))
+  await waitFor(() => expect(screen.queryByText("Findings could not be refreshed")).toBeNull())
+  expect(screen.getByRole("button", { name: /BREACH/ })).toHaveAttribute("aria-expanded", "true")
 })

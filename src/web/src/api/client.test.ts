@@ -1,9 +1,9 @@
 import { expect, test, vi } from "vitest"
 import { accepted, json, noContent, sentBody, stubApi } from "~/test/api"
 import { ApiError, ApiTimeoutError, apiFetch } from "./client"
+import { isNothing } from "./types"
 
 const isNumber = (value: unknown): value is number => typeof value === "number"
-const isNothing = (value: unknown): value is undefined => value === undefined
 
 function headersOf(init: RequestInit | undefined): Headers {
   return new Headers(init?.headers)
