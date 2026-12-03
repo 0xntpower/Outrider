@@ -242,14 +242,14 @@ func TestPlanRefusesADeadlineTooClose(t *testing.T) {
 	}
 }
 
+// job.ParseStartURL's tests hold every start URL it refuses. The bad host
+// here shows its error gets through.
 func TestPlanRefusesABadJob(t *testing.T) {
 	for name, change := range map[string]func(*job.Job){
-		"no URL":           func(j *job.Job) { j.URLs = nil },
-		"ftp URL":          func(j *job.Job) { j.URLs = []string{"ftp://site.example/"} },
-		"URL without host": func(j *job.Job) { j.URLs = []string{"https:///path"} },
-		"bad URL":          func(j *job.Job) { j.URLs = []string{"https://%zz/"} },
-		"no level":         func(j *job.Job) { j.Level = 0 },
-		"no concurrency":   func(j *job.Job) { j.Rate.Concurrency = 0 },
+		"no URL":         func(j *job.Job) { j.URLs = nil },
+		"bad start URL":  func(j *job.Job) { j.URLs = []string{"https://site.example/", "https://a_b.example/"} },
+		"no level":       func(j *job.Job) { j.Level = 0 },
+		"no concurrency": func(j *job.Job) { j.Rate.Concurrency = 0 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			j := testJob(job.Safe, 20*time.Minute, "https://site.example/")

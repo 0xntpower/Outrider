@@ -4,12 +4,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"outrider/internal/scanner/job"
-	"outrider/internal/scanner/nuclei"
-	"outrider/internal/scanner/testssl"
-	"outrider/internal/scanner/zap"
 	"outrider/internal/site"
 )
 
@@ -99,33 +95,17 @@ func TestParseURL(t *testing.T) {
 	}
 }
 
-// TestParsedURLsPassTheScanners runs every URL ParseURL accepts through the
-// start URL and host checks of each scanner's adapter, so a site can never
-// hold a URL a scan's job would be refused for.
-func TestParsedURLsPassTheScanners(t *testing.T) {
+// TestParsedURLsPassTheJobCheck runs every URL ParseURL accepts through the
+// start URL check each scanner's adapter makes, so a site can never hold a
+// URL a scan's job would be refused for.
+func TestParsedURLsPassTheJobCheck(t *testing.T) {
 	for _, tc := range accepted {
 		u, err := site.ParseURL(tc.raw)
 		if err != nil {
 			t.Fatalf("ParseURL(%q): %v", tc.raw, err)
 		}
-		j := job.Job{
-			ID:       "1-check",
-			ScanID:   1,
-			Scanner:  "check",
-			Level:    job.Safe,
-			URLs:     []string{u},
-			Proxy:    "http://outrider-egress:3128",
-			Deadline: time.Now().Add(time.Hour),
-			Rate:     job.Rate{RequestsPerSecond: 5, Concurrency: 2},
-		}
-		if _, err := zap.Plan(j, t.TempDir()); err != nil {
-			t.Errorf("ZAP refuses %q: %v", u, err)
-		}
-		if _, err := nuclei.New().Command(t.Context(), j, t.TempDir()); err != nil {
-			t.Errorf("nuclei refuses %q: %v", u, err)
-		}
-		if _, err := testssl.New().Command(t.Context(), j, t.TempDir()); err != nil {
-			t.Errorf("testssl.sh refuses %q: %v", u, err)
+		if _, err := job.ParseStartURL(u); err != nil {
+			t.Errorf("a job refuses %q: %v", u, err)
 		}
 	}
 }

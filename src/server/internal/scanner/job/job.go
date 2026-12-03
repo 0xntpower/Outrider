@@ -17,9 +17,12 @@ import (
 	"log/slog"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"outrider/internal/finding"
 )
 
 // Level is how hard a scan may hit a site. The zero value means unset and is
@@ -310,6 +313,52 @@ func proxyHost(host string) bool {
 		}
 	}
 	return host != ""
+}
+
+// maxDNSName is the longest DNS name, in its dotted text form.
+const maxDNSName = 253
+
+// dnsName is a host name of letters, digits and inner hyphens, in lowercase
+// as finding.NormalizeHost leaves it, with labels of 1 to 63 characters.
+var dnsName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// ParseStartURL parses raw, one of a job's URLs, and checks it is one every
+// scanner can be handed: an http or https URL whose host, after
+// finding.NormalizeHost, is a DNS name or an IP address without a zone, and
+// whose port, when it names one, is from 1 to 65535. Each adapter passes the
+// host to its tool in a shape of its own, testssl.sh as a word of its command
+// line, where a host of other characters could read as an option.
+//
+// It returns the URL as url.Parse reads it, untouched, for the adapter to
+// build its tool's input from.
+func ParseStartURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("start URL: %w", err)
+	}
+	switch {
+	case u.Scheme != "http" && u.Scheme != "https":
+		return nil, fmt.Errorf("start URL %q is not an http or https URL", raw)
+	case u.Hostname() == "":
+		return nil, fmt.Errorf("start URL %q has no host", raw)
+	case !validHost(finding.NormalizeHost(u.Hostname())):
+		return nil, fmt.Errorf("start URL %q: the host is neither a DNS name nor an IP address", raw)
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return nil, fmt.Errorf("start URL %q: the port is not a number from 1 to 65535", raw)
+		}
+	}
+	return u, nil
+}
+
+// validHost reports whether host, normalized, is a DNS name or an IP address
+// without a zone.
+func validHost(host string) bool {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Zone() == ""
+	}
+	return len(host) <= maxDNSName && dnsName.MatchString(host)
 }
 
 // LogValue logs every field with the headers reduced to their names. slog's

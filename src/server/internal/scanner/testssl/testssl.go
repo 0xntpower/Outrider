@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -73,9 +72,6 @@ var severities = map[string]finding.Severity{
 }
 
 var (
-	// dnsName is a host name of letters, digits and inner hyphens, in
-	// lowercase, as NormalizeHost leaves it.
-	dnsName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	// startLine is the line testssl.sh starts each host with.
 	startLine = regexp.MustCompile(`^ Start \S+ \S+ +-->> (\S+) <<--`)
 	// sectionLine is the headline of one of testssl.sh's checks.
@@ -135,27 +131,26 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 
 // tlsTargets returns host:port for each distinct host and port among the
 // https URLs in urls, in the order they first appear, with port 443 where a
-// URL names none. Every other URL is left out. Each target becomes a word of
-// testssl.sh's command line, so a host that is neither a DNS name nor an IP
-// address, which could read as an option, is an error.
+// URL names none. Every URL must pass job.ParseStartURL, whose host check
+// keeps a target, a word of testssl.sh's command line, from reading as an
+// option. Every URL but an https one is left out.
 func tlsTargets(urls []string) ([]string, error) {
 	targets := make([]string, 0, len(urls))
 	seen := make(map[string]bool, len(urls))
 	for _, raw := range urls {
-		u, err := url.Parse(raw)
+		u, err := job.ParseStartURL(raw)
 		if err != nil {
-			return nil, fmt.Errorf("start URL: %w", err)
+			return nil, err
 		}
 		if u.Scheme != "https" {
 			continue
 		}
 		host := finding.NormalizeHost(u.Hostname())
-		if !validHost(host) {
-			return nil, fmt.Errorf("start URL %q: the host is neither a DNS name nor an IP address", raw)
-		}
+		// job.ParseStartURL has checked the port is a number from 1 to
+		// 65535, and Atoi drops its leading zeros.
 		port, err := strconv.Atoi(cmp.Or(u.Port(), "443"))
-		if err != nil || port < 1 || port > 65535 {
-			return nil, fmt.Errorf("start URL %q: the port is out of range", raw)
+		if err != nil {
+			return nil, fmt.Errorf("start URL %q: the port: %w", raw, err)
 		}
 		target := net.JoinHostPort(host, strconv.Itoa(port))
 		if !seen[target] {
@@ -164,15 +159,6 @@ func tlsTargets(urls []string) ([]string, error) {
 		}
 	}
 	return targets, nil
-}
-
-// validHost reports whether host is a DNS name or an IP address without a
-// zone.
-func validHost(host string) bool {
-	if addr, err := netip.ParseAddr(host); err == nil {
-		return addr.Zone() == ""
-	}
-	return len(host) <= 253 && dnsName.MatchString(host)
 }
 
 // Progress returns the host testssl.sh starts on, or the check it starts on,

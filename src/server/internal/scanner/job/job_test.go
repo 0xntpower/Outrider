@@ -200,6 +200,58 @@ func TestValidateHeadersRejectsInjection(t *testing.T) {
 	}
 }
 
+// ParseStartURL is the one check every adapter puts a start URL through, so
+// the URL a site stores and the URL each scanner takes cannot disagree.
+func TestParseStartURL(t *testing.T) {
+	// Each comes back as url.Parse reads it, untouched, so each adapter
+	// builds its tool's input from it as before.
+	for _, raw := range []string{
+		"https://site.example/",
+		"http://site.example:8080/x?y=1",
+		"https://Site.Example.:443/",
+		"https://testtarget/",
+		"https://xn--caf-dma.example/",
+		"https://a.example:08443/",
+		"https://203.0.113.7/",
+		"https://[2001:db8::1]:8443/x",
+		"https://[::ffff:203.0.113.7]/",
+	} {
+		u, err := job.ParseStartURL(raw)
+		if err != nil {
+			t.Errorf("ParseStartURL(%q): %v", raw, err)
+			continue
+		}
+		if u.String() != raw {
+			t.Errorf("ParseStartURL(%q) = %q, want it untouched", raw, u)
+		}
+	}
+	// testssl.sh takes each host as a word of its command line, so a host
+	// that is neither a DNS name nor an IP address could pass it an option.
+	for _, raw := range []string{
+		"",
+		"ftp://site.example/",
+		"site.example",
+		"https:///path",
+		"https:site.example",
+		"https://%zz/",
+		"https://-ol/",
+		"https://a$b.example/",
+		"https://a_b.example/",
+		"https://a,b.example/",
+		"https://site..example/",
+		"https://café.example/",
+		"https://" + strings.Repeat("a", 64) + ".example/",
+		"https://" + strings.Repeat("a.", 127) + "aa/",
+		"https://[fe80::1%25eth0]/",
+		"https://site.example:0/",
+		"https://site.example:65536/",
+	} {
+		if u, err := job.ParseStartURL(raw); err == nil {
+			t.Errorf("ParseStartURL accepted %q as %q", raw, u)
+		}
+	}
+}
+
 // Proxy is the egress address every scanner sends through, which each passes
 // to its tool in a shape of its own, so it must be http://host:port and
 // nothing more. A comma in the host would split it into a list for nuclei.
