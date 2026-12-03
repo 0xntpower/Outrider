@@ -941,28 +941,94 @@ func fillStrings(v reflect.Value, s string) {
 }
 
 // Every string a finding carries, those of its locations included, loses the
-// session, so a field added to either type later is covered or fails here.
+// session, but for the ones its adapter alone sets, which runner.AdapterFields
+// names and which stay as they are. A field added to either type later is
+// redacted, listed, or fails here.
 func TestRedactFindingsCoversEveryString(t *testing.T) {
+	const echoed = "x " + secret + " x"
 	var f finding.Finding
 	var l finding.Location
-	fillStrings(reflect.ValueOf(&f).Elem(), "x "+secret+" x")
-	fillStrings(reflect.ValueOf(&l).Elem(), "x "+secret+" x")
+	fillStrings(reflect.ValueOf(&f).Elem(), echoed)
+	fillStrings(reflect.ValueOf(&l).Elem(), echoed)
 	f.Severity = finding.Low
 	f.Locations = []finding.Location{l}
 	found := []finding.Finding{f}
 	runner.RedactFindings(found, runner.Redactor(job.Headers{{Name: "Cookie", Value: secret}}))
-	out, err := json.Marshal(found)
-	if err != nil {
-		t.Fatal(err)
+	check := func(v reflect.Value) {
+		for field, value := range v.Fields() {
+			var got []string
+			switch {
+			case value.Kind() == reflect.String:
+				got = []string{value.String()}
+			case value.Kind() == reflect.Slice && value.Type().Elem().Kind() == reflect.String:
+				got = value.Interface().([]string)
+			default:
+				continue
+			}
+			want := "x [redacted] x"
+			if slices.Contains(runner.AdapterFields, field.Name) {
+				want = echoed
+			}
+			for _, s := range got {
+				if s != want {
+					t.Errorf("%s.%s = %q, want %q", v.Type().Name(), field.Name, s, want)
+				}
+			}
+		}
 	}
-	if strings.Contains(string(out), "s3cr3t") || !strings.Contains(string(out), "x [redacted] x") {
-		t.Fatalf("the findings keep the session: %s", out)
+	check(reflect.ValueOf(found[0]))
+	check(reflect.ValueOf(found[0].Locations[0]))
+}
+
+// A value under 4 bytes would match all over a finding: X-Tenant: 1 would
+// turn the rule 10038-1 into [redacted]0038-[redacted]. Such values are left
+// alone everywhere, and a longer one is still redacted everywhere.
+func TestRunnerLeavesShortSessionValuesAlone(t *testing.T) {
+	h := newHarness(t)
+	h.start(&fakeAdapter{mode: "complete", found: func(job.Job) []finding.Finding {
+		return []finding.Finding{{
+			Scanner:     "fake",
+			RuleID:      "10038-1",
+			Host:        "site.example",
+			Title:       "Content Security Policy (CSP) Header Not Set",
+			Severity:    finding.Medium,
+			Confidence:  "medium",
+			Description: "the page in en for tenant 1 echoed s3cr3t-value",
+			Locations:   []finding.Location{{URL: "https://site.example/en/page?id=1", Method: "GET", Evidence: "sid=s3cr3t-value"}},
+		}}
+	}})
+	j := sampleJob(time.Minute)
+	j.Headers = job.Headers{
+		{Name: "Cookie", Value: "sid=s3cr3t-value; theme=dark"},
+		{Name: "X-Tenant", Value: "1"},
+		{Name: "Accept-Language", Value: "en"},
+	}
+	if err := h.d.Submit(j); err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	wantState(t, h.finished(), job.Completed, "")
+
+	want := []finding.Finding{{
+		Scanner:     "fake",
+		RuleID:      "10038-1",
+		Host:        "site.example",
+		Title:       "Content Security Policy (CSP) Header Not Set",
+		Severity:    finding.Medium,
+		Confidence:  "medium",
+		Description: "the page in en for tenant 1 echoed [redacted]",
+		Locations:   []finding.Location{{URL: "https://site.example/en/page?id=1", Method: "GET", Evidence: "sid=[redacted]"}},
+	}}
+	if got := h.findings(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("findings = %+v, want %+v", got, want)
+	}
+	if !strings.Contains(h.log.String(), "sent Cookie: [redacted]") || strings.Contains(h.log.String(), "s3cr3t") {
+		t.Fatalf("the debug log does not hold the tool's output with the cookie redacted:\n%s", h.log)
 	}
 }
 
 func TestRedactorPrefersTheLongerValue(t *testing.T) {
-	r := runner.Redactor(job.Headers{{Name: "X-A", Value: "tok"}, {Name: "Cookie", Value: "tok-and-more"}})
-	if got, want := r.Replace("sent tok-and-more and tok"), "sent [redacted] and [redacted]"; got != want {
+	r := runner.Redactor(job.Headers{{Name: "X-A", Value: "t0ke"}, {Name: "Cookie", Value: "t0ke-and-more"}})
+	if got, want := r.Replace("sent t0ke-and-more and t0ke"), "sent [redacted] and [redacted]"; got != want {
 		t.Fatalf("Replace = %q, want %q", got, want)
 	}
 }

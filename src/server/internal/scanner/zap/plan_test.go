@@ -341,11 +341,11 @@ func TestPlanReplacerOnlyForHTTPS(t *testing.T) {
 		t.Fatalf("jobs = %q, want %q, the replacer first", got, want)
 	}
 	rules := jobOf(t, p, "replacer").Rules
-	if len(rules) != len(j.Headers) {
-		t.Fatalf("replacer rules %+v, want one for each header", rules)
+	if len(rules) != 2*len(j.Headers) {
+		t.Fatalf("replacer rules %+v, want two for each header", rules)
 	}
 	descriptions := map[string]bool{}
-	for i, r := range rules {
+	for i, r := range rules[:len(j.Headers)] {
 		h := j.Headers[i]
 		if r.MatchType != "req_header" || r.MatchString != h.Name || r.MatchRegex || r.ReplacementString != h.Value {
 			t.Errorf("rule %d = %+v, want the request header %s set to its value", i, r, h.Name)
@@ -363,6 +363,31 @@ func TestPlanReplacerOnlyForHTTPS(t *testing.T) {
 		for _, u := range []string{"http://a.example/", "http://b.example:8443/", "https://c.example/", "https://a.example.evil/"} {
 			if re.MatchString(u) {
 				t.Errorf("rule %d's URL pattern %q matches %q, where the session must not go", i, r.URL, u)
+			}
+		}
+	}
+	// ZAP derives requests from ones it sent before, session included, and
+	// one of its active scan rules sends them again over plain HTTP. So each
+	// header has a second rule that takes it off every plain HTTP request, to
+	// any host.
+	for i, r := range rules[len(j.Headers):] {
+		h := j.Headers[i]
+		if r.MatchType != "req_header" || r.MatchString != h.Name || r.MatchRegex || r.ReplacementString != "" {
+			t.Errorf("rule %d = %+v, want the request header %s removed", len(j.Headers)+i, r, h.Name)
+		}
+		descriptions[r.Description] = true
+		re, err := regexp.Compile(r.URL)
+		if err != nil {
+			t.Fatalf("rule %d's URL pattern %q does not compile: %v", len(j.Headers)+i, r.URL, err)
+		}
+		for _, u := range []string{"http://a.example/", "http://b.example:8443/x", "http://c.example/", "HTTP://A.EXAMPLE/"} {
+			if !re.MatchString(u) {
+				t.Errorf("rule %d's URL pattern %q does not match %q", len(j.Headers)+i, r.URL, u)
+			}
+		}
+		for _, u := range []string{"https://a.example/", "https://b.example:8443/x"} {
+			if re.MatchString(u) {
+				t.Errorf("rule %d's URL pattern %q matches %q, where the session goes", len(j.Headers)+i, r.URL, u)
 			}
 		}
 	}

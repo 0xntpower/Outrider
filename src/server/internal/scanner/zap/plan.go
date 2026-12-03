@@ -103,9 +103,10 @@ type replacerRule struct {
 // Plan builds the Automation Framework plan that scans j's URLs and writes
 // ZAP's findings into work. Its one context holds the job's URLs, and each of
 // their hosts on any port. Its jobs, in order: a replacer that sets the
-// session's headers on every https request to those hosts, when the job has
-// a session, the traditional spider, a wait for the passive scan, the active
-// scan at Attack, and the report, which runs even when the plan stops early.
+// session's headers on every https request to those hosts and takes them off
+// every plain HTTP request, when the job has a session, the traditional
+// spider, a wait for the passive scan, the active scan at Attack, and the
+// report, which runs even when the plan stops early.
 //
 // Every job has a time limit, and so has the plan. Together they fit in the
 // time to the job's deadline less two minutes, which are left to ZAP to start
@@ -252,10 +253,14 @@ func includePaths(hosts []string) []string {
 }
 
 // replacer returns the job that sets each of the session's headers on every
-// https request to hosts, each header a replacer rule of its own.
+// https request to hosts, each header a replacer rule of its own, and takes it
+// off every plain HTTP request. ZAP derives requests from the ones it sent
+// before, session included, and its rule for HTTPS content also served over
+// HTTP sends them again on http, where the first rule does not apply. A
+// replacer rule with no replacement removes its header.
 func replacer(h job.Headers, hosts []string) planJob {
 	https := urlPattern("https", hosts...)
-	rules := make([]replacerRule, 0, len(h))
+	rules := make([]replacerRule, 0, 2*len(h))
 	for i, hd := range h {
 		rules = append(rules, replacerRule{
 			Description:       "Outrider session header " + strconv.Itoa(i+1),
@@ -263,6 +268,14 @@ func replacer(h job.Headers, hosts []string) planJob {
 			MatchType:         "req_header",
 			MatchString:       hd.Name,
 			ReplacementString: literalReplacement(hd.Value),
+		})
+	}
+	for i, hd := range h {
+		rules = append(rules, replacerRule{
+			Description: "Outrider session header " + strconv.Itoa(i+1) + " off plain HTTP",
+			URL:         `(?i)^http://.*$`,
+			MatchType:   "req_header",
+			MatchString: hd.Name,
 		})
 	}
 	return planJob{Type: "replacer", Rules: rules}
