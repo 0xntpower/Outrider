@@ -18,6 +18,9 @@ export const json =
 /** An empty 204 answer. */
 export const noContent: Handler = () => new Response(null, { status: 204 })
 
+/** An empty 202 answer, as a scan's cancel gets. */
+export const accepted: Handler = () => new Response(null, { status: 202 })
+
 /**
  * Stubs fetch with a fake API whose routes are keyed "METHOD /path". The
  * health check stays unanswered unless a test routes it. A request no route

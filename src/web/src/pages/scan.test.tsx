@@ -1,0 +1,354 @@
+import { render, screen, waitFor, within } from "@solidjs/testing-library"
+import userEvent from "@testing-library/user-event"
+import { expect, test, vi } from "vitest"
+import { App } from "~/App"
+import { accepted, type Handler, json, pending, type SentRequest, stubApi } from "~/test/api"
+
+const example = {
+  id: 1,
+  name: "Example",
+  urls: ["https://example.com/", "https://www.example.com/login"],
+  hosts: ["example.com", "www.example.com"],
+  created_at: "2026-12-01T10:00:00Z",
+}
+
+const running = {
+  id: 9,
+  site_id: 1,
+  level: "attack",
+  has_session: false,
+  urls: example.urls,
+  hosts: example.hosts,
+  status: "running",
+  queued_at: "2026-12-02T09:00:00Z",
+  started_at: "2026-12-02T09:00:05Z",
+  runs: [
+    {
+      scanner: "nuclei",
+      state: "running",
+      phase: "templates 1200/18300",
+      version: "3.4.10",
+      started_at: "2026-12-02T09:00:06Z",
+    },
+    {
+      scanner: "testssl",
+      state: "completed",
+      phase: "done",
+      version: "3.2.1",
+      started_at: "2026-12-02T09:00:06Z",
+      finished_at: "2026-12-02T09:02:00Z",
+    },
+    {
+      scanner: "zap",
+      state: "running",
+      phase: "spidering",
+      version: "2.16.1",
+      started_at: "2026-12-02T09:00:06Z",
+    },
+  ],
+  refusals: [],
+  coverage_warning: false,
+}
+
+const completed = {
+  ...running,
+  status: "completed",
+  finished_at: "2026-12-02T10:00:00Z",
+  runs: running.runs.map((run) => ({
+    ...run,
+    state: "completed",
+    finished_at: "2026-12-02T10:00:00Z",
+  })),
+}
+
+function openScan(routes: Record<string, Handler>): SentRequest[] {
+  const requests = stubApi({
+    "GET /api/v1/scans/9": json(running),
+    "GET /api/v1/sites/1": json(example),
+    ...routes,
+  })
+  history.pushState(null, "", "/scans/9")
+  render(() => <App />)
+  return requests
+}
+
+const writes = (requests: SentRequest[]) => requests.filter((r) => r.method !== "GET")
+
+test("the scan page shows one row per scanner with its state, phase and version", async () => {
+  openScan({})
+  expect(await screen.findByRole("heading", { level: 1, name: "Attack scan" })).toBeInTheDocument()
+  const zap = await screen.findByRole("row", { name: /zap/ })
+  expect(within(zap).getByText("Running")).toBeInTheDocument()
+  expect(within(zap).getByText("spidering")).toBeInTheDocument()
+  expect(within(zap).getByText("2.16.1")).toBeInTheDocument()
+  const nuclei = screen.getByRole("row", { name: /nuclei/ })
+  expect(within(nuclei).getByText("templates 1200/18300")).toBeInTheDocument()
+  expect(within(nuclei).getByText("3.4.10")).toBeInTheDocument()
+  const testssl = screen.getByRole("row", { name: /testssl/ })
+  expect(within(testssl).getByText("Completed")).toBeInTheDocument()
+  expect(screen.getByText("https://www.example.com/login")).toBeInTheDocument()
+})
+
+test("the scan page goes back to the scan's site", async () => {
+  openScan({})
+  expect(await screen.findByRole("link", { name: "Example" })).toHaveAttribute("href", "/sites/1")
+})
+
+test("the scan page shows a skeleton while the scan loads", async () => {
+  openScan({ "GET /api/v1/scans/9": pending })
+  expect(await screen.findByRole("status", { name: "Loading the scan" })).toBeInTheDocument()
+})
+
+test("a scan that does not exist says so, with the way back to the sites", async () => {
+  openScan({ "GET /api/v1/scans/9": json({ error: "no such scan", fields: {} }, 404) })
+  const alert = await screen.findByRole("alert")
+  expect(within(alert).getByText("Scan could not be loaded")).toBeInTheDocument()
+  expect(within(alert).getByText("no such scan")).toBeInTheDocument()
+  expect(screen.getByRole("link", { name: "Sites" })).toHaveAttribute("href", "/")
+})
+
+test("a scanner that failed or timed out shows why, and the scan says it may miss findings", async () => {
+  const timedOut =
+    "the scanner did not end its job by the deadline, so Outrider stopped it 4m0s later"
+  openScan({
+    "GET /api/v1/scans/9": json({
+      ...completed,
+      runs: [
+        { scanner: "nuclei", state: "timed_out", version: "3.4.10", error: timedOut },
+        { scanner: "testssl", state: "failed", error: "runner restarted" },
+        { scanner: "zap", state: "completed", version: "2.16.1" },
+      ],
+    }),
+  })
+  const nuclei = await screen.findByRole("row", { name: /nuclei/ })
+  expect(within(nuclei).getByText("Timed out")).toBeInTheDocument()
+  expect(within(nuclei).getByText(timedOut)).toBeInTheDocument()
+  const testssl = screen.getByRole("row", { name: /testssl/ })
+  expect(within(testssl).getByText("Failed")).toBeInTheDocument()
+  expect(within(testssl).getByText("runner restarted")).toBeInTheDocument()
+  expect(screen.getByText("2 of 3 scanners did not complete")).toBeInTheDocument()
+  expect(
+    screen.getByText("This scan may be missing findings. The scanners below say why."),
+  ).toBeInTheDocument()
+})
+
+test("a scan whose scanners all completed has no missing-findings warning", async () => {
+  openScan({ "GET /api/v1/scans/9": json(completed) })
+  await screen.findByRole("row", { name: /zap/ })
+  expect(screen.queryByText(/scanners did not complete/)).not.toBeInTheDocument()
+})
+
+test("a failed scan says why", async () => {
+  openScan({
+    "GET /api/v1/scans/9": json({
+      ...running,
+      status: "failed",
+      error: "Outrider restarted mid-scan",
+      finished_at: "2026-12-02T09:30:00Z",
+      runs: running.runs.map((run) => ({ ...run, state: "failed" })),
+    }),
+  })
+  expect(await screen.findByText("Scan failed")).toBeInTheDocument()
+  expect(screen.getByText("Outrider restarted mid-scan")).toBeInTheDocument()
+})
+
+test("in a session scan, zap shows no phase and says so", async () => {
+  openScan({
+    "GET /api/v1/scans/9": json({
+      ...running,
+      has_session: true,
+      runs: [{ scanner: "zap", state: "running", version: "2.16.1" }],
+    }),
+  })
+  const zap = await screen.findByRole("row", { name: /zap/ })
+  expect(within(zap).getByText("Not shown in a session scan")).toBeInTheDocument()
+})
+
+test("a stopped run says what it kept, and a stopped zap run that it kept nothing", async () => {
+  openScan({
+    "GET /api/v1/scans/9": json({
+      ...running,
+      status: "cancelled",
+      finished_at: "2026-12-02T09:30:00Z",
+      runs: [
+        {
+          scanner: "nuclei",
+          state: "cancelled",
+          phase: "templates 10/18300",
+          started_at: "2026-12-02T09:00:06Z",
+        },
+        // Cancelled while it waited for its job.
+        { scanner: "testssl", state: "cancelled" },
+        {
+          scanner: "zap",
+          state: "timed_out",
+          error: "the scanner did not end its job",
+          started_at: "2026-12-02T09:00:06Z",
+        },
+      ],
+    }),
+  })
+  const nuclei = await screen.findByRole("row", { name: /nuclei/ })
+  expect(
+    within(nuclei).getByText(
+      "Stopped before it finished. Its findings so far are kept, marked partial.",
+    ),
+  ).toBeInTheDocument()
+  const testssl = screen.getByRole("row", { name: /testssl/ })
+  expect(within(testssl).getByText("Stopped before it started.")).toBeInTheDocument()
+  const zap = screen.getByRole("row", { name: /zap/ })
+  expect(
+    within(zap).getByText("Stopped before it finished, so it kept no findings."),
+  ).toBeInTheDocument()
+  expect(within(zap).getByText("the scanner did not end its job")).toBeInTheDocument()
+})
+
+test("the scan page polls every 2 s while the scan is queued or running, and stops after", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  let scan: Handler = json({ ...running, status: "queued", started_at: undefined })
+  const requests = stubApi({
+    "GET /api/v1/scans/9": (init) => scan(init),
+    "GET /api/v1/sites/1": json(example),
+  })
+  history.pushState(null, "", "/scans/9")
+  render(() => <App />)
+  await screen.findByRole("heading", { level: 1, name: "Attack scan" })
+  const reads = () => requests.filter((r) => r.path === "/api/v1/scans/9").length
+  expect(reads()).toBe(1)
+  await vi.advanceTimersByTimeAsync(1500)
+  expect(reads()).toBe(1)
+  await vi.advanceTimersByTimeAsync(600)
+  expect(reads()).toBe(2)
+  scan = json(running)
+  await vi.advanceTimersByTimeAsync(2000)
+  expect(reads()).toBe(3)
+  scan = json(completed)
+  await vi.advanceTimersByTimeAsync(2000)
+  expect(reads()).toBe(4)
+  await waitFor(() =>
+    expect(
+      within(screen.getByRole("row", { name: /zap/ })).getByText("Completed"),
+    ).toBeInTheDocument(),
+  )
+  await vi.advanceTimersByTimeAsync(20_000)
+  expect(reads()).toBe(4)
+})
+
+test("the export button links to the scan's export", async () => {
+  openScan({})
+  expect(await screen.findByRole("link", { name: "Export report" })).toHaveAttribute(
+    "href",
+    "/api/v1/scans/9/export",
+  )
+})
+
+test("cancelling asks first, and Keep scan sends nothing", async () => {
+  const requests = openScan({})
+  const user = userEvent.setup()
+  const trigger = await screen.findByRole("button", { name: "Cancel scan" })
+  await user.click(trigger)
+  const dialog = await screen.findByRole("alertdialog", { name: "Cancel this scan?" })
+  expect(
+    within(dialog).getByText(
+      "Each scanner stops and keeps what it found so far, marked partial, apart from zap, which keeps nothing.",
+    ),
+  ).toBeInTheDocument()
+  const keep = within(dialog).getByRole("button", { name: "Keep scan" })
+  await waitFor(() => expect(keep).toHaveFocus())
+  await user.click(keep)
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+  expect(trigger).toHaveFocus()
+  expect(writes(requests)).toEqual([])
+})
+
+test("a confirmed cancel goes out as JSON with no body, and the page says the scan is stopping", async () => {
+  const requests = openScan({ "POST /api/v1/scans/9/cancel": accepted })
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole("button", { name: "Cancel scan" }))
+  const dialog = await screen.findByRole("alertdialog", { name: "Cancel this scan?" })
+  await user.click(within(dialog).getByRole("button", { name: "Cancel scan" }))
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+  expect(await screen.findByText("Cancel requested")).toBeInTheDocument()
+  expect(screen.getByText("The scan ends once its scanners have stopped.")).toBeInTheDocument()
+  const cancel = writes(requests)
+  expect(cancel.map((r) => `${r.method} ${r.path}`)).toEqual(["POST /api/v1/scans/9/cancel"])
+  // The server's request guard refuses a write that is not marked as JSON,
+  // a bodiless one included.
+  expect(new Headers(cancel[0]?.init?.headers).get("Content-Type")).toBe("application/json")
+  expect(cancel[0]?.init?.body).toBeUndefined()
+})
+
+test("a cancel the server refuses keeps the dialog open with its message", async () => {
+  openScan({
+    "POST /api/v1/scans/9/cancel": json({ error: "This scan has already ended.", fields: {} }, 409),
+  })
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole("button", { name: "Cancel scan" }))
+  const dialog = await screen.findByRole("alertdialog", { name: "Cancel this scan?" })
+  await user.click(within(dialog).getByRole("button", { name: "Cancel scan" }))
+  expect(await within(dialog).findByText("This scan has already ended.")).toBeInTheDocument()
+  expect(within(dialog).getByText("Scan not cancelled")).toBeInTheDocument()
+  expect(screen.getByRole("alertdialog", { name: "Cancel this scan?" })).toBeInTheDocument()
+})
+
+test("a scan that ends while its cancel dialog is open keeps the dialog, and the refusal says why", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  let scan: Handler = json(running)
+  stubApi({
+    "GET /api/v1/scans/9": (init) => scan(init),
+    "GET /api/v1/sites/1": json(example),
+    "POST /api/v1/scans/9/cancel": json({ error: "This scan has already ended.", fields: {} }, 409),
+  })
+  history.pushState(null, "", "/scans/9")
+  render(() => <App />)
+  const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+  await user.click(await screen.findByRole("button", { name: "Cancel scan" }))
+  const dialog = await screen.findByRole("alertdialog", { name: "Cancel this scan?" })
+  scan = json(completed)
+  await vi.advanceTimersByTimeAsync(2100)
+  // The dialog makes the rest of the page inert, so its rows are hidden.
+  await waitFor(() =>
+    expect(
+      within(screen.getByRole("row", { name: /zap/, hidden: true })).getByText("Completed"),
+    ).toBeInTheDocument(),
+  )
+  expect(screen.getByRole("alertdialog", { name: "Cancel this scan?" })).toBeInTheDocument()
+  await user.click(within(dialog).getByRole("button", { name: "Cancel scan" }))
+  expect(await within(dialog).findByText("This scan has already ended.")).toBeInTheDocument()
+})
+
+test("a scan that has ended cannot be cancelled", async () => {
+  openScan({ "GET /api/v1/scans/9": json(completed) })
+  await screen.findByRole("row", { name: /zap/ })
+  expect(screen.queryByRole("button", { name: "Cancel scan" })).not.toBeInTheDocument()
+})
+
+test("the coverage warning and the refused destinations show, grouped by host", async () => {
+  openScan({
+    "GET /api/v1/scans/9": json({
+      ...completed,
+      refusals: [
+        { host: "cdn.example.net", port: 80, reason: "host out of scope" },
+        { host: "cdn.example.net", port: 443, reason: "host out of scope" },
+        { host: "intranet.example.com", port: 443, reason: "not a public address" },
+      ],
+      coverage_warning: true,
+    }),
+  })
+  expect(await screen.findByText("Coverage cut short")).toBeInTheDocument()
+  expect(
+    screen.getByRole("heading", { level: 2, name: "Refused destinations" }),
+  ).toBeInTheDocument()
+  const cdn = screen.getByRole("row", { name: /cdn\.example\.net/ })
+  expect(within(cdn).getByText("Port 80, host out of scope")).toBeInTheDocument()
+  expect(within(cdn).getByText("Port 443, host out of scope")).toBeInTheDocument()
+  const intranet = screen.getByRole("row", { name: /intranet\.example\.com/ })
+  expect(within(intranet).getByText("Port 443, not a public address")).toBeInTheDocument()
+})
+
+test("a scan with no refused destinations shows no coverage warning", async () => {
+  openScan({ "GET /api/v1/scans/9": json(completed) })
+  await screen.findByRole("row", { name: /zap/ })
+  expect(screen.queryByText("Coverage cut short")).not.toBeInTheDocument()
+  expect(screen.queryByRole("heading", { name: "Refused destinations" })).not.toBeInTheDocument()
+})

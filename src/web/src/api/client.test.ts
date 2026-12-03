@@ -1,5 +1,5 @@
 import { expect, test, vi } from "vitest"
-import { json, noContent, sentBody, stubApi } from "~/test/api"
+import { accepted, json, noContent, sentBody, stubApi } from "~/test/api"
 import { ApiError, ApiTimeoutError, apiFetch } from "./client"
 
 const isNumber = (value: unknown): value is number => typeof value === "number"
@@ -40,6 +40,14 @@ test("apiFetch sends a read without a Content-Type or credentials mode", async (
   expect(headersOf(requests[0]?.init).has("Content-Type")).toBe(false)
   expect(requests[0]?.init?.credentials).toBeUndefined()
   expect(requests[0]?.init?.mode).toBeUndefined()
+})
+
+test("apiFetch answers a write with no body as undefined", async () => {
+  // A scan's cancel answers 202 with no body.
+  stubApi({ "POST /api/v1/scans/1/cancel": accepted })
+  await expect(
+    apiFetch("/api/v1/scans/1/cancel", isNothing, { method: "POST" }),
+  ).resolves.toBeUndefined()
 })
 
 test("apiFetch answers a 204 as undefined", async () => {

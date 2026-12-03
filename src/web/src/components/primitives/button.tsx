@@ -12,8 +12,12 @@ import { cn } from "~/lib/utils"
 // its properties (HRW 9.2), radii are on the ladder (HRW 3.4), text
 // sizes are the type steps (HRW 3.5), and secondary's hover is an
 // opacity step, since its color-mix read --secondary as a colour where
-// the tokens hold HSL components (HRW 3.1).
-const buttonVariants = cva(
+// the tokens hold HSL components (HRW 3.1). buttonVariants merges its
+// classes with cn, since a link styled as a button takes them as they come:
+// unmerged, the base's border-transparent and outline's border-border share
+// a property, stylesheet order picks transparent, and the outline loses its
+// border.
+const variants = cva(
   "group/button rounded-lg border border-transparent bg-clip-padding text-data font-medium active:not-aria-[haspopup]:translate-y-px aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20 dark:aria-invalid:border-destructive/50 dark:aria-invalid:ring-destructive/40 [&_svg:not([class*='size-'])]:size-4 inline-flex shrink-0 items-center justify-center whitespace-nowrap transition-colors select-none disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0",
   {
     variants: {
@@ -42,6 +46,7 @@ const buttonVariants = cva(
     },
   },
 )
+const buttonVariants = (props?: VariantProps<typeof variants>) => cn(variants(props))
 type ButtonProps<T extends ValidComponent = "button"> = Omit<
   ComponentProps<NoInfer<T>>,
   "as" | "class" | "variant" | "size"

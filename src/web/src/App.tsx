@@ -7,6 +7,8 @@ import { Skeleton } from "~/components/primitives/skeleton"
 import { Button } from "~/components/ui/button"
 import { ThemeControl } from "~/components/ui/theme-control"
 import { NotFound } from "~/pages/not-found"
+import { ScanPage } from "~/pages/scan"
+import { NewScanPage } from "~/pages/scan-new"
 import { SitePage } from "~/pages/site"
 import { EditSitePage, NewSitePage } from "~/pages/site-form"
 import { SitesList } from "~/pages/sites"
@@ -18,6 +20,8 @@ const Router = createRouter({
     { path: "/sites/new", component: NewSitePage },
     { path: "/sites/:id", component: SitePage },
     { path: "/sites/:id/edit", component: EditSitePage },
+    { path: "/sites/:id/scans/new", component: NewScanPage },
+    { path: "/scans/:id", component: ScanPage },
     { path: "*404", component: NotFound },
   ],
 })

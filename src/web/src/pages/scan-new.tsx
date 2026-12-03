@@ -1,0 +1,258 @@
+import { useNavigate, useParams } from "@solidjs/router"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/solid-query"
+import { createSignal, createUniqueId, Match, Show, Switch } from "solid-js"
+import { type ScanStart, type SessionHeader, startScan } from "~/api/scans"
+import { getSite, siteKey, siteScansKey } from "~/api/sites"
+import type { Level, Scan, Site } from "~/api/types"
+import { Alert, AlertDescription, AlertTitle } from "~/components/primitives/alert"
+import { buttonVariants } from "~/components/primitives/button"
+import { Card, CardContent } from "~/components/primitives/card"
+import { Checkbox } from "~/components/primitives/checkbox"
+import {
+  Field,
+  FieldContent,
+  FieldDescription,
+  FieldLabel,
+  FieldTitle,
+} from "~/components/primitives/field"
+import { RadioGroup, RadioGroupItem } from "~/components/primitives/radio-group"
+import { Skeleton } from "~/components/primitives/skeleton"
+import { Textarea } from "~/components/primitives/textarea"
+import { BackLink } from "~/components/ui/back-link"
+import { Button } from "~/components/ui/button"
+import { FormField } from "~/components/ui/form-field"
+import { LoadError } from "~/components/ui/load-error"
+
+/** The form that starts a scan of a site. */
+export function NewScanPage() {
+  const params = useParams<{ id: string }>()
+  const siteId = () => Number(params.id)
+  const site = useQuery(() => ({
+    queryKey: siteKey(siteId()),
+    queryFn: ({ queryKey }) => getSite(queryKey[1]),
+  }))
+  return (
+    <Switch>
+      <Match when={site.isPending}>
+        <div role="status" aria-label="Loading the site" class="flex flex-col gap-6">
+          <Skeleton class="h-5 w-24" />
+          <Skeleton class="h-8 w-48" />
+          <Card class="max-w-2xl gap-5 px-4">
+            <Skeleton class="h-20 w-full" />
+            <Skeleton class="h-24 w-full" />
+          </Card>
+        </div>
+      </Match>
+      <Match when={site.isLoadingError}>
+        <BackLink href="/">Sites</BackLink>
+        <h1 class="text-display font-semibold">Start a scan</h1>
+        <LoadError title="Site could not be loaded" query={site} />
+      </Match>
+      {/* A failed background refetch keeps the site the query holds, so the
+          form, and what the owner typed in it, stays. */}
+      <Match when={site.isSuccess || site.isRefetchError}>
+        <BackLink href={`/sites/${site.data.id}`}>{site.data.name}</BackLink>
+        <div class="flex flex-col gap-1">
+          <h1 class="text-display font-semibold">Start a scan</h1>
+          <p class="max-w-prose text-muted-foreground">
+            The scan reaches only{" "}
+            <span class="font-mono wrap-anywhere">{site.data.hosts.join(", ")}</span>.
+          </p>
+        </div>
+        <ScanForm site={site.data} />
+      </Match>
+    </Switch>
+  )
+}
+
+/** The session's headers, one per line as Name: value, both sides trimmed
+ *  and blank lines left out, or what is wrong with the first line that has
+ *  no colon. A value keeps every colon after the first. The server checks
+ *  the rest, and counts headers the same way. The error names the header by
+ *  its number and never quotes it, since the line may hold the session. */
+function parseSession(text: string): { headers: SessionHeader[] } | { error: string } {
+  const headers: SessionHeader[] = []
+  for (const line of text.split("\n")) {
+    if (line.trim() === "") continue
+    const colon = line.indexOf(":")
+    if (colon < 0) {
+      return {
+        error: `Header ${headers.length + 1} has no colon. Write each header as Name: value.`,
+      }
+    }
+    headers.push({ name: line.slice(0, colon).trim(), value: line.slice(colon + 1).trim() })
+  }
+  return { headers }
+}
+
+/**
+ * The scan's level, the owner's word that the site's owner agreed to an
+ * attack scan, and the optional session.
+ *
+ * The session is a credential, so it lives only in its text area: never in a
+ * signal, the query cache, the address or storage. The text area has no
+ * name, so no form submission carries it, and nothing reads it but the
+ * submit. Its mutation leaves the cache as soon as it settles, and once the
+ * scan has started the field is cleared and the mutation reset, so nothing on
+ * the page holds the session any more.
+ */
+function ScanForm(props: { site: Site }) {
+  const queryClient = useQueryClient()
+  const navigate = useNavigate()
+  const levelId = createUniqueId()
+  const agreedId = createUniqueId()
+  const [level, setLevel] = createSignal<Level>("safe")
+  const [agreed, setAgreed] = createSignal(false)
+  // What is wrong with the session before it is sent. It names a header by
+  // its number alone.
+  const [sessionError, setSessionError] = createSignal<string>()
+  const sessionErrors = () => {
+    const error = sessionError()
+    return error === undefined ? [] : [error]
+  }
+  let sessionField: HTMLTextAreaElement | undefined
+  const start = useMutation(() => ({
+    mutationFn: (request: { siteId: number; start: ScanStart }) =>
+      startScan(request.siteId, request.start),
+    // The variables hold the session, and the cache keeps a settled mutation
+    // for gcTime, 5 minutes by default.
+    gcTime: 0,
+    onSuccess: async (scan: Scan) => {
+      await queryClient.invalidateQueries({ queryKey: siteScansKey(scan.site_id), exact: true })
+    },
+  }))
+
+  const submit = (event: SubmitEvent) => {
+    event.preventDefault()
+    const session = parseSession(sessionField?.value ?? "")
+    if ("error" in session) {
+      setSessionError(session.error)
+      return
+    }
+    setSessionError(undefined)
+    start
+      .mutate({
+        siteId: props.site.id,
+        start: {
+          level: level(),
+          confirm_attack: level() === "attack" && agreed(),
+          headers: session.headers,
+        },
+      })
+      .then(
+        (scan) => {
+          if (sessionField !== undefined) sessionField.value = ""
+          start.reset()
+          navigate(`/scans/${scan.id}`)
+        },
+        // A refusal shows above the buttons, through start.error, and the
+        // session stays in its field for the owner to correct.
+        () => undefined,
+      )
+  }
+
+  return (
+    <Card class="max-w-2xl">
+      <CardContent>
+        <form class="flex flex-col gap-5" onSubmit={submit} novalidate>
+          <div class="flex flex-col gap-2">
+            <span id={levelId} class="text-data font-medium">
+              Level
+            </span>
+            <RadioGroup
+              aria-labelledby={levelId}
+              value={level()}
+              onValueChange={(value) => setLevel(value === "attack" ? "attack" : "safe")}
+              class="md:grid-cols-2"
+            >
+              <LevelChoice
+                value="safe"
+                title="Safe"
+                description="Crawling, passive checks, known CVEs, exposed files and the TLS setup. No attack payloads."
+              />
+              <LevelChoice
+                value="attack"
+                title="Attack"
+                description="Everything in Safe, plus attack payloads such as injection and XSS."
+              />
+            </RadioGroup>
+          </div>
+          <Show when={level() === "attack"}>
+            <Alert variant="warn">
+              <AlertTitle>An attack scan changes the site</AlertTitle>
+              <AlertDescription>
+                It submits the site's forms with attack payloads, so it can send email and create
+                records such as accounts or orders.
+              </AlertDescription>
+            </Alert>
+            <Field orientation="horizontal">
+              <Checkbox
+                id={agreedId}
+                checked={agreed()}
+                onCheckedChange={(checked) => setAgreed(checked === true)}
+              />
+              <FieldLabel for={agreedId}>The site's owner agreed to this attack scan</FieldLabel>
+            </Field>
+          </Show>
+          <FormField
+            label="Session (optional)"
+            help="Headers from your logged-in browser, such as Cookie, one Name: value per line, with no name twice and no # in a value. A scan with a session runs over HTTPS only, and Outrider forgets the session when the scan ends."
+            errors={sessionErrors()}
+          >
+            {(control) => (
+              <Textarea
+                {...control}
+                ref={sessionField}
+                rows={4}
+                autocomplete="off"
+                autocapitalize="off"
+                // The enumerated value: in Solid, false removes the attribute,
+                // which leaves spellcheck on.
+                spellcheck="false"
+                class="font-mono"
+              />
+            )}
+          </FormField>
+          <Show when={start.isError}>
+            <Alert variant="bad">
+              <AlertTitle>Scan not started</AlertTitle>
+              <AlertDescription class="first-letter:uppercase">
+                {start.error?.message}
+              </AlertDescription>
+            </Alert>
+          </Show>
+          <div class="flex flex-wrap gap-2">
+            <Button type="submit" busy={start.isPending}>
+              Start scan
+            </Button>
+            <a href={`/sites/${props.site.id}`} class={buttonVariants({ variant: "ghost" })}>
+              Cancel
+            </a>
+          </div>
+        </form>
+      </CardContent>
+    </Card>
+  )
+}
+
+/** One level as a card in the level's radio group: the radio is named by
+ *  the title and described by the description. */
+function LevelChoice(props: { value: Level; title: string; description: string }) {
+  const id = createUniqueId()
+  return (
+    <FieldLabel for={`${id}-radio`}>
+      <Field orientation="horizontal">
+        <FieldContent>
+          <FieldTitle id={`${id}-title`}>{props.title}</FieldTitle>
+          <FieldDescription id={`${id}-description`}>{props.description}</FieldDescription>
+        </FieldContent>
+        <RadioGroupItem
+          id={`${id}-radio`}
+          value={props.value}
+          aria-labelledby={`${id}-title`}
+          aria-describedby={`${id}-description`}
+        />
+      </Field>
+    </FieldLabel>
+  )
+}
