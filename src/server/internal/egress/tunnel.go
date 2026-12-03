@@ -2,16 +2,17 @@ package egress
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"io"
 	"log/slog"
 	"maps"
 	"net"
 	"net/http"
-	"runtime/debug"
 	"slices"
 	"sync/atomic"
 	"time"
+
+	"outrider/internal/platform/safego"
 )
 
 const (
@@ -106,23 +107,22 @@ func (t *tunnel) close() {
 
 // run copies fromClient to upstream and upstream to the client until one copy
 // ends or the tunnel idles, closes both ends, and waits for both copies. It
-// returns the error that ended the first copy, nil for an EOF.
+// returns the error that ended the first copy, nil for an EOF. A copy that
+// panicked is logged and ends the tunnel like an error.
 func (t *tunnel) run(ctx context.Context, logger *slog.Logger, fromClient io.Reader) error {
-	done := make(chan error)
-	t.pipe(ctx, logger, done, t.upstream, fromClient)
-	t.pipe(ctx, logger, done, t.client, t.upstream)
+	toUpstream := t.pipe(t.upstream, fromClient)
+	toClient := t.pipe(t.client, t.upstream)
 	idle := time.NewTimer(tunnelIdle)
 	defer idle.Stop()
 	var ended error
 	for running := 2; running > 0; {
+		var err error
 		select {
-		case err := <-done:
-			if running == 2 {
-				ended = err
-			}
-			running--
-			idle.Stop()
-			t.close()
+		case err = <-toUpstream:
+			// Each channel holds one value, and a nil channel is never ready.
+			toUpstream = nil
+		case err = <-toClient:
+			toClient = nil
 		case <-idle.C:
 			if quiet := t.quiet(); quiet < tunnelIdle {
 				idle.Reset(tunnelIdle - quiet)
@@ -130,27 +130,29 @@ func (t *tunnel) run(ctx context.Context, logger *slog.Logger, fromClient io.Rea
 			}
 			logger.InfoContext(ctx, "closing an idle tunnel", "idle", tunnelIdle.String())
 			t.close()
+			continue
 		}
+		if errors.Is(err, safego.ErrPanic) {
+			logger.ErrorContext(ctx, "tunnel copy panicked", "error", err)
+		}
+		if running == 2 {
+			ended = err
+		}
+		running--
+		idle.Stop()
+		t.close()
 	}
 	return ended
 }
 
 // pipe copies src to dst in a goroutine that run owns, marking the tunnel
-// active on every read, and sends the copy's end on done. The copy stops on
-// EOF, on an error, or when the tunnel closes its ends. A panic is logged and
-// ends the copy like an error.
-func (t *tunnel) pipe(ctx context.Context, logger *slog.Logger, done chan<- error, dst io.Writer, src io.Reader) {
-	go func() {
-		var err error
-		defer func() {
-			if v := recover(); v != nil {
-				logger.ErrorContext(ctx, "tunnel copy panicked", "panic", v, "stack", string(debug.Stack()))
-				err = fmt.Errorf("tunnel copy panicked: %v", v)
-			}
-			done <- err
-		}()
-		_, err = io.Copy(dst, activeReader{r: src, t: t})
-	}()
+// active on every read, and delivers the copy's end. The copy stops on EOF,
+// on an error, or when the tunnel closes its ends.
+func (t *tunnel) pipe(dst io.Writer, src io.Reader) <-chan error {
+	return safego.Go(func() error {
+		_, err := io.Copy(dst, activeReader{r: src, t: t})
+		return err
+	})
 }
 
 func (t *tunnel) touch() {
