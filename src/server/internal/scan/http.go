@@ -1,13 +1,23 @@
 package scan
 
 import (
+	"bytes"
 	"errors"
+	"log/slog"
+	"mime"
 	"net/http"
 
 	"outrider/internal/platform/httpjson"
+	"outrider/internal/report"
 	"outrider/internal/scanner/job"
 	"outrider/internal/site"
 )
+
+// exportPolicy is the export's Content-Security-Policy header: the report's
+// own policy, and a sandbox, so a browser that shows the answer in place
+// rather than saving it runs nothing and gives it an opaque origin, never
+// Outrider's.
+const exportPolicy = report.ContentSecurityPolicy + "; sandbox"
 
 // startBody is the body of a scan's start. Level is text, so a level that
 // does not parse reaches Start unset, and the owner gets Start's message.
@@ -17,9 +27,11 @@ type startBody struct {
 	Headers       job.Headers `json:"headers"`
 }
 
-// handler serves the scan API from the service.
+// handler serves the scan API from the service. version is Outrider's, which
+// each export names.
 type handler struct {
-	svc *Service
+	svc     *Service
+	version string
 }
 
 // Routes mounts the scan API on mux:
@@ -33,6 +45,11 @@ type handler struct {
 //   - POST /api/v1/scans/{id}/cancel asks the worker to stop it, 202 with no
 //     body, since the scan ends once its scanners have stopped.
 //   - DELETE /api/v1/scans/{id} deletes a scan that has ended, 204.
+//   - GET /api/v1/scans/{id}/export answers the scan's Report, rendered by
+//     report.Render, 200, in any state of the scan. It is an attachment
+//     named by report.Filename, never cached, under the report's
+//     Content-Security-Policy with a sandbox. version is the Outrider
+//     version the report names.
 //
 // A scan is the JSON of Scan. A refusal is httpjson's error body: 400 for a
 // body that does not decode, or a start Start refuses, with Start's message
@@ -46,14 +63,15 @@ type handler struct {
 // position alone.
 //
 // The handlers are safe for concurrent use.
-func Routes(mux *http.ServeMux, svc *Service) {
-	h := handler{svc: svc}
+func Routes(mux *http.ServeMux, svc *Service, version string) {
+	h := handler{svc: svc, version: version}
 	mux.HandleFunc("POST /api/v1/sites/{id}/scans", h.start)
 	mux.HandleFunc("GET /api/v1/sites/{id}/scans", h.list)
 	mux.HandleFunc("GET /api/v1/scans/{id}", h.get)
 	mux.HandleFunc("GET /api/v1/scans/{id}/findings", h.findings)
 	mux.HandleFunc("POST /api/v1/scans/{id}/cancel", h.cancel)
 	mux.HandleFunc("DELETE /api/v1/scans/{id}", h.delete)
+	mux.HandleFunc("GET /api/v1/scans/{id}/export", h.export)
 }
 
 func (h handler) start(w http.ResponseWriter, r *http.Request) {
@@ -147,6 +165,38 @@ func (h handler) delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h handler) export(w http.ResponseWriter, r *http.Request) {
+	id, ok := httpjson.PathID(r)
+	if !ok {
+		writeError(w, r, ErrNotFound)
+		return
+	}
+	rep, err := h.svc.Report(r.Context(), id, h.version)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	// Rendered whole before the status goes out, so a failure is a 500 and
+	// never a 200 with half a report.
+	var page bytes.Buffer
+	if err := report.Render(&page, rep); err != nil {
+		httpjson.InternalError(w, r, err)
+		return
+	}
+	header := w.Header()
+	header.Set("Content-Type", "text/html; charset=utf-8")
+	header.Set("Content-Disposition",
+		mime.FormatMediaType("attachment", map[string]string{"filename": report.Filename(rep.SiteName, id)}))
+	header.Set("Content-Security-Policy", exportPolicy)
+	header.Set("X-Content-Type-Options", "nosniff")
+	header.Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	if _, err := page.WriteTo(w); err != nil {
+		// The status line has gone out, so the client cannot be told.
+		slog.WarnContext(r.Context(), "scan export not written", "scan_id", id, "error", err)
+	}
 }
 
 // writeError answers err, an error of the service, with its status and

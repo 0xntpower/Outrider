@@ -5,9 +5,11 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
 
 	"outrider/internal/egress"
 	"outrider/internal/finding"
+	"outrider/internal/report"
 )
 
 // View is a scan as its page shows it: the scan with its runs, and the
@@ -124,6 +126,72 @@ func (s *Service) FindingsView(ctx context.Context, id int64) (FindingsView, err
 	}
 	v.Findings, v.DismissedCount = mark(current, compared, dismissals)
 	return v, nil
+}
+
+// Report returns the scan with id as its export shows it, made now by
+// Outrider at version: its View, its site's name as it is now, and the
+// findings of its FindingsView less the dismissed ones, which it counts. A
+// scan in any state has a report, since the report says when the scan has
+// not ended. A missing scan is ErrNotFound.
+func (s *Service) Report(ctx context.Context, id int64, version string) (report.Report, error) {
+	v, err := s.View(ctx, id)
+	if err != nil {
+		return report.Report{}, fmt.Errorf("report of scan %d: %w", id, err)
+	}
+	st, err := s.sites.Get(ctx, v.SiteID)
+	if err != nil {
+		return report.Report{}, fmt.Errorf("report of scan %d: %w", id, err)
+	}
+	found, err := s.FindingsView(ctx, id)
+	if err != nil {
+		return report.Report{}, fmt.Errorf("report of scan %d: %w", id, err)
+	}
+	return report.Report{
+		SiteName:        st.Name,
+		URLs:            v.URLs,
+		Level:           v.Level.String(),
+		HasSession:      v.HasSession,
+		Status:          v.Status.String(),
+		StartedAt:       v.StartedAt,
+		FinishedAt:      v.FinishedAt,
+		Runs:            reportRuns(v.Runs),
+		Findings:        undismissed(found.Findings),
+		DismissedCount:  found.DismissedCount,
+		Refusals:        reportRefusals(v.Refusals),
+		CoverageWarning: v.CoverageWarning,
+		OutriderVersion: version,
+		GeneratedAt:     time.Now().UTC(),
+	}, nil
+}
+
+// reportRuns is runs as the report lists them.
+func reportRuns(runs []Run) []report.Run {
+	out := make([]report.Run, 0, len(runs))
+	for i := range runs {
+		r := &runs[i]
+		out = append(out, report.Run{Scanner: r.Scanner, Version: r.Version, State: r.State.String(), Error: r.Error})
+	}
+	return out
+}
+
+// reportRefusals is refused as the report lists them.
+func reportRefusals(refused []Refused) []report.Refusal {
+	out := make([]report.Refusal, 0, len(refused))
+	for _, r := range refused {
+		out = append(out, report.Refusal{Host: r.Host, Port: r.Port, Reason: r.Reason})
+	}
+	return out
+}
+
+// undismissed is the findings the owner has not dismissed, in their order.
+func undismissed(marked []MarkedFinding) []finding.Stored {
+	out := make([]finding.Stored, 0, len(marked))
+	for i := range marked {
+		if !marked[i].Dismissed {
+			out = append(out, marked[i].Stored)
+		}
+	}
+	return out
 }
 
 // baselineOf returns sc's baseline and its findings, and false when sc has
