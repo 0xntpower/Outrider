@@ -110,11 +110,6 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 		return nil, fmt.Errorf("the job's rate of %d requests a second at a concurrency of %d is not positive",
 			j.Rate.RequestsPerSecond, j.Rate.Concurrency)
 	}
-	// The runner reads job.json without checking its session, and nuclei
-	// would send one that this check refuses changed.
-	if err := job.ValidateHeaders(j.Headers); err != nil {
-		return nil, fmt.Errorf("the session: %w", err)
-	}
 	targets, err := targetLines(j.URLs)
 	if err != nil {
 		return nil, err
@@ -206,7 +201,8 @@ func targetLines(urls []string) (string, error) {
 
 // sessionArgs returns one -H per session header, and a -rd that has nuclei
 // redact them in the curl command, matched URL, request and response of each
-// finding it writes.
+// finding it writes. The runner has checked the session with
+// job.ValidateHeaders, which refuses what -H would send changed.
 func sessionArgs(h job.Headers) []string {
 	if len(h) == 0 {
 		return nil

@@ -1,0 +1,34 @@
+# What ZAP must report on the test target, deploy/testtarget, in its contract
+# test (`make.py scanners test zap`). Rule ids are ZAP's alert references, as
+# recorded runs of it through egress reported them. Each comes from one of the
+# target's deliberate weaknesses:
+#
+#   10038-1  no Content-Security-Policy header.
+#   10020-1  no X-Frame-Options header.
+#   10021    no X-Content-Type-Options header.
+#   10035-1  no Strict-Transport-Security header on HTTPS.
+#   10036-2  the Server header names nginx and its version.
+#   40012    /search reflects q into the page unescaped, which only the
+#            active scan of an attack finds.
+#   40035    /.git/config is served, which ZAP finds by asking for it in the
+#            active scan alone.
+
+[safe]
+rules = [
+  "10038-1",
+  "10020-1",
+  "10021",
+  "10035-1",
+  "10036-2",
+]
+
+[attack]
+rules = [
+  "10038-1",
+  "10020-1",
+  "10021",
+  "10035-1",
+  "10036-2",
+  "40012",
+  "40035",
+]

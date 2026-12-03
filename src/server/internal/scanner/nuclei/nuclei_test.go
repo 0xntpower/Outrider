@@ -154,32 +154,6 @@ func TestCommandWithoutSessionSendsNoHeader(t *testing.T) {
 	}
 }
 
-// The runner reads job.json without checking its session, so Command checks
-// it with job.ValidateHeaders, which refuses what nuclei would change: a # in a
-// value, which it cuts at, quotes in a name, which -rd reads as its own, and a
-// repeated name, of which it sends one. The error never quotes a value.
-func TestCommandRefusesASessionNucleiWouldChange(t *testing.T) {
-	for name, h := range map[string]job.Headers{
-		"# in a value":      {{Name: "Cookie", Value: "a=1#s3cr3t"}},
-		"# in a name":       {{Name: "X-A#B", Value: "s3cr3t"}},
-		"' in a name":       {{Name: "X-A'B", Value: "s3cr3t"}},
-		"repeated name":     {{Name: "Cookie", Value: "a=s3cr3t"}, {Name: "Cookie", Value: "b=s3cr3t"}},
-		"repeated any case": {{Name: "Cookie", Value: "a=s3cr3t"}, {Name: "cookie", Value: "b=s3cr3t"}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			j := testJob(job.Safe, "https://site.example/")
-			j.Headers = h
-			_, err := nuclei.New().Command(t.Context(), j, t.TempDir())
-			if err == nil {
-				t.Fatal("Command accepted the session")
-			}
-			if strings.Contains(err.Error(), "s3cr3t") {
-				t.Fatalf("the error %q quotes the session", err)
-			}
-		})
-	}
-}
-
 // nuclei's -rd stops redacting a value at ', ", & or a line break, and
 // sonic escapes <, > and & in each finding nuclei prints, so a session value
 // holding any of them would reach the runner's log in part. With

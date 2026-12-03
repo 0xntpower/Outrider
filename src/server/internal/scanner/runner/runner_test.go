@@ -149,6 +149,10 @@ type fakeAdapter struct {
 	findingsErr    error
 	versionErr     error
 	beforeFindings func(job.Job)
+	// versionAsked, when set, is closed when Version is called, which then
+	// answers once versionAnswer is closed.
+	versionAsked  chan struct{}
+	versionAnswer chan struct{}
 
 	commandDeadline     time.Time
 	findingsHasDeadline bool
@@ -205,6 +209,10 @@ func (a *fakeAdapter) Findings(ctx context.Context, j job.Job, work string) ([]f
 }
 
 func (a *fakeAdapter) Version(context.Context) (string, error) {
+	if a.versionAsked != nil {
+		close(a.versionAsked)
+		<-a.versionAnswer
+	}
 	return "fake 1.0", a.versionErr
 }
 
@@ -266,6 +274,14 @@ func newHarness(t *testing.T) *harness {
 // start runs the Runner with a in the background, and returns once it polls
 // for jobs.
 func (h *harness) start(a runner.Adapter) {
+	h.launch(a)
+	// Run logs its start once it has settled what an earlier runner left,
+	// so a job submitted after it is a new one.
+	h.waitLog(`"msg":"runner started"`)
+}
+
+// launch runs the Runner with a in the background.
+func (h *harness) launch(a runner.Adapter) {
 	ctx, cancel := context.WithCancel(context.Background())
 	h.stopRunner = cancel
 	r := &runner.Runner{
@@ -277,14 +293,6 @@ func (h *harness) start(a runner.Adapter) {
 		Logger:    slog.New(slog.NewJSONHandler(h.log, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	}
 	go func() { h.done <- r.Run(ctx) }()
-	// Run logs its start once it has settled what an earlier runner left,
-	// so a job submitted after it is a new one.
-	for deadline := time.Now().Add(10 * time.Second); !strings.Contains(h.log.String(), `"msg":"runner started"`); {
-		if time.Now().After(deadline) {
-			h.t.Fatalf("the runner did not start within 10s")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
 }
 
 // stop stops the runner and returns what Run returned.
@@ -457,6 +465,41 @@ func TestRunnerFailsAToolThatCannotStart(t *testing.T) {
 	h.wantLeft(job.FindingsFile, job.StatusFile)
 }
 
+// The server writes job.json without checking the session, so the runner
+// checks it before any adapter passes it to its tool. The job fails naming the
+// header by its position, and nothing quotes the value.
+func TestRunnerFailsAJobWhoseSessionIsRefused(t *testing.T) {
+	for name, h := range map[string]job.Headers{
+		"line break in a value": {{Name: "Cookie", Value: "a=s3cr3t\r\nX-Injected: 1"}},
+		"# in a value":          {{Name: "Cookie", Value: "a=s3cr3t#x"}},
+		"repeated name":         {{Name: "Cookie", Value: "a=s3cr3t"}, {Name: "cookie", Value: "b=s3cr3t"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hn := newHarness(t)
+			a := &fakeAdapter{mode: "complete"}
+			hn.start(a)
+			j := sampleJob(time.Minute)
+			j.Headers = h
+			if err := hn.d.Submit(j); err != nil {
+				t.Fatalf("Submit: %v", err)
+			}
+
+			s := hn.finished()
+			wantState(t, s, job.Failed, "the session: header ")
+			if !a.commandDeadline.IsZero() {
+				t.Fatal("the adapter prepared the tool for a session the runner refuses")
+			}
+			if got := hn.findings(); len(got) != 0 {
+				t.Fatalf("findings = %+v, want none", got)
+			}
+			hn.wantLeft(job.FindingsFile, job.StatusFile)
+			if strings.Contains(s.Error, "s3cr3t") || strings.Contains(hn.log.String(), "s3cr3t") {
+				t.Fatalf("the status error %q or the log quotes the session:\n%s", s.Error, hn.log)
+			}
+		})
+	}
+}
+
 func TestRunnerCancel(t *testing.T) {
 	h := newHarness(t)
 	h.start(&fakeAdapter{mode: "wait"})
@@ -615,11 +658,34 @@ func TestRunnerRecoversAfterRestart(t *testing.T) {
 				if s != *tc.status {
 					t.Fatalf("status = %+v, want it kept as %+v", s, *tc.status)
 				}
-			} else {
-				wantState(t, s, job.Failed, "runner restarted")
+			} else if s.JobID != "7-fake" || s.State != job.Failed || s.Error != "runner restarted" || s.Version != "" {
+				// The runner settles the job before it asks the tool for its
+				// version, so the status names none.
+				t.Fatalf("status = %+v, want job 7-fake failed with runner restarted and no version", s)
 			}
 			h.wantLeft(job.StatusFile)
 		})
+	}
+}
+
+// The container reports healthy before the tool answers for its version,
+// which takes ZAP about 20 s, and the server may hand over a job meanwhile.
+// That job is a new one, never one an earlier runner left.
+func TestRunnerRunsAJobSubmittedWhileItAsksTheVersion(t *testing.T) {
+	h := newHarness(t)
+	a := &fakeAdapter{mode: "complete", versionAsked: make(chan struct{}), versionAnswer: make(chan struct{})}
+	h.launch(a)
+	select {
+	case <-a.versionAsked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the runner did not ask for the version within 10s")
+	}
+	h.submit(time.Minute)
+	close(a.versionAnswer)
+
+	wantState(t, h.finished(), job.Completed, "")
+	if got := h.findings(); !reflect.DeepEqual(got, toolFindings()) {
+		t.Fatalf("findings = %+v, want %+v", got, toolFindings())
 	}
 }
 

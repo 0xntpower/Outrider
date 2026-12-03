@@ -35,6 +35,7 @@ import (
 	"outrider/internal/scanner/nuclei"
 	"outrider/internal/scanner/runner"
 	"outrider/internal/scanner/testssl"
+	"outrider/internal/scanner/zap"
 )
 
 const (
@@ -54,6 +55,7 @@ const (
 var adapters = map[string]func() runner.Adapter{
 	nuclei.Name:  func() runner.Adapter { return nuclei.New() },
 	testssl.Name: func() runner.Adapter { return testssl.New() },
+	zap.Name:     func() runner.Adapter { return zap.New() },
 }
 
 func main() {

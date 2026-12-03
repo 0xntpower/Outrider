@@ -53,3 +53,16 @@ releases = "github:testssl/testssl.sh"
 channel = "stable"
 version = "3.2.5"
 digest = "sha256:3016ddbe55c426d25a68364be6a19f7cb91cde335cb7b094df70ec67d6214ce4"
+
+# ZAP publishes each stable release as ghcr.io/zaproxy/zaproxy:<version>, the
+# same index as zaproxy/zap-stable:<version> on Docker Hub, which rate-limits
+# anonymous pulls. Its weekly builds are pre-releases on GitHub and never the
+# channel. The image carries the add-ons of its release, so neither the build
+# nor a scan fetches one.
+[[scanner]]
+name = "zap"
+image = "ghcr.io/zaproxy/zaproxy:2.17.1"
+releases = "github:zaproxy/zaproxy"
+channel = "stable"
+version = "2.17.1"
+digest = "sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c"
