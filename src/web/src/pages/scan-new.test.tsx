@@ -281,6 +281,10 @@ test("a new scan of a site that does not exist says so, with the way back to the
   const alert = await screen.findByRole("alert")
   expect(within(alert).getByText("Site could not be loaded")).toBeInTheDocument()
   expect(within(alert).getByText("no such site")).toBeInTheDocument()
-  expect(screen.getByRole("link", { name: "Sites" })).toHaveAttribute("href", "/")
+  // The page's own way back, beside the rail's Sites entry.
+  expect(within(screen.getByRole("main")).getByRole("link", { name: "Sites" })).toHaveAttribute(
+    "href",
+    "/",
+  )
   expect(screen.queryByRole("button", { name: "Start scan" })).not.toBeInTheDocument()
 })

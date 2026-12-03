@@ -123,7 +123,11 @@ test("a scan that does not exist says so, with the way back to the sites", async
   const alert = await screen.findByRole("alert")
   expect(within(alert).getByText("Scan could not be loaded")).toBeInTheDocument()
   expect(within(alert).getByText("no such scan")).toBeInTheDocument()
-  expect(screen.getByRole("link", { name: "Sites" })).toHaveAttribute("href", "/")
+  // The page's own way back, beside the rail's Sites entry.
+  expect(within(screen.getByRole("main")).getByRole("link", { name: "Sites" })).toHaveAttribute(
+    "href",
+    "/",
+  )
 })
 
 test("a scanner that failed or timed out shows why, and the scan says it may miss findings", async () => {

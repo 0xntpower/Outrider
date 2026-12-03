@@ -51,7 +51,9 @@ test("a failed sites list says what failed and retries on request", async () => 
   ).toBeInTheDocument()
   stubApi({ "GET /api/v1/sites": json([example]) })
   await userEvent.click(screen.getByRole("button", { name: "Retry" }))
-  expect(await screen.findByRole("link", { name: "Example" })).toBeInTheDocument()
+  expect(
+    await within(screen.getByRole("main")).findByRole("link", { name: "Example" }),
+  ).toBeInTheDocument()
 })
 
 test("a request that times out is not retried", async () => {
@@ -76,20 +78,27 @@ test("a failed refetch keeps the loaded sites", async () => {
   let answer: Handler = json([example])
   stubApi({ "GET /api/v1/sites": (init) => answer(init) })
   render(() => <App />)
-  await screen.findByRole("link", { name: "Example" })
+  await within(screen.getByRole("main")).findByRole("link", { name: "Example" })
   answer = json({ error: "internal error", fields: {} }, 500)
   // The owner comes back to the tab, which refetches the stale list.
   window.dispatchEvent(new Event("visibilitychange"))
   await vi.advanceTimersByTimeAsync(10_000)
-  expect(screen.getByRole("link", { name: "Example" })).toBeInTheDocument()
+  expect(
+    within(screen.getByRole("main")).getByRole("link", { name: "Example" }),
+  ).toBeInTheDocument()
   expect(screen.queryByText("Sites could not be loaded")).not.toBeInTheDocument()
 })
 
 test("the sites list shows each site with its hosts and links to it", async () => {
   stubApi({ "GET /api/v1/sites": json([example, shop]) })
   render(() => <App />)
-  expect(await screen.findByRole("link", { name: "Example" })).toHaveAttribute("href", "/sites/1")
-  expect(screen.getByRole("link", { name: "Shop" })).toHaveAttribute("href", "/sites/2")
+  // The page's table, not the rail, which lists the same sites.
+  const page = screen.getByRole("main")
+  expect(await within(page).findByRole("link", { name: "Example" })).toHaveAttribute(
+    "href",
+    "/sites/1",
+  )
+  expect(within(page).getByRole("link", { name: "Shop" })).toHaveAttribute("href", "/sites/2")
   const row = screen.getByRole("row", { name: /Example/ })
   expect(within(row).getByText("example.com, www.example.com")).toBeInTheDocument()
   expect(screen.getByRole("link", { name: "Add site" })).toHaveAttribute("href", "/sites/new")

@@ -14,14 +14,15 @@ import { BackLink } from "~/components/ui/back-link"
 import { Button } from "~/components/ui/button"
 import { FormField } from "~/components/ui/form-field"
 import { LoadError } from "~/components/ui/load-error"
+import { PageHeader } from "~/components/ui/page"
 
-/** The form that adds a site. */
+/** The form that adds a site, in the narrow column a form takes. */
 export function NewSitePage() {
   return (
-    <>
-      <h1 class="text-display font-semibold">Add site</h1>
+    <div class="mx-auto flex w-full max-w-3xl flex-col gap-6">
+      <PageHeader title="Add site" />
       <SiteForm />
-    </>
+    </div>
   )
 }
 
@@ -34,12 +35,12 @@ export function EditSitePage() {
     queryFn: ({ queryKey }) => getSite(queryKey[1]),
   }))
   return (
-    <>
+    <div class="mx-auto flex w-full max-w-3xl flex-col gap-6">
       <BackLink href="/">Sites</BackLink>
-      <h1 class="text-display font-semibold">Edit site</h1>
+      <PageHeader title="Edit site" />
       <Switch>
         <Match when={site.isPending}>
-          <Card role="status" aria-label="Loading the site" class="max-w-2xl gap-5 px-4">
+          <Card role="status" aria-label="Loading the site" class="gap-5 px-6">
             <Skeleton class="h-14 w-full" />
             <Skeleton class="h-32 w-full" />
           </Card>
@@ -53,7 +54,7 @@ export function EditSitePage() {
           <SiteForm site={site.data} />
         </Match>
       </Switch>
-    </>
+    </div>
   )
 }
 
@@ -139,7 +140,7 @@ function SiteForm(props: { site?: Site }) {
   }
 
   return (
-    <Card class="max-w-2xl">
+    <Card>
       <CardContent>
         <form class="flex flex-col gap-5" onSubmit={submit} novalidate>
           <FormField label="Name" help="Up to 100 characters." errors={nameErrors()}>

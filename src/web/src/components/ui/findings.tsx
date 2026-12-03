@@ -35,8 +35,14 @@ import { Textarea } from "~/components/primitives/textarea"
 import { Button } from "~/components/ui/button"
 import { FormField } from "~/components/ui/form-field"
 import { LoadError } from "~/components/ui/load-error"
+import { EmptyState, Section } from "~/components/ui/page"
 import { FindingMarkBadge, SeverityBadge } from "~/components/ui/status-badge"
 import { cn } from "~/lib/utils"
+
+// A link in running text, the Voltz dashboard's: the primary with its
+// underline showing at rest, faint, and at full strength on hover (HRW 8.5).
+const link =
+  "text-primary underline decoration-primary/40 underline-offset-2 transition-colors hover:decoration-current"
 
 /** Which findings the list shows: all but the dismissed ones, the new ones
  *  among those, or the dismissed ones. */
@@ -71,7 +77,6 @@ function earlierFindings(queryClient: QueryClient, scanId: number): FindingsView
  * when a run ends. A dismissal reads every scan's findings again.
  */
 export function Findings(props: ParentProps<{ scan: Scan }>) {
-  const headingId = createUniqueId()
   const ended = () => props.scan.runs.filter((run) => runEnded(run.state)).length
   const queryClient = useQueryClient()
   const findings = useQuery(() => {
@@ -93,14 +98,11 @@ export function Findings(props: ParentProps<{ scan: Scan }>) {
   const loaded = () => findings.isSuccess || findings.isRefetchError
   return (
     <>
-      <section aria-labelledby={headingId} class="flex flex-col gap-3">
-        <h2 id={headingId} class="text-title font-semibold">
-          Findings
-        </h2>
+      <Section title="Findings">
         {props.children}
         <Switch>
           <Match when={findings.isPending}>
-            <Card role="status" aria-label="Loading findings" class="gap-4 px-4">
+            <Card role="status" aria-label="Loading findings" class="gap-4 px-6">
               <Repeat count={3}>
                 {() => (
                   <div class="flex gap-3">
@@ -123,7 +125,7 @@ export function Findings(props: ParentProps<{ scan: Scan }>) {
             <FindingsList view={findings.data} scan={props.scan} />
           </Match>
         </Switch>
-      </section>
+      </Section>
       <Show when={loaded() && findings.data.has_baseline}>
         <Fixed findings={findings.data.fixed} />
       </Show>
@@ -161,7 +163,7 @@ function FindingsList(props: { view: FindingsView; scan: Scan }) {
           onValueChange={(value) => {
             if (isFilter(value)) setFilter(value)
           }}
-          class="inline-flex w-auto gap-0.5 self-start rounded-md border bg-muted p-0.5"
+          class="inline-flex w-auto gap-0.5 self-start rounded-lg border bg-background/40 p-0.5"
         >
           <FilterSegment value="all" label="All" count={kept().length} />
           <FilterSegment value="new" label="New" count={fresh().length} />
@@ -182,24 +184,18 @@ function FindingsList(props: { view: FindingsView; scan: Scan }) {
       <Show
         when={shown().length > 0}
         fallback={
-          <Card class="px-4">
-            <p class="text-muted-foreground">
-              {emptyText(filter(), props.view, scanEnded(props.scan.status))}
-            </p>
-          </Card>
+          <EmptyState>{emptyText(filter(), props.view, scanEnded(props.scan.status))}</EmptyState>
         }
       >
-        {/* overflow-visible: the card's clip would cut the focus outline of a
-            row or of what an open row holds (HRW 8.1). */}
-        <Card class="gap-0 overflow-visible px-2 py-1">
-          <Accordion multiple>
-            <For each={shown()} keyed={(finding) => finding.id}>
-              {(finding) => (
-                <FindingItem finding={finding()} siteId={props.scan.site_id} onChange={setChange} />
-              )}
-            </For>
-          </Accordion>
-        </Card>
+        {/* A sheet under the heading: a rule above the rows and rules
+            between them, with no box to clip a focus outline (HRW 8.1). */}
+        <Accordion multiple class="border-t">
+          <For each={shown()} keyed={(finding) => finding.id}>
+            {(finding) => (
+              <FindingItem finding={finding()} siteId={props.scan.site_id} onChange={setChange} />
+            )}
+          </For>
+        </Accordion>
       </Show>
     </>
   )
@@ -238,7 +234,7 @@ function Comparison(props: { view: FindingsView }) {
       {(id) => (
         <p class="text-muted-foreground">
           Compared with an{" "}
-          <a href={`/scans/${id()}`} class="underline underline-offset-4 hover:text-foreground">
+          <a href={`/scans/${id()}`} class={link}>
             earlier scan
           </a>{" "}
           of the same level, session and hosts.
@@ -283,7 +279,7 @@ function ChangeNotice(props: {
             </AlertDescription>
             <AlertAction>
               <Button
-                variant="outline"
+                variant="secondary"
                 size="sm"
                 busy={undo.isPending}
                 onClick={() => undo.mutate(props.change.fingerprint)}
@@ -334,7 +330,7 @@ function FindingItem(props: {
     <AccordionItem value={String(props.finding.id)}>
       {/* min-w-0: a flex item keeps its min-content width, which a title
           with no break point would hold wider than a phone. */}
-      <AccordionTrigger class="min-w-0 gap-3 px-2 hover:bg-muted/50 hover:no-underline">
+      <AccordionTrigger class="min-w-0 gap-3 px-2">
         <FindingSummary finding={props.finding}>
           <Show when={props.finding.new}>
             <FindingMarkBadge mark="new" />
@@ -361,7 +357,8 @@ function FindingItem(props: {
 }
 
 /** A finding at a glance: its severity, its title with children, its marks,
- *  after it, and its host, scanner and how many places it was seen. */
+ *  after it, and its host, scanner and how many places it was seen, each a
+ *  fact of its own. */
 function FindingSummary(props: ParentProps<{ finding: Finding }>) {
   const places = () =>
     props.finding.location_count === 1 ? "1 location" : `${props.finding.location_count} locations`
@@ -370,11 +367,15 @@ function FindingSummary(props: ParentProps<{ finding: Finding }>) {
       <SeverityBadge severity={props.finding.severity} />
       <span class="flex min-w-0 flex-col gap-1">
         <span class="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <span class="min-w-0 font-medium wrap-break-word">{props.finding.title}</span>
+          <span class="min-w-0 font-medium text-foreground wrap-break-word">
+            {props.finding.title}
+          </span>
           {props.children}
         </span>
-        <span class="text-mini font-normal text-muted-foreground wrap-anywhere">
-          {`${props.finding.host} · ${props.finding.scanner} · ${places()}`}
+        <span class="flex flex-wrap gap-x-4 gap-y-0.5 text-mini font-normal text-muted-foreground">
+          <span class="min-w-0 font-mono wrap-anywhere">{props.finding.host}</span>
+          <span>{props.finding.scanner}</span>
+          <span class="tabular-nums">{places()}</span>
         </span>
       </span>
     </span>
@@ -443,7 +444,7 @@ function FindingDetails(props: {
                       when={isWebAddress(reference)}
                       fallback={<span class="font-mono">{reference}</span>}
                     >
-                      <a href={reference} target="_blank" rel="noreferrer">
+                      <a href={reference} target="_blank" rel="noreferrer" class={link}>
                         {reference}
                       </a>
                     </Show>
@@ -599,7 +600,7 @@ function DismissForm(props: {
           </AlertDescription>
         </Alert>
       </Show>
-      <Button type="submit" variant="outline" busy={dismiss.isPending}>
+      <Button type="submit" variant="secondary" busy={dismiss.isPending}>
         Dismiss
       </Button>
     </form>
@@ -638,7 +639,7 @@ function Dismissal(props: {
         </Alert>
       </Show>
       <Button
-        variant="outline"
+        variant="secondary"
         busy={restore.isPending}
         onClick={() => restore.mutate(props.finding.fingerprint)}
       >
@@ -654,35 +655,26 @@ function Dismissal(props: {
  *  that failed in the baseline but completed now with nothing found leaves
  *  no trace in it, so a list would read as complete when it may not be. */
 function Fixed(props: { findings: Finding[] }) {
-  const headingId = createUniqueId()
   return (
-    <section aria-labelledby={headingId} class="flex flex-col gap-3">
-      <h2 id={headingId} class="text-title font-semibold">
-        Fixed since the earlier scan
-      </h2>
+    <Section title="Fixed since the earlier scan">
       <p class="text-muted-foreground">Only scanners that completed in both scans are compared.</p>
       <Show
         when={props.findings.length > 0}
         fallback={
-          <Card class="px-4">
-            <p class="text-muted-foreground">
-              No finding of the scanners compared is fixed in this scan.
-            </p>
-          </Card>
+          <EmptyState>No finding of the scanners compared is fixed in this scan.</EmptyState>
         }
       >
-        <Card class="gap-0 px-2 py-1">
-          <ul>
-            <For each={props.findings} keyed={(finding) => finding.id}>
-              {(finding) => (
-                <li class="flex px-2 py-2.5 not-last:border-b">
-                  <FindingSummary finding={finding()} />
-                </li>
-              )}
-            </For>
-          </ul>
-        </Card>
+        {/* A sheet under the heading, as the findings list is. */}
+        <ul class="border-t">
+          <For each={props.findings} keyed={(finding) => finding.id}>
+            {(finding) => (
+              <li class="flex px-2 py-3 text-data not-last:border-b">
+                <FindingSummary finding={finding()} />
+              </li>
+            )}
+          </For>
+        </ul>
       </Show>
-    </section>
+    </Section>
   )
 }

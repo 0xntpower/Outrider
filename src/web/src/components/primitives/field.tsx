@@ -9,7 +9,8 @@ import { cn } from "~/lib/utils"
 // steps (HRW 3.5), a choice card's label draws no focus ring of its own,
 // since focus is the one global outline (HRW 8.1), and Field has no group
 // role, which without a name only made a screen reader say "group" before
-// every control.
+// every control. Spacing is the Voltz dashboard's: 6px from a label to its
+// control and from the control to its help, and a choice card pads 12px.
 
 type FieldSetProps = ComponentProps<"fieldset"> & {
   class?: string | undefined
@@ -38,7 +39,7 @@ const FieldLegend = (props: FieldLegendProps) => {
       data-slot="field-legend"
       data-variant={props.variant ?? "legend"}
       class={cn(
-        "mb-1.5 font-medium data-[variant=label]:text-data data-[variant=legend]:text-prose",
+        "mb-1.5 font-medium data-[variant=label]:text-prose data-[variant=legend]:text-title",
         props.class,
       )}
       {...others}
@@ -61,7 +62,7 @@ const FieldGroup = (props: FieldGroupProps) => (
   />
 )
 
-const fieldVariants = cva("group/field gap-2 data-[invalid=true]:text-destructive flex w-full", {
+const fieldVariants = cva("group/field gap-1.5 data-[invalid=true]:text-destructive flex w-full", {
   variants: {
     orientation: {
       vertical:
@@ -115,7 +116,7 @@ const FieldLabel = (props: FieldLabelProps) => (
     data-slot="field-label"
     {...props}
     class={cn(
-      "group/field-label peer/field-label gap-2 leading-snug group-data-[disabled=true]/field:opacity-50 has-data-checked:border-primary/30 has-data-checked:bg-primary/5 has-[>[data-slot=field]]:rounded-lg has-[>[data-slot=field]]:border has-[>[data-slot=field]]:not-has-[:disabled,[data-disabled]]:hover:bg-muted/50 *:data-[slot=field]:p-2.5 dark:has-data-checked:border-primary/20 dark:has-data-checked:bg-primary/10 flex w-fit leading-snug",
+      "group/field-label peer/field-label gap-2 leading-snug group-data-[disabled=true]/field:opacity-50 has-data-checked:border-primary/30 has-data-checked:bg-primary/5 has-[>[data-slot=field]]:rounded-lg has-[>[data-slot=field]]:border has-[>[data-slot=field]]:not-has-[:disabled,[data-disabled]]:hover:bg-muted/50 *:data-[slot=field]:p-3 dark:has-data-checked:border-primary/20 dark:has-data-checked:bg-primary/10 flex w-fit leading-snug",
       "has-[>[data-slot=field]]:w-full has-[>[data-slot=field]]:flex-col",
       props.class,
     )}
@@ -131,7 +132,7 @@ const FieldTitle = (props: FieldTitleProps) => (
     data-slot="field-label"
     {...props}
     class={cn(
-      "gap-2 text-data leading-snug font-medium group-data-[disabled=true]/field:opacity-50 flex w-fit items-center leading-snug",
+      "gap-2 text-prose leading-snug font-medium group-data-[disabled=true]/field:opacity-50 flex w-fit items-center leading-snug",
       props.class,
     )}
   />

@@ -22,8 +22,10 @@ import { BackLink } from "~/components/ui/back-link"
 import { Button } from "~/components/ui/button"
 import { FormField } from "~/components/ui/form-field"
 import { LoadError } from "~/components/ui/load-error"
+import { PageHeader } from "~/components/ui/page"
 
-/** The form that starts a scan of a site. */
+/** The form that starts a scan of a site, in the narrow column a form
+ *  takes. */
 export function NewScanPage() {
   const params = useParams<{ id: string }>()
   const siteId = () => Number(params.id)
@@ -32,36 +34,40 @@ export function NewScanPage() {
     queryFn: ({ queryKey }) => getSite(queryKey[1]),
   }))
   return (
-    <Switch>
-      <Match when={site.isPending}>
-        <div role="status" aria-label="Loading the site" class="flex flex-col gap-6">
-          <Skeleton class="h-5 w-24" />
-          <Skeleton class="h-8 w-48" />
-          <Card class="max-w-2xl gap-5 px-4">
-            <Skeleton class="h-20 w-full" />
-            <Skeleton class="h-24 w-full" />
-          </Card>
-        </div>
-      </Match>
-      <Match when={site.isLoadingError}>
-        <BackLink href="/">Sites</BackLink>
-        <h1 class="text-display font-semibold">Start a scan</h1>
-        <LoadError title="Site could not be loaded" query={site} />
-      </Match>
-      {/* A failed background refetch keeps the site the query holds, so the
-          form, and what the owner typed in it, stays. */}
-      <Match when={site.isSuccess || site.isRefetchError}>
-        <BackLink href={`/sites/${site.data.id}`}>{site.data.name}</BackLink>
-        <div class="flex flex-col gap-1">
-          <h1 class="text-display font-semibold">Start a scan</h1>
-          <p class="max-w-prose text-muted-foreground">
-            The scan reaches only{" "}
-            <span class="font-mono wrap-anywhere">{site.data.hosts.join(", ")}</span>.
-          </p>
-        </div>
-        <ScanForm site={site.data} />
-      </Match>
-    </Switch>
+    <div class="mx-auto flex w-full max-w-3xl flex-col gap-6">
+      <Switch>
+        <Match when={site.isPending}>
+          <div role="status" aria-label="Loading the site" class="flex flex-col gap-6">
+            <Skeleton class="h-5 w-24" />
+            <Skeleton class="h-6 w-48" />
+            <Card class="gap-5 px-6">
+              <Skeleton class="h-20 w-full" />
+              <Skeleton class="h-24 w-full" />
+            </Card>
+          </div>
+        </Match>
+        <Match when={site.isLoadingError}>
+          <BackLink href="/">Sites</BackLink>
+          <PageHeader title="Start a scan" />
+          <LoadError title="Site could not be loaded" query={site} />
+        </Match>
+        {/* A failed background refetch keeps the site the query holds, so the
+            form, and what the owner typed in it, stays. */}
+        <Match when={site.isSuccess || site.isRefetchError}>
+          <BackLink href={`/sites/${site.data.id}`}>{site.data.name}</BackLink>
+          <PageHeader
+            title="Start a scan"
+            description={
+              <>
+                The scan reaches only{" "}
+                <span class="font-mono wrap-anywhere">{site.data.hosts.join(", ")}</span>.
+              </>
+            }
+          />
+          <ScanForm site={site.data} />
+        </Match>
+      </Switch>
+    </div>
   )
 }
 
@@ -150,11 +156,11 @@ function ScanForm(props: { site: Site }) {
   }
 
   return (
-    <Card class="max-w-2xl">
+    <Card>
       <CardContent>
         <form class="flex flex-col gap-5" onSubmit={submit} novalidate>
           <div class="flex flex-col gap-2">
-            <span id={levelId} class="text-data font-medium">
+            <span id={levelId} class="font-medium text-secondary-foreground">
               Level
             </span>
             <RadioGroup
@@ -183,7 +189,7 @@ function ScanForm(props: { site: Site }) {
                 records such as accounts or orders.
               </AlertDescription>
             </Alert>
-            <Field orientation="horizontal">
+            <Field orientation="horizontal" class="pointer-coarse:min-h-11">
               <Checkbox
                 id={agreedId}
                 checked={agreed()}

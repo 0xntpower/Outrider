@@ -2,9 +2,12 @@ import type { ComponentProps } from "@solidjs/web"
 
 import { cn } from "~/lib/utils"
 
-// Outrider edits to the generated part (HRW 2.4): focus is the one global
-// outline (HRW 8.1), so the part's own focus ring and outline-none are gone,
-// and text sizes are the type steps (HRW 3.5).
+// Outrider edits to the generated part (HRW 2.4): the Voltz dashboard's
+// field, its edge the --boundary step, which holds 3:1 against the card, the
+// page and the muted fill (HRW 8.4), on the card's fill, and a one-step lift
+// to the muted fill while focused. Focus is the one global outline (HRW 8.1),
+// so the part's own focus ring and outline-none are gone, and an invalid
+// field recolours its edge alone. Text sizes are the type steps (HRW 3.5).
 
 type InputProps = ComponentProps<"input">
 
@@ -13,7 +16,7 @@ const Input = (props: InputProps) => (
     data-slot="input"
     {...props}
     class={cn(
-      "h-8 rounded-lg border border-input bg-transparent px-2.5 py-1 text-prose transition-colors file:h-6 file:text-data file:font-medium disabled:bg-input/50 aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20 md:text-data dark:bg-input/30 dark:disabled:bg-input/80 dark:aria-invalid:border-destructive/50 dark:aria-invalid:ring-destructive/40 w-full min-w-0 file:inline-flex file:border-0 file:bg-transparent file:text-foreground placeholder:text-muted-foreground disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50",
+      "w-full min-w-0 rounded-lg border border-boundary bg-card px-3 py-2 text-prose leading-5 text-foreground transition-colors file:h-6 file:text-data file:font-medium placeholder:text-muted-foreground focus:bg-muted aria-invalid:border-destructive file:inline-flex file:border-0 file:bg-transparent file:text-foreground disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50",
       props.class,
     )}
   />

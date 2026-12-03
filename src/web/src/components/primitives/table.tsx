@@ -2,18 +2,23 @@ import type { ComponentProps } from "@solidjs/web"
 
 import { cn } from "~/lib/utils"
 
-// Outrider edits to the generated part (HRW 2.4): text sizes are the type
-// steps, with table heads in mini muted (HRW 3.5, 5.5). A cell no longer
-// defaults to nowrap, since only short columns may be (HRW 5.4), so a page
-// sets it per column. Below md the table stacks into label and value rows
-// (HRW 5.3): the header row is hidden, each row becomes a one-column grid,
-// which a page may widen with max-md:grid-cols-2 for short values, and each
-// cell shows its data-label above its value in the sans face.
+// Outrider edits to the generated part (HRW 2.4): it is the Voltz dashboard's
+// table. Heads are the mini step in the muted foreground on the page's
+// ground, cells the data step, both padded 12px across, 20px from xl, with a
+// --border rule under the head and between rows (HRW 3.5, 5.5). The head's
+// outer corners take the card radius, so a table in a card needs no clip
+// (HRW 8.1). A cell no longer defaults to nowrap, since only short columns
+// may be (HRW 5.4), so a page sets it per column. Below md each row is a
+// card of its own (HRW 5.3): the head row is hidden, each row is a one-column
+// grid, which a page may widen with max-md:grid-cols-2 for short values, and
+// each cell shows its data-label above its value in the sans face. A table
+// that sits in a card at md and up hands the rows the surface with
+// max-md:contents on that card.
 
 type TableProps = ComponentProps<"table">
 
 const Table = (props: TableProps) => (
-  <div class="relative w-full overflow-x-auto" data-slot="table-container">
+  <div class="relative w-full md:overflow-x-auto" data-slot="table-container">
     <table
       data-slot="table"
       {...props}
@@ -34,7 +39,10 @@ const TableBody = (props: ComponentProps<"tbody">) => (
   <tbody
     data-slot="table-body"
     {...props}
-    class={cn("[&_tr:last-child]:border-0 max-md:block", props.class)}
+    class={cn(
+      "md:[&_tr:last-child]:border-b-0 max-md:flex max-md:flex-col max-md:gap-2.5",
+      props.class,
+    )}
   />
 )
 
@@ -51,7 +59,7 @@ const TableRow = (props: ComponentProps<"tr">) => (
     data-slot="table-row"
     {...props}
     class={cn(
-      "border-b transition-colors hover:bg-muted/50 data-[state=selected]:bg-muted max-md:grid max-md:gap-x-4 max-md:py-2",
+      "md:border-b data-[state=selected]:bg-muted max-md:grid max-md:gap-x-4 max-md:gap-y-3 max-md:rounded-card max-md:border max-md:bg-card max-md:p-4 max-md:shadow-xs",
       props.class,
     )}
   />
@@ -62,7 +70,7 @@ const TableHead = (props: ComponentProps<"th">) => (
     data-slot="table-head"
     {...props}
     class={cn(
-      "h-10 px-2 text-left align-middle text-mini font-medium whitespace-nowrap text-muted-foreground [&:has([role=checkbox])]:pr-0",
+      "bg-background px-3 py-3 text-left align-middle text-mini font-medium whitespace-nowrap text-muted-foreground first:rounded-tl-card last:rounded-tr-card xl:px-5 [&:has([role=checkbox])]:pr-0",
       props.class,
     )}
   />
@@ -73,7 +81,7 @@ const TableCell = (props: ComponentProps<"td">) => (
     data-slot="table-cell"
     {...props}
     class={cn(
-      "p-2 align-middle [&:has([role=checkbox])]:pr-0 max-md:flex max-md:flex-col max-md:items-start max-md:gap-0.5 max-md:py-1 max-md:before:font-sans max-md:before:text-mini max-md:before:font-medium max-md:before:text-muted-foreground max-md:before:content-[attr(data-label)]",
+      "px-3 py-3.5 align-middle xl:px-5 xl:py-4 [&:has([role=checkbox])]:pr-0 max-md:flex max-md:flex-col max-md:items-start max-md:gap-0.5 max-md:p-0 max-md:before:font-sans max-md:before:text-mini max-md:before:font-medium max-md:before:text-muted-foreground max-md:before:content-[attr(data-label)]",
       props.class,
     )}
   />

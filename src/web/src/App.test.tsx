@@ -4,7 +4,7 @@ import { expect, test, vi } from "vitest"
 import { json, pending, stubApi } from "~/test/api"
 import { App } from "./App"
 
-test("the header shows the running version", async () => {
+test("the rail shows the running version", async () => {
   stubApi({
     "GET /healthz": json({ status: "ok", version: "0.1.0" }),
     "GET /api/v1/sites": pending,
@@ -22,7 +22,7 @@ test("choosing Dark sets the dark class and remembers it", async () => {
   expect(localStorage.getItem("outrider.theme")).toBe("dark")
 })
 
-test("a failed health check says so in the header and retries on request", async () => {
+test("a failed health check says so in the rail and retries on request", async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true })
   stubApi({
     "GET /healthz": json({ error: "starting" }, 503),
