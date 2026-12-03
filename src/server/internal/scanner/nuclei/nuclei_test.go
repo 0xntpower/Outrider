@@ -91,6 +91,10 @@ func commonArgs(work string) map[string]string {
 		"-p":  proxy,
 		"-rl": "20",
 		"-c":  "4",
+		// One host and one payload at a time for each template, so no more
+		// than -c requests are in flight.
+		"-bs": "1",
+		"-pc": "1",
 		"-o":  filepath.Join(work, "results.jsonl"),
 		"-si": "5",
 	}
