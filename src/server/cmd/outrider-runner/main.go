@@ -32,6 +32,7 @@ import (
 	"outrider/internal/platform/buildinfo"
 	"outrider/internal/platform/logging"
 	"outrider/internal/scanner/job"
+	"outrider/internal/scanner/nuclei"
 	"outrider/internal/scanner/runner"
 	"outrider/internal/scanner/testssl"
 )
@@ -51,6 +52,7 @@ const (
 
 // adapters maps each OUTRIDER_SCANNER value to its adapter's constructor.
 var adapters = map[string]func() runner.Adapter{
+	nuclei.Name:  func() runner.Adapter { return nuclei.New() },
 	testssl.Name: func() runner.Adapter { return testssl.New() },
 }
 

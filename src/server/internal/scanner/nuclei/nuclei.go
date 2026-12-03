@@ -1,0 +1,380 @@
+// Package nuclei is the runner's adapter for nuclei, which runs the HTTP
+// templates of the nuclei-templates release baked into its image against the
+// URLs a job names.
+//
+// A job runs nuclei once over every start URL. Every request goes through
+// egress, which also resolves the hosts' names, since the scan network
+// resolves none. nuclei never fetches templates or checks for updates. Its
+// findings land in a JSONL file in the work directory as it finds them, so a
+// run that is stopped still leaves what it found.
+//
+// A Safe job leaves out the intrusive, dos and fuzz templates and every
+// out-of-band check. An Attack job runs the intrusive templates and the
+// out-of-band checks, which reach nuclei's interactsh servers through egress,
+// since egress admits them for an attack scan alone.
+package nuclei
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"outrider/internal/finding"
+	"outrider/internal/scanner/job"
+)
+
+// Name is the scanner's name: OUTRIDER_SCANNER's value in its image, and the
+// Scanner of its findings.
+const Name = "nuclei"
+
+const (
+	// tool is nuclei's command, on the image's PATH.
+	tool = "nuclei"
+	// templatesDir holds the templates the image bakes in, the only ones a
+	// run loads.
+	templatesDir = "/templates"
+	// targetsFile, in the work directory, lists the job's URLs, one per line,
+	// as nuclei's -l reads them.
+	targetsFile = "targets.txt"
+	// resultsFile, in the work directory, is where nuclei writes each finding
+	// as a line of JSON.
+	resultsFile = "results.jsonl"
+	// statsInterval is how often, in seconds, nuclei prints its statistics,
+	// which Progress reads.
+	statsInterval = "5"
+	// versionWait bounds the wait for nuclei's output once its context has
+	// killed it.
+	versionWait = time.Second
+	// maxResultsSize bounds the results file. Its findings quote the
+	// templates, and a larger file is an error, never a truncated read.
+	maxResultsSize = 64 << 20
+)
+
+// excludedTags are the template tags each level leaves out. Neither level
+// runs the fuzz templates, which nuclei itself leaves out unless asked: they
+// walk wordlists, one of them of 100,000 WordPress plugin paths, which no
+// scan's deadline fits.
+var excludedTags = map[job.Level]string{
+	job.Safe:   "intrusive,dos,fuzz",
+	job.Attack: "dos,fuzz",
+}
+
+// severities maps nuclei's severities onto finding's. A template of unknown
+// severity, or none, is information.
+var severities = map[string]finding.Severity{
+	"critical": finding.Critical,
+	"high":     finding.High,
+	"medium":   finding.Medium,
+	"low":      finding.Low,
+	"info":     finding.Info,
+	"unknown":  finding.Info,
+	"":         finding.Info,
+}
+
+// versionLine is the line of nuclei's -version output that names its version.
+var versionLine = regexp.MustCompile(`Nuclei Engine Version: v?(\S+)`)
+
+// Adapter runs nuclei for the runner. It holds no state, so it is safe for
+// concurrent use.
+type Adapter struct{}
+
+// New returns the nuclei adapter.
+func New() Adapter {
+	return Adapter{}
+}
+
+// Command writes the job's URLs to the work directory and returns the nuclei
+// run that scans them through the job's proxy, with the job's session on
+// every request.
+func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, error) {
+	tags, ok := excludedTags[j.Level]
+	if !ok {
+		return nil, fmt.Errorf("the job's level %v is not one nuclei runs", j.Level)
+	}
+	proxy, err := proxyURL(j.Proxy)
+	if err != nil {
+		return nil, err
+	}
+	if j.Rate.RequestsPerSecond < 1 || j.Rate.Concurrency < 1 {
+		return nil, fmt.Errorf("the job's rate of %d requests a second at a concurrency of %d is not positive",
+			j.Rate.RequestsPerSecond, j.Rate.Concurrency)
+	}
+	session, err := sessionArgs(j.Headers)
+	if err != nil {
+		return nil, err
+	}
+	targets, err := targetLines(j.URLs)
+	if err != nil {
+		return nil, err
+	}
+	list := filepath.Join(work, targetsFile)
+	if err := os.WriteFile(list, []byte(targets), 0o600); err != nil {
+		return nil, fmt.Errorf("write the targets: %w", err)
+	}
+	args := []string{
+		"-l", list,
+		// The baked-in templates alone, and of those the HTTP ones.
+		"-t", templatesDir,
+		"-pt", "http",
+		"-etags", tags,
+		// Every request goes through egress, interactsh's included.
+		"-p", proxy,
+		"-pi",
+		"-rl", strconv.Itoa(j.Rate.RequestsPerSecond),
+		"-c", strconv.Itoa(j.Rate.Concurrency),
+		// Each finding as a line of JSON, without the requests and responses
+		// that carry the session.
+		"-j",
+		"-o", filepath.Join(work, resultsFile),
+		"-or",
+		// Statistics as JSON for Progress, no update check, which would also
+		// fetch templates, and no colour.
+		"-sj",
+		"-si", statsInterval,
+		"-duc",
+		"-nc",
+	}
+	if j.Level == job.Safe {
+		args = append(args, "-ni")
+	}
+	// The arguments are this adapter's own flags and the job's values,
+	// checked above, each an argument of its own with no shell between.
+	cmd := exec.Command(tool, append(args, session...)...) //nolint:gosec,noctx // gosec G204: see above. noctx: the runner owns the process and stops it itself, ctx bounds only this preparation
+	cmd.Dir = work
+	return cmd, nil
+}
+
+// proxyURL returns proxy, which must be http://host:port, as nuclei's -p
+// takes it.
+func proxyURL(proxy string) (string, error) {
+	u, err := url.Parse(proxy)
+	if err != nil {
+		return "", fmt.Errorf("the proxy: %w", err)
+	}
+	if u.Scheme != "http" || u.Hostname() == "" || u.Port() == "" || strings.Contains(u.Host, ",") {
+		return "", fmt.Errorf("the proxy %q is not http://host:port", proxy)
+	}
+	return "http://" + u.Host, nil
+}
+
+// targetLines returns the job's URLs as nuclei's -l reads them, one per line.
+// Each must be an http or https URL with a host.
+func targetLines(urls []string) (string, error) {
+	if len(urls) == 0 {
+		return "", errors.New("the job names no URL")
+	}
+	var b strings.Builder
+	for _, raw := range urls {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return "", fmt.Errorf("start URL: %w", err)
+		}
+		if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			return "", fmt.Errorf("start URL %q is not an http or https URL with a host", raw)
+		}
+		b.WriteString(u.String())
+		b.WriteByte('\n')
+	}
+	return b.String(), nil
+}
+
+// sessionArgs returns one -H per session header, and a -rd that has nuclei
+// redact them from the curl command it puts in each finding. nuclei keeps one
+// header of each name and cuts a header at its first #, and its -rd reads
+// quotes as its own, so a session it would change is an error. The error
+// names the header by position alone, since its value is a credential.
+func sessionArgs(h job.Headers) ([]string, error) {
+	if len(h) == 0 {
+		return nil, nil
+	}
+	args := make([]string, 0, 2*len(h)+2)
+	names := make([]string, 0, len(h))
+	seen := make(map[string]bool, len(h))
+	for i, hd := range h {
+		lower := strings.ToLower(hd.Name)
+		switch {
+		case strings.ContainsAny(hd.Name, "#'`"):
+			return nil, fmt.Errorf("session header %d: nuclei cannot send a name that holds #, ' or `", i+1)
+		case strings.Contains(hd.Value, "#"):
+			return nil, fmt.Errorf("session header %d: nuclei cuts a value at its first #", i+1)
+		case seen[lower]:
+			return nil, fmt.Errorf("session header %d: nuclei sends one header of each name, and an earlier header has this one", i+1)
+		}
+		seen[lower] = true
+		names = append(names, hd.Name)
+		args = append(args, "-H", hd.Name+": "+hd.Value)
+	}
+	return append(args, "-rd", strings.Join(names, ",")), nil
+}
+
+// stats is the part of nuclei's statistics line that Progress reads. nuclei
+// prints every number as a string.
+type stats struct {
+	Percent string `json:"percent"`
+	Total   string `json:"total"`
+}
+
+// Progress returns how far nuclei is through its requests, from the
+// statistics line it prints every few seconds, as the job's phase.
+func (Adapter) Progress(line string) string {
+	if !strings.HasPrefix(line, "{") {
+		return ""
+	}
+	var s stats
+	if err := json.Unmarshal([]byte(line), &s); err != nil {
+		return ""
+	}
+	percent, perr := strconv.Atoi(s.Percent)
+	total, terr := strconv.Atoi(s.Total)
+	if perr != nil || terr != nil {
+		return ""
+	}
+	return strconv.Itoa(percent) + "% of " + strconv.Itoa(total) + " requests"
+}
+
+// ExitOK reports whether code is the one nuclei ends a finished run with.
+// nuclei exits 1 on every error that stops it.
+func (Adapter) ExitOK(code int) bool {
+	return code == 0
+}
+
+// result is the part of one line of nuclei's JSONL output that a finding
+// takes. The request, the response and the curl command, which carry the
+// session, are never read.
+type result struct {
+	TemplateID  string `json:"template-id"`
+	Info        info   `json:"info"`
+	MatcherName string `json:"matcher-name"`
+	MatchedAt   string `json:"matched-at"`
+}
+
+// info is the template's own description of what it finds.
+type info struct {
+	Name           string         `json:"name"`
+	Description    string         `json:"description"`
+	Remediation    string         `json:"remediation"`
+	Reference      []string       `json:"reference"`
+	Severity       string         `json:"severity"`
+	Classification classification `json:"classification"`
+}
+
+type classification struct {
+	CWEID []string `json:"cwe-id"`
+}
+
+// Findings reads the findings nuclei left in work, one per line of its
+// results. A missing file is a run that found nothing. It returns the findings
+// of every line it read, with an error for each malformed line, and for a file
+// that ends early, as a run that was killed may leave it.
+func (Adapter) Findings(_ context.Context, _ job.Job, work string) ([]finding.Finding, error) {
+	f, err := os.Open(filepath.Join(work, resultsFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open the results: %w", err)
+	}
+	defer f.Close()
+	stat, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat the results: %w", err)
+	}
+	if stat.Size() > maxResultsSize {
+		return nil, fmt.Errorf("%s is larger than %d bytes", resultsFile, maxResultsSize)
+	}
+	var (
+		found []finding.Finding
+		errs  []error
+	)
+	dec := json.NewDecoder(f)
+	for line := 1; ; line++ {
+		var r result
+		err := dec.Decode(&r)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s ends early: %w", resultsFile, err))
+			break
+		}
+		fd, err := r.finding()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s, result %d: %w", resultsFile, line, err))
+			continue
+		}
+		found = append(found, fd)
+	}
+	return found, errors.Join(errs...)
+}
+
+// finding returns r as a finding on the host of the URL it matched at.
+func (r result) finding() (finding.Finding, error) {
+	if r.TemplateID == "" {
+		return finding.Finding{}, errors.New("the result names no template")
+	}
+	severity, ok := severities[r.Info.Severity]
+	if !ok {
+		return finding.Finding{}, fmt.Errorf("template %s has the unknown severity %q", r.TemplateID, r.Info.Severity)
+	}
+	u, err := url.Parse(r.MatchedAt)
+	if err != nil || u.Hostname() == "" {
+		return finding.Finding{}, fmt.Errorf("template %s matched at %q, which is not a URL with a host", r.TemplateID, r.MatchedAt)
+	}
+	return finding.Finding{
+		Scanner:     Name,
+		RuleID:      r.TemplateID,
+		Host:        finding.NormalizeHost(u.Hostname()),
+		Title:       r.Info.Name,
+		Severity:    severity,
+		CWE:         firstCWE(r.Info.Classification.CWEID),
+		Description: strings.TrimSpace(r.Info.Description),
+		Solution:    strings.TrimSpace(r.Info.Remediation),
+		References:  r.Info.Reference,
+		Locations:   []finding.Location{{URL: r.MatchedAt, Evidence: r.MatcherName}},
+	}, nil
+}
+
+// firstCWE returns the number of the first of ids that reads cwe-<number>,
+// or 0 for none. Templates also name NVD's placeholders, such as
+// nvd-cwe-other, which are no CWE.
+func firstCWE(ids []string) int {
+	for _, id := range ids {
+		num, ok := strings.CutPrefix(strings.ToLower(id), "cwe-")
+		if n, err := strconv.Atoi(num); ok && err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+// Version returns nuclei's version, from what its -version prints.
+func (Adapter) Version(ctx context.Context) (string, error) {
+	cmd := exec.CommandContext(ctx, tool, "-version")
+	cmd.WaitDelay = versionWait
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("run %s -version: %w", tool, err)
+	}
+	m := versionLine.FindSubmatch(out)
+	if m == nil {
+		return "", errors.New(tool + " -version printed no version")
+	}
+	return string(m[1]), nil
+}
+
+// Check reports whether nuclei runs, by asking it for its version.
+func (a Adapter) Check(ctx context.Context) error {
+	_, err := a.Version(ctx)
+	return err
+}

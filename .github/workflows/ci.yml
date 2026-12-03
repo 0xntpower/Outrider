@@ -102,4 +102,5 @@ jobs:
           version="$(cat VERSION)"
           untag "ghcr.io/0xntpower/outrider:$version"
           untag "ghcr.io/0xntpower/outrider-egress:$version"
+          untag "ghcr.io/0xntpower/outrider-nuclei:$version"
           untag "ghcr.io/0xntpower/outrider-testssl:$version"

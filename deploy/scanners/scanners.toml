@@ -28,6 +28,20 @@
 # its entry here. `make.py scanners test <name>` runs the scanner's contract
 # tests, against deploy/scanners/<name>/expect.toml.
 
+# nuclei's images are on Docker Hub, tagged by release. The templates are the
+# newest nuclei-templates release when nuclei moves, and templates_sha256 is
+# the SHA-256 of GitHub's source archive of that tag, which matches the
+# checksums file the release publishes.
+[[scanner]]
+name = "nuclei"
+image = "projectdiscovery/nuclei:v3.11.1"
+releases = "github:projectdiscovery/nuclei"
+channel = "stable"
+version = "3.11.1"
+digest = "sha256:582d5546902e67052097cb2d07296c642d50a1afc5e44623cb038845df9a32eb"
+templates_version = "v10.5.3"
+templates_sha256 = "6a4b0670b52c5186391ed41bbe26de5f14a682aa7dc37aa9bec6e896accf2be5"
+
 # testssl.sh tags its images by release line alone. 3.2, the stable line, is
 # rebuilt from its branch, which takes bug fixes between releases, so the
 # digest pins one build of the line, the one that reports this version. GHCR
