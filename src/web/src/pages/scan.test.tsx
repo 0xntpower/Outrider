@@ -234,6 +234,37 @@ test("the scan page polls every 2 s while the scan is queued or running, and sto
   expect(reads()).toBe(4)
 })
 
+test("a poll that fails says so above the scan it last loaded, and Retry loads it again", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  let scan: Handler = json(running)
+  stubApi({
+    "GET /api/v1/scans/9": (init) => scan(init),
+    "GET /api/v1/sites/1": json(example),
+  })
+  history.pushState(null, "", "/scans/9")
+  render(() => <App />)
+  const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+  await screen.findByRole("row", { name: /zap/ })
+  scan = json({ error: "internal error", fields: {} }, 500)
+  // The poll, then the query's three retries.
+  await vi.advanceTimersByTimeAsync(2000 + 8000)
+  expect(await screen.findByText("Scan could not be refreshed")).toBeInTheDocument()
+  expect(
+    screen.getByText("Outrider failed on this request. Check its log for the cause, then retry."),
+  ).toBeInTheDocument()
+  expect(
+    within(screen.getByRole("row", { name: /zap/ })).getByText("spidering"),
+  ).toBeInTheDocument()
+  scan = json(completed)
+  await user.click(screen.getByRole("button", { name: "Retry" }))
+  await waitFor(() =>
+    expect(screen.queryByText("Scan could not be refreshed")).not.toBeInTheDocument(),
+  )
+  expect(
+    within(screen.getByRole("row", { name: /zap/ })).getByText("Completed"),
+  ).toBeInTheDocument()
+})
+
 test("the export button links to the scan's export", async () => {
   openScan({})
   expect(await screen.findByRole("link", { name: "Export report" })).toHaveAttribute(
@@ -270,6 +301,13 @@ test("a confirmed cancel goes out as JSON with no body, and the page says the sc
   await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
   expect(await screen.findByText("Cancel requested")).toBeInTheDocument()
   expect(screen.getByText("The scan ends once its scanners have stopped.")).toBeInTheDocument()
+  // A second cancel would do nothing, so its trigger is gone, and focus
+  // goes to what the first one did.
+  expect(screen.queryByRole("button", { name: "Cancel scan" })).not.toBeInTheDocument()
+  const notice = screen
+    .getAllByRole("alert")
+    .find((alert) => within(alert).queryByText("Cancel requested") !== null)
+  await waitFor(() => expect(notice).toHaveFocus())
   const cancel = writes(requests)
   expect(cancel.map((r) => `${r.method} ${r.path}`)).toEqual(["POST /api/v1/scans/9/cancel"])
   // The server's request guard refuses a write that is not marked as JSON,

@@ -162,7 +162,9 @@ function SiteForm(props: { site?: Site }) {
                 {...control}
                 name="urls"
                 rows={6}
-                spellcheck={false}
+                // The enumerated value: in Solid, false removes the attribute,
+                // which leaves spellcheck on.
+                spellcheck="false"
                 autocomplete="off"
                 class="font-mono"
                 defaultValue={untrack(() => props.site?.urls.join("\n") ?? "")}

@@ -45,6 +45,24 @@ function openNewScan(routes: Record<string, Handler>): SentRequest[] {
 const starts = (requests: SentRequest[]) =>
   requests.filter((r) => r.method === "POST" && r.path === "/api/v1/sites/1/scans")
 
+/** The QueryClient the app mounted, which mount, a spy on its prototype's
+ *  mount, saw. */
+function mountedClient(mount: { mock: { contexts: unknown[] } }): QueryClient {
+  const client = mount.mock.contexts[0]
+  if (!(client instanceof QueryClient)) throw new Error("no QueryClient was mounted")
+  return client
+}
+
+/** Everything the query client's two caches hold, as text. */
+function cached(client: QueryClient): string {
+  const queries = client.getQueryCache().getAll()
+  const mutations = client.getMutationCache().getAll()
+  return JSON.stringify([
+    queries.map((q) => [q.queryKey, q.state.data]),
+    mutations.map((m) => [m.options.mutationKey, m.state]),
+  ])
+}
+
 test("a new scan is Safe unless Attack is chosen, and opens the scan page", async () => {
   const requests = openNewScan({ "POST /api/v1/sites/1/scans": json(started, 201) })
   const user = userEvent.setup()
@@ -182,15 +200,20 @@ test("a session never leaves the form for the address, storage or the query clie
   expect(localStorage.length).toBe(0)
   expect(sessionStorage.length).toBe(0)
   expect(document.body.textContent).not.toContain("secretvalue")
-  const client = mount.mock.contexts[0]
-  if (!(client instanceof QueryClient)) throw new Error("no QueryClient was mounted")
-  const queries = client.getQueryCache().getAll()
-  expect(JSON.stringify(queries.map((q) => [q.queryKey, q.state.data]))).not.toContain(
-    "secretvalue",
-  )
-  // The start's mutation, which holds the session as its variables, leaves
-  // the cache once the scan has started.
-  await waitFor(() => expect(client.getMutationCache().getAll()).toEqual([]))
+  expect(cached(mountedClient(mount))).not.toContain("secretvalue")
+})
+
+test("a refused session is in neither cache while the form shows the refusal", async () => {
+  const mount = vi.spyOn(QueryClient.prototype, "mount")
+  const refusal =
+    "A scan with a session runs over HTTPS only, and the site has plain HTTP URLs: http://example.com/. Change them to https, or start the scan without a session."
+  openNewScan({ "POST /api/v1/sites/1/scans": json({ error: refusal, fields: {} }, 400) })
+  const user = userEvent.setup()
+  const session = await screen.findByRole("textbox", { name: "Session (optional)" })
+  await user.type(session, "Cookie: secretvalue")
+  await user.click(screen.getByRole("button", { name: "Start scan" }))
+  expect(await screen.findByText(refusal)).toBeInTheDocument()
+  expect(cached(mountedClient(mount))).not.toContain("secretvalue")
 })
 
 test("a refused session shows the server's message and keeps what was typed", async () => {
@@ -222,6 +245,28 @@ test("a session line without a colon is named by its number, never quoted, and n
   expect(session).toBeInvalid()
   expect(session).not.toHaveAccessibleDescription(expect.stringContaining("notaheader"))
   expect(starts(requests)).toEqual([])
+})
+
+test("a session line without a colon replaces an earlier refusal from the server", async () => {
+  const refusal =
+    "The session is not valid, header 1: the name is empty. Correct it, or start the scan without a session."
+  const requests = openNewScan({
+    "POST /api/v1/sites/1/scans": json({ error: refusal, fields: {} }, 400),
+  })
+  const user = userEvent.setup()
+  const session = await screen.findByRole("textbox", { name: "Session (optional)" })
+  await user.type(session, ": a=1")
+  await user.click(screen.getByRole("button", { name: "Start scan" }))
+  expect(await screen.findByText(refusal)).toBeInTheDocument()
+  await user.clear(session)
+  await user.type(session, "notaheader")
+  await user.click(screen.getByRole("button", { name: "Start scan" }))
+  await waitFor(() =>
+    expect(session).toHaveAccessibleDescription(expect.stringContaining("Header 1 has no colon")),
+  )
+  expect(screen.queryByText(refusal)).not.toBeInTheDocument()
+  expect(screen.queryByText("Scan not started")).not.toBeInTheDocument()
+  expect(starts(requests)).toHaveLength(1)
 })
 
 test("the new scan page goes back to its site", async () => {

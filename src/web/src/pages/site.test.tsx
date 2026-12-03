@@ -104,6 +104,33 @@ test("the site page shows a skeleton while its scans load", async () => {
   expect(await screen.findByRole("status", { name: "Loading scans" })).toBeInTheDocument()
 })
 
+test("a poll of the scans that fails says so above the scans it last loaded", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  let scans: Handler = json([running, completed])
+  stubApi({
+    "GET /api/v1/sites/1": json(example),
+    "GET /api/v1/sites/1/scans": (init) => scans(init),
+  })
+  history.pushState(null, "", "/sites/1")
+  render(() => <App />)
+  const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+  await screen.findByRole("row", { name: /Attack/ })
+  scans = json({ error: "internal error", fields: {} }, 500)
+  // The poll, then the query's three retries.
+  await vi.advanceTimersByTimeAsync(5000 + 8000)
+  expect(await screen.findByText("Scans could not be refreshed")).toBeInTheDocument()
+  expect(
+    screen.getByText("Outrider failed on this request. Check its log for the cause, then retry."),
+  ).toBeInTheDocument()
+  expect(screen.getByRole("row", { name: /Attack/ })).toBeInTheDocument()
+  scans = json([completed])
+  await user.click(screen.getByRole("button", { name: "Retry" }))
+  await waitFor(() =>
+    expect(screen.queryByText("Scans could not be refreshed")).not.toBeInTheDocument(),
+  )
+  expect(screen.queryByRole("row", { name: /Attack/ })).not.toBeInTheDocument()
+})
+
 test("a site that does not exist says so", async () => {
   openSite({ "GET /api/v1/sites/1": json({ error: "no such site", fields: {} }, 404) })
   const alert = await screen.findByRole("alert")

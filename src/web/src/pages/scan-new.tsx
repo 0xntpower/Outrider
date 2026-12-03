@@ -1,7 +1,7 @@
 import { useNavigate, useParams } from "@solidjs/router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/solid-query"
 import { createSignal, createUniqueId, Match, Show, Switch } from "solid-js"
-import { type ScanStart, type SessionHeader, startScan } from "~/api/scans"
+import { levelNames, type SessionHeader, startScan } from "~/api/scans"
 import { getSite, siteKey, siteScansKey } from "~/api/sites"
 import type { Level, Scan, Site } from "~/api/types"
 import { Alert, AlertDescription, AlertTitle } from "~/components/primitives/alert"
@@ -90,11 +90,11 @@ function parseSession(text: string): { headers: SessionHeader[] } | { error: str
  * attack scan, and the optional session.
  *
  * The session is a credential, so it lives only in its text area: never in a
- * signal, the query cache, the address or storage. The text area has no
- * name, so no form submission carries it, and nothing reads it but the
- * submit. Its mutation leaves the cache as soon as it settles, and once the
- * scan has started the field is cleared and the mutation reset, so nothing on
- * the page holds the session any more.
+ * signal, the query or mutation cache, the address or storage. The text area
+ * has no name, so no form submission carries it. The submit checks its lines,
+ * and the start's mutationFn reads it from the field to send it, so it is
+ * never the mutation's variables, which the mutation cache keeps. Once the
+ * scan has started the field is cleared.
  */
 function ScanForm(props: { site: Site }) {
   const queryClient = useQueryClient()
@@ -112,12 +112,20 @@ function ScanForm(props: { site: Site }) {
   }
   let sessionField: HTMLTextAreaElement | undefined
   const start = useMutation(() => ({
-    mutationFn: (request: { siteId: number; start: ScanStart }) =>
-      startScan(request.siteId, request.start),
-    // The variables hold the session, and the cache keeps a settled mutation
-    // for gcTime, 5 minutes by default.
-    gcTime: 0,
+    mutationFn: (request: { siteId: number; level: Level; confirmAttack: boolean }) => {
+      // The submit checked these lines a moment ago, so this throws only if
+      // the field changed since.
+      const session = parseSession(sessionField?.value ?? "")
+      if ("error" in session) throw new Error(session.error)
+      return startScan(request.siteId, {
+        level: request.level,
+        confirm_attack: request.confirmAttack,
+        headers: session.headers,
+      })
+    },
     onSuccess: async (scan: Scan) => {
+      if (sessionField !== undefined) sessionField.value = ""
+      navigate(`/scans/${scan.id}`)
       await queryClient.invalidateQueries({ queryKey: siteScansKey(scan.site_id), exact: true })
     },
   }))
@@ -126,29 +134,19 @@ function ScanForm(props: { site: Site }) {
     event.preventDefault()
     const session = parseSession(sessionField?.value ?? "")
     if ("error" in session) {
+      // A refusal from the server is about the text as it was sent.
+      start.reset()
       setSessionError(session.error)
       return
     }
     setSessionError(undefined)
-    start
-      .mutate({
-        siteId: props.site.id,
-        start: {
-          level: level(),
-          confirm_attack: level() === "attack" && agreed(),
-          headers: session.headers,
-        },
-      })
-      .then(
-        (scan) => {
-          if (sessionField !== undefined) sessionField.value = ""
-          start.reset()
-          navigate(`/scans/${scan.id}`)
-        },
-        // A refusal shows above the buttons, through start.error, and the
-        // session stays in its field for the owner to correct.
-        () => undefined,
-      )
+    // A refusal shows above the buttons, through start.error, and the session
+    // stays in its field for the owner to correct.
+    start.mutate({
+      siteId: props.site.id,
+      level: level(),
+      confirmAttack: level() === "attack" && agreed(),
+    })
   }
 
   return (
@@ -167,12 +165,12 @@ function ScanForm(props: { site: Site }) {
             >
               <LevelChoice
                 value="safe"
-                title="Safe"
+                title={levelNames.safe}
                 description="Crawling, passive checks, known CVEs, exposed files and the TLS setup. No attack payloads."
               />
               <LevelChoice
                 value="attack"
-                title="Attack"
+                title={levelNames.attack}
                 description="Everything in Safe, plus attack payloads such as injection and XSS."
               />
             </RadioGroup>
