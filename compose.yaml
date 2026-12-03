@@ -85,7 +85,7 @@ services:
     volumes:
       - "job-nuclei:/job"
     read_only: true
-    # HOME, where nuclei writes its config and cache on every start.
+    # HOME, where nuclei writes its flag config and cache on every start.
     tmpfs:
       - /tmp
     # The runner kills the tool's process group, and nothing else reaps the

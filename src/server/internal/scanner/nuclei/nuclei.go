@@ -110,9 +110,10 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 		return nil, fmt.Errorf("the job's rate of %d requests a second at a concurrency of %d is not positive",
 			j.Rate.RequestsPerSecond, j.Rate.Concurrency)
 	}
-	session, err := sessionArgs(j.Headers)
-	if err != nil {
-		return nil, err
+	// The runner reads job.json without checking its session, and nuclei
+	// would send one that this check refuses changed.
+	if err := job.ValidateHeaders(j.Headers); err != nil {
+		return nil, fmt.Errorf("the session: %w", err)
 	}
 	targets, err := targetLines(j.URLs)
 	if err != nil {
@@ -150,8 +151,15 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 	}
 	// The arguments are this adapter's own flags and the job's values,
 	// checked above, each an argument of its own with no shell between.
-	cmd := exec.Command(tool, append(args, session...)...) //nolint:gosec,noctx // gosec G204: see above. noctx: the runner owns the process and stops it itself, ctx bounds only this preparation
+	cmd := exec.Command(tool, append(args, sessionArgs(j.Headers)...)...) //nolint:gosec,noctx // gosec G204: see above. noctx: the runner owns the process and stops it itself, ctx bounds only this preparation
 	cmd.Dir = work
+	// nuclei prints each finding, curl command included, as well as writing
+	// it to the results. Its -rd stops at ', ", & or a line break, and its
+	// JSON escapes <, > and &, so a session value holding any of them would
+	// reach the runner's log in part. DISABLE_STDOUT keeps the findings to the
+	// results, which the runner removes with work/. Statistics and log lines
+	// go to stderr as before.
+	cmd.Env = append(os.Environ(), "DISABLE_STDOUT=true")
 	return cmd, nil
 }
 
@@ -190,32 +198,19 @@ func targetLines(urls []string) (string, error) {
 }
 
 // sessionArgs returns one -H per session header, and a -rd that has nuclei
-// redact them from the curl command it puts in each finding. nuclei keeps one
-// header of each name and cuts a header at its first #, and its -rd reads
-// quotes as its own, so a session it would change is an error. The error
-// names the header by position alone, since its value is a credential.
-func sessionArgs(h job.Headers) ([]string, error) {
+// redact them in the curl command, matched URL, request and response of each
+// finding it writes.
+func sessionArgs(h job.Headers) []string {
 	if len(h) == 0 {
-		return nil, nil
+		return nil
 	}
 	args := make([]string, 0, 2*len(h)+2)
 	names := make([]string, 0, len(h))
-	seen := make(map[string]bool, len(h))
-	for i, hd := range h {
-		lower := strings.ToLower(hd.Name)
-		switch {
-		case strings.ContainsAny(hd.Name, "#'`"):
-			return nil, fmt.Errorf("session header %d: nuclei cannot send a name that holds #, ' or `", i+1)
-		case strings.Contains(hd.Value, "#"):
-			return nil, fmt.Errorf("session header %d: nuclei cuts a value at its first #", i+1)
-		case seen[lower]:
-			return nil, fmt.Errorf("session header %d: nuclei sends one header of each name, and an earlier header has this one", i+1)
-		}
-		seen[lower] = true
+	for _, hd := range h {
 		names = append(names, hd.Name)
 		args = append(args, "-H", hd.Name+": "+hd.Value)
 	}
-	return append(args, "-rd", strings.Join(names, ",")), nil
+	return append(args, "-rd", strings.Join(names, ","))
 }
 
 // stats is the part of nuclei's statistics line that Progress reads. nuclei
@@ -331,17 +326,24 @@ func (r result) finding() (finding.Finding, error) {
 	if err != nil || u.Hostname() == "" {
 		return finding.Finding{}, fmt.Errorf("template %s matched at %q, which is not a URL with a host", r.TemplateID, r.MatchedAt)
 	}
+	// nuclei names a result by its template and, where the template has
+	// several, the matcher that fired, such as one of ten missing headers.
+	rule, title := r.TemplateID, r.Info.Name
+	if r.MatcherName != "" {
+		rule += ":" + r.MatcherName
+		title += ": " + r.MatcherName
+	}
 	return finding.Finding{
 		Scanner:     Name,
-		RuleID:      r.TemplateID,
+		RuleID:      rule,
 		Host:        finding.NormalizeHost(u.Hostname()),
-		Title:       r.Info.Name,
+		Title:       title,
 		Severity:    severity,
 		CWE:         firstCWE(r.Info.Classification.CWEID),
 		Description: strings.TrimSpace(r.Info.Description),
 		Solution:    strings.TrimSpace(r.Info.Remediation),
 		References:  r.Info.Reference,
-		Locations:   []finding.Location{{URL: r.MatchedAt, Evidence: r.MatcherName}},
+		Locations:   []finding.Location{{URL: r.MatchedAt}},
 	}, nil
 }
 

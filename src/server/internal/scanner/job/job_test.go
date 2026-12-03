@@ -150,7 +150,9 @@ func TestValidateHeadersRejectsInjection(t *testing.T) {
 		"cookie and bearer token": {{Name: "Cookie", Value: "a=b, c=d"}, {Name: "Authorization", Value: "Bearer x"}},
 		"ten headers":             ten,
 		"value of 8 KiB":          {{Name: "Cookie", Value: strings.Repeat("a", 8*1024)}},
-		"token punctuation":       {{Name: "X-Api_Key.v2!#$%&'*+^`|~", Value: "x"}},
+		"token punctuation":       {{Name: "X-Api_Key.v2!$%&*+^|~", Value: "x"}},
+		"quote and ampersand":     {{Name: "Cookie", Value: "a='x'&b=\"y\""}},
+		"names that differ":       {{Name: "Cookie", Value: "a=b"}, {Name: "X-Cookie", Value: "a=b"}},
 	}
 	for name, h := range accepted {
 		if err := job.ValidateHeaders(h); err != nil {
@@ -168,11 +170,19 @@ func TestValidateHeadersRejectsInjection(t *testing.T) {
 		{"space in name", job.Headers{{Name: "X Session", Value: "tok3n"}}, 1},
 		{"colon in name", job.Headers{good, {Name: "Authorization: Bearer tok3n", Value: ""}}, 2},
 		{"non-ASCII name", job.Headers{{Name: "X-Sessión", Value: "tok3n"}}, 1},
-		{"CR in value", job.Headers{good, good, {Name: "Cookie", Value: "tok3n\rX: y"}}, 3},
+		{"CR in value", job.Headers{good, {Name: "X-Two", Value: "b"}, {Name: "X-Three", Value: "tok3n\rX: y"}}, 3},
 		{"LF in value", job.Headers{{Name: "Cookie", Value: "tok3n\nSet-Cookie: y"}}, 1},
 		{"NUL in value", job.Headers{good, {Name: "Cookie", Value: "tok3n\x00"}}, 2},
 		{"more than 10 headers", eleven, 11},
 		{"value over 8 KiB", job.Headers{{Name: "Cookie", Value: "tok3n" + strings.Repeat("a", 8*1024)}}, 1},
+		// nuclei cuts a header at its first #, reads ' and ` in a name as
+		// quotes, and sends one header of each name.
+		{"# in value", job.Headers{good, {Name: "Cookie2", Value: "a=tok3n#frag"}}, 2},
+		{"# in name", job.Headers{{Name: "X-A#B", Value: "tok3n"}}, 1},
+		{"' in name", job.Headers{{Name: "X-A'B", Value: "tok3n"}}, 1},
+		{"` in name", job.Headers{good, {Name: "X-A`B", Value: "tok3n"}}, 2},
+		{"repeated name", job.Headers{good, {Name: "Cookie", Value: "tok3n"}}, 2},
+		{"repeated name in another case", job.Headers{good, {Name: "X-Token", Value: "x"}, {Name: "cookie", Value: "tok3n"}}, 3},
 	}
 	for _, c := range refused {
 		t.Run(c.name, func(t *testing.T) {

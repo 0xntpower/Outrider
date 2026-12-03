@@ -189,6 +189,12 @@ const (
 // most 10 headers. Each name must be an RFC 9110 token, and each value at most
 // 8 KiB of RFC 9110 field-value characters, which rules out CR, LF, NUL and
 // every other control character but tab, so no header can smuggle in another.
+//
+// It also refuses what a bundled scanner would send changed: nuclei cuts a
+// header at its first #, reads #, ' and ` in a name as a comment or a quote,
+// and sends one header of each name. So no value may hold #, no name #, ' or `,
+// and no name may repeat an earlier one in any case.
+//
 // The error names the 1-based position of the first bad header and never
 // holds a value, or a name that failed the check, since either may hold the
 // session.
@@ -196,10 +202,16 @@ func ValidateHeaders(h Headers) error {
 	if len(h) > maxHeaders {
 		return fmt.Errorf("header %d: at most %d headers are allowed", maxHeaders+1, maxHeaders)
 	}
+	seen := make(map[string]int, len(h))
 	for i, hd := range h {
 		if err := hd.validate(); err != nil {
 			return fmt.Errorf("header %d: %w", i+1, err)
 		}
+		name := strings.ToLower(hd.Name)
+		if first, ok := seen[name]; ok {
+			return fmt.Errorf("header %d: the name repeats header %d's, and a scanner sends one header of each name", i+1, first)
+		}
+		seen[name] = i + 1
 	}
 	return nil
 }
@@ -208,12 +220,14 @@ func (h Header) validate() error {
 	switch {
 	case h.Name == "":
 		return errors.New("the name is empty")
-	case !isToken(h.Name):
-		return errors.New("the name may hold only letters, digits and !#$%&'*+-.^_`|~")
+	case !isToken(h.Name) || strings.ContainsAny(h.Name, "#'`"):
+		return errors.New("the name may hold only letters, digits and !$%&*+-.^_|~")
 	case len(h.Value) > maxHeaderValue:
 		return fmt.Errorf("the value is longer than %d bytes", maxHeaderValue)
 	case !isFieldValue(h.Value):
 		return errors.New("the value holds CR, LF, NUL or another control character")
+	case strings.Contains(h.Value, "#"):
+		return errors.New("the value holds #, where nuclei would cut it")
 	}
 	return nil
 }
