@@ -73,6 +73,45 @@ services:
     labels:
       net.unraid.docker.icon: https://raw.githubusercontent.com/0xntpower/Outrider/main/assets/outrider-512.png
 
+  # testssl.sh, which tests the TLS setup of each HTTPS host a scan names.
+  # The runner idles until the server drops a job into its job volume, and
+  # reaches the site only through egress.
+  outrider-testssl:
+    image: ghcr.io/0xntpower/outrider-testssl:${OUTRIDER_VERSION:-latest}
+    container_name: outrider-testssl
+    restart: unless-stopped
+    networks:
+      - scan
+    volumes:
+      - "job-testssl:/job"
+    read_only: true
+    # testssl.sh keeps its temporary files here.
+    tmpfs:
+      - /tmp
+    # The runner kills the tool's process group, and nothing else reaps the
+    # children that outlive their parents.
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    # A run through the test target peaked under 40 MiB.
+    mem_limit: 256m
+    memswap_limit: -1
+    # Above the runner's 30 s grace for the tool plus its 2 min findings
+    # read, so a stop still writes the job's findings.
+    stop_grace_period: 3m
+    healthcheck:
+      test: ["CMD", "/outrider-runner", "healthcheck"]
+      interval: 30s
+      # Above the runner's 20 s bound on the tool's check.
+      timeout: 30s
+      retries: 3
+      start_period: 30s
+    logging: *logging
+    labels:
+      net.unraid.docker.icon: https://raw.githubusercontent.com/0xntpower/Outrider/main/assets/outrider-512.png
+
 networks:
   # The scanners and egress. No route out: a scanner reaches a site only
   # through egress.
@@ -86,3 +125,5 @@ volumes:
   scope: {}
   # The destinations egress refused, one file per scan.
   egress-log: {}
+  # testssl.sh's job directory, which the server writes jobs into.
+  job-testssl: {}

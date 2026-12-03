@@ -27,5 +27,15 @@
 # ARG TEMPLATES_VERSION and ARG TEMPLATES_SHA256. `make.py pins` holds each to
 # its entry here. `make.py scanners test <name>` runs the scanner's contract
 # tests, against deploy/scanners/<name>/expect.toml.
-#
-# No scanner is bundled yet.
+
+# testssl.sh tags its images by release line alone. 3.2, the stable line, is
+# rebuilt from its branch, which takes bug fixes between releases, so the
+# digest pins one build of the line, the one that reports this version. GHCR
+# is the project's registry. Its Docker Hub copy retires at the end of 2026.
+[[scanner]]
+name = "testssl"
+image = "ghcr.io/testssl/testssl.sh:3.2"
+releases = "github:testssl/testssl.sh"
+channel = "stable"
+version = "3.2.5"
+digest = "sha256:3016ddbe55c426d25a68364be6a19f7cb91cde335cb7b094df70ec67d6214ce4"
