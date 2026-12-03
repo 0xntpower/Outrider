@@ -33,6 +33,7 @@ import (
 	"outrider/internal/platform/logging"
 	"outrider/internal/scanner/job"
 	"outrider/internal/scanner/runner"
+	"outrider/internal/scanner/testssl"
 )
 
 const (
@@ -49,7 +50,9 @@ const (
 )
 
 // adapters maps each OUTRIDER_SCANNER value to its adapter's constructor.
-var adapters = map[string]func() runner.Adapter{}
+var adapters = map[string]func() runner.Adapter{
+	testssl.Name: func() runner.Adapter { return testssl.New() },
+}
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -125,6 +128,8 @@ func loadConfig(getenv func(string) string, known map[string]func() runner.Adapt
 // code.
 func runLoop(ctx context.Context, cfg config) int {
 	logger := logging.New(cfg.logLevel)
+	// Adapters log through the default logger.
+	slog.SetDefault(logger)
 	if err := checkJobDir(cfg.dir); err != nil {
 		logger.ErrorContext(ctx, "cannot use the job directory", "error", err)
 		return 1

@@ -1,0 +1,18 @@
+# What testssl.sh must report on the test target, deploy/testtarget, in its
+# contract test (`make.py scanners test testssl`). Rule ids are testssl.sh's
+# JSON ids, as a recorded run of it through egress reported them. Each comes
+# from one of the target's deliberate weaknesses:
+#
+#   TLS1, TLS1_1         TLS 1.0 and 1.1 are offered beside 1.2.
+#   BEAST_CBC_TLS1       CBC ciphers on TLS 1.0.
+#   cipherlist_aNULL     anonymous ciphers, which ALL:@SECLEVEL=0 lets in.
+#   cert_chain_of_trust  the certificate is self-signed.
+#   HSTS                 no Strict-Transport-Security header.
+#
+# testssl.sh runs the same checks at both levels.
+
+[safe]
+rules = ["TLS1", "TLS1_1", "BEAST_CBC_TLS1", "cipherlist_aNULL", "cert_chain_of_trust", "HSTS"]
+
+[attack]
+rules = ["TLS1", "TLS1_1", "BEAST_CBC_TLS1", "cipherlist_aNULL", "cert_chain_of_trust", "HSTS"]
