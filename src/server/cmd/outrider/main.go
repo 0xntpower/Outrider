@@ -1,14 +1,18 @@
 // Command outrider is the Outrider server.
 //
-// With no arguments it serves the dashboard and /healthz on OUTRIDER_LISTEN
-// (default :8730) until SIGINT or SIGTERM, then drains in-flight requests.
+// With no arguments it opens the SQLite database at OUTRIDER_DB (default
+// /data/outrider.db) and brings its schema up to date, then serves the
+// dashboard and /healthz on OUTRIDER_LISTEN (default :8730) until SIGINT or
+// SIGTERM, drains in-flight requests and closes the database.
 // OUTRIDER_LOG_LEVEL (debug, info, warn or error, default info) sets the level
 // of its JSON log on stderr. `outrider healthcheck` probes that server and
 // exits 0 when it answers.
 package main
 
 import (
+	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -21,6 +25,7 @@ import (
 
 	"outrider/internal/health"
 	"outrider/internal/platform/buildinfo"
+	"outrider/internal/platform/db"
 	"outrider/internal/platform/httpserve"
 	"outrider/internal/platform/logging"
 	"outrider/internal/webui"
@@ -29,6 +34,8 @@ import (
 const (
 	listenEnv     = "OUTRIDER_LISTEN"
 	defaultListen = ":8730"
+	dbEnv         = "OUTRIDER_DB"
+	defaultDB     = "/data/outrider.db"
 
 	readHeaderTimeout = 10 * time.Second
 	readTimeout       = 30 * time.Second
@@ -62,12 +69,13 @@ func run(args []string) int {
 type config struct {
 	listen   string
 	logLevel slog.Level
+	dbPath   string
 }
 
 // loadConfig reads the server's environment through getenv. The error names
 // every bad variable at once.
 func loadConfig(getenv func(string) string) (config, error) {
-	cfg := config{listen: listenAddr(getenv)}
+	cfg := config{listen: listenAddr(getenv), dbPath: cmp.Or(getenv(dbEnv), defaultDB)}
 	var errs []error
 	if _, err := httpserve.ListenPort(listenEnv, cfg.listen); err != nil {
 		errs = append(errs, err)
@@ -88,9 +96,10 @@ func listenAddr(getenv func(string) string) string {
 	return defaultListen
 }
 
-// runServer loads the config, listens, and serves until ctx is cancelled. It
-// returns the exit code.
-func runServer(ctx context.Context, getenv func(string) string) int {
+// runServer loads the config, opens the database, listens, and serves until
+// ctx is cancelled. It closes the database after the drain and returns the
+// exit code.
+func runServer(ctx context.Context, getenv func(string) string) (code int) {
 	cfg, err := loadConfig(getenv)
 	if err != nil {
 		// The configured level is unknown while the config is bad.
@@ -100,6 +109,17 @@ func runServer(ctx context.Context, getenv func(string) string) int {
 	logger := logging.New(cfg.logLevel)
 	// health and webui log through the default logger.
 	slog.SetDefault(logger)
+	database, err := openDB(ctx, cfg.dbPath)
+	if err != nil {
+		logger.ErrorContext(ctx, "cannot open the database", "path", cfg.dbPath, "error", err)
+		return 1
+	}
+	defer func() {
+		if err := database.Close(); err != nil {
+			logger.ErrorContext(ctx, "cannot close the database", "path", cfg.dbPath, "error", err)
+			code = 1
+		}
+	}()
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.listen)
 	if err != nil {
 		logger.ErrorContext(ctx, "cannot listen", "listen", cfg.listen, "error", err)
@@ -111,8 +131,21 @@ func runServer(ctx context.Context, getenv func(string) string) int {
 		"build_time", buildinfo.BuildTime,
 		"listen", ln.Addr().String(),
 		"log_level", cfg.logLevel.String(),
+		"database", cfg.dbPath,
 	)
 	return httpserve.Serve(ctx, logger, newServer(logger), ln, shutdownTimeout)
+}
+
+// openDB opens the database at path and brings its schema up to date.
+func openDB(ctx context.Context, path string) (*sql.DB, error) {
+	database, err := db.Open(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.Migrate(ctx, database); err != nil {
+		return nil, errors.Join(err, database.Close())
+	}
+	return database, nil
 }
 
 // newServer is the HTTP server with every route mounted: /healthz, and the UI
