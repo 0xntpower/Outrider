@@ -79,14 +79,20 @@ type Adapter interface {
 // restarted" unless its own status was already final. A cancel that arrives
 // after the tool exited changes nothing.
 //
+// The server abandons a job by clearing the directory, as it does when it
+// restarts. A job whose job.json disappears or names another job while the
+// tool runs is abandoned: the runner stops the tool as for a cancel, writes
+// nothing for the job, since the directory now belongs to the server or to
+// the next job, removes its work/ and goes back to polling.
+//
 // Not safe for concurrent use: one Runner per job directory. Set the fields
 // before Run, and leave them alone after. Poll, Heartbeat and StopGrace must
 // be positive.
 type Runner struct {
 	Dir     job.Dir
 	Adapter Adapter
-	// Poll is how often the runner looks for a job, and for a cancel while a
-	// job runs.
+	// Poll is how often the runner looks for a job, and while a job runs,
+	// for a cancel or the job's abandonment.
 	Poll time.Duration // 1 s in production
 	// Heartbeat is how often status.json is rewritten while the tool runs,
 	// whether or not its phase changed.
@@ -107,24 +113,27 @@ const (
 	stopCancel stopReason = iota + 1
 	stopDeadline
 	stopShutdown
+	stopAbandoned
 )
 
 var stopNames = [...]string{
-	stopCancel:   "cancelled",
-	stopDeadline: "deadline passed",
-	stopShutdown: "runner stopping",
+	stopCancel:    "cancelled",
+	stopDeadline:  "deadline passed",
+	stopShutdown:  "runner stopping",
+	stopAbandoned: "abandoned by the server",
 }
 
 func (s stopReason) String() string {
 	return stopNames[s]
 }
 
-// result is how a job ended.
+// result is how a job ended. An abandoned job has nothing else to report.
 type result struct {
-	state    job.State
-	err      error
-	phase    string
-	findings []finding.Finding
+	abandoned bool
+	state     job.State
+	err       error
+	phase     string
+	findings  []finding.Finding
 }
 
 // Run asks the tool for its version, settles any job an earlier runner left,
@@ -217,7 +226,22 @@ func (r *Runner) discard(ctx context.Context, err error) {
 func (r *Runner) runJob(ctx context.Context, j job.Job) {
 	logger := r.Logger.With("job_id", j.ID)
 	logger.InfoContext(ctx, "job started", "job", j)
-	r.finish(ctx, logger, j, r.execute(ctx, logger, j))
+	res := r.execute(ctx, logger, j)
+	if res.abandoned {
+		r.abandon(ctx, logger)
+		return
+	}
+	r.finish(ctx, logger, j, res)
+}
+
+// abandon leaves a job the server abandoned. The directory belongs to the
+// server or to the next job now, so nothing is written for this one, and only
+// its work/ goes.
+func (r *Runner) abandon(ctx context.Context, logger *slog.Logger) {
+	logger.WarnContext(ctx, "job abandoned by the server")
+	if err := r.Dir.RemoveWork(); err != nil {
+		logger.ErrorContext(ctx, "cannot remove the work directory", "error", err)
+	}
 }
 
 // execute runs the tool for j and collects its findings.
@@ -235,6 +259,9 @@ func (r *Runner) execute(ctx context.Context, logger *slog.Logger, j job.Job) re
 	t.end(ctx, logger)
 	// The exit was received from t.exited, so Wait has set ProcessState.
 	res := r.outcome(stop, t.cmd.ProcessState, waitErr)
+	if res.abandoned {
+		return res
+	}
 	res.phase = t.phase()
 	r.collect(ctx, j, work, &res)
 	return res
@@ -309,10 +336,12 @@ func redactor(h job.Headers) *strings.Replacer {
 }
 
 // supervise waits for the tool to exit. Meanwhile it rewrites status.json
-// every Heartbeat, and stops the tool when the server cancels the job, the
-// deadline passes or ctx ends: SIGTERM to the tool's process group, then
-// SIGKILL once StopGrace runs out. It returns why it stopped the tool, zero
-// when the tool exited by itself, and the tool's exit error.
+// every Heartbeat, and stops the tool when the server cancels or abandons the
+// job, the deadline passes or ctx ends: SIGTERM to the tool's process group,
+// then SIGKILL once StopGrace runs out. It returns why it stopped the tool,
+// zero when the tool exited by itself, and the tool's exit error. An
+// abandonment overrides a stop already under way, and no status is written
+// after it.
 func (r *Runner) supervise(ctx context.Context, logger *slog.Logger, j job.Job, t *tool) (stopReason, error) {
 	deadline := time.NewTimer(time.Until(j.Deadline))
 	defer deadline.Stop()
@@ -331,13 +360,24 @@ func (r *Runner) supervise(ctx context.Context, logger *slog.Logger, j job.Job, 
 		case err := <-t.exited:
 			return stop, err
 		case <-beat.C:
-			r.writeRunning(ctx, logger, j, t.phase())
+			// The job.json check keeps a heartbeat out of a directory the
+			// server cleared since the last poll.
+			switch {
+			case stop == stopAbandoned:
+			case r.abandoned(ctx, logger, j):
+				reason = stopAbandoned
+			default:
+				r.writeRunning(ctx, logger, j, t.phase())
+			}
 		case <-grace:
 			grace = nil
 			logger.WarnContext(ctx, "the tool outlived its grace after SIGTERM, killing it", "grace", r.StopGrace.String())
 			t.signal(ctx, logger, syscall.SIGKILL)
 		case <-poll.C:
-			if stop == 0 && r.Dir.CancelRequested() {
+			switch {
+			case stop != stopAbandoned && r.abandoned(ctx, logger, j):
+				reason = stopAbandoned
+			case stop == 0 && r.Dir.CancelRequested():
 				reason = stopCancel
 			}
 		case <-deadline.C:
@@ -347,13 +387,30 @@ func (r *Runner) supervise(ctx context.Context, logger *slog.Logger, j job.Job, 
 			done = nil
 			reason = stopShutdown
 		}
-		if reason != 0 && stop == 0 {
+		switch {
+		case reason == 0:
+		case stop == 0:
 			stop = reason
 			logger.InfoContext(ctx, "stopping the tool", "reason", stop.String())
 			t.signal(ctx, logger, syscall.SIGTERM)
 			grace = time.After(r.StopGrace)
+		case reason == stopAbandoned:
+			stop = reason
+			logger.InfoContext(ctx, "the job was abandoned while the tool stops")
 		}
 	}
+}
+
+// abandoned reports whether job.json no longer holds j: the server removed it
+// or put another job in its place. A job.json that cannot be read gives no
+// verdict, and the job's deadline still bounds it.
+func (r *Runner) abandoned(ctx context.Context, logger *slog.Logger, j job.Job) bool {
+	current, ok, err := r.Dir.Job()
+	if err != nil {
+		logger.WarnContext(ctx, "cannot read job.json while the job runs", "error", err)
+		return false
+	}
+	return !ok || current.ID != j.ID
 }
 
 func (r *Runner) writeRunning(ctx context.Context, logger *slog.Logger, j job.Job, phase string) {
@@ -416,6 +473,8 @@ func (r *Runner) outcome(stop stopReason, ps *os.ProcessState, waitErr error) re
 		return result{state: job.TimedOut}
 	case stopShutdown:
 		return result{state: job.Failed, err: errStopped}
+	case stopAbandoned:
+		return result{abandoned: true}
 	}
 	switch {
 	case ps == nil:
