@@ -52,6 +52,11 @@ func TestMain(m *testing.M) {
 func fakeTool(mode string) int {
 	switch mode {
 	case "complete":
+		// A job's tool starts in a work/ of its own, whatever ran before.
+		if entries, err := os.ReadDir("."); err != nil || len(entries) != 0 {
+			fmt.Fprintln(os.Stderr, "work/ is not empty at the start:", entries, err)
+			return 4
+		}
 		writeOut()
 		fmt.Println("phase:crawling")
 		fmt.Println("sent Cookie: " + os.Getenv(echoEnv))
@@ -134,15 +139,23 @@ func toolFindings() []finding.Finding {
 }
 
 // fakeAdapter starts the fake tool in mode, or in the mode byJob names for
-// the job's id. A missing out.json means no findings.
+// the job's id. A missing out.json means no findings. beforeFindings, when
+// set, runs at the start of every Findings call. The runner calls one method
+// at a time, and the test reads what Command and Findings record only after
+// the runner stopped.
 type fakeAdapter struct {
-	mode        string
-	byJob       map[string]string
-	findingsErr error
-	versionErr  error
+	mode           string
+	byJob          map[string]string
+	findingsErr    error
+	versionErr     error
+	beforeFindings func(job.Job)
+
+	commandDeadline     time.Time
+	findingsHasDeadline bool
 }
 
-func (a *fakeAdapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, error) {
+func (a *fakeAdapter) Command(ctx context.Context, j job.Job, work string) (*exec.Cmd, error) {
+	a.commandDeadline, _ = ctx.Deadline()
 	mode := a.mode
 	if m, ok := a.byJob[j.ID]; ok {
 		mode = m
@@ -172,7 +185,11 @@ func (*fakeAdapter) Progress(line string) string {
 
 func (*fakeAdapter) ExitOK(code int) bool { return code == 0 }
 
-func (a *fakeAdapter) Findings(_ context.Context, _ job.Job, work string) ([]finding.Finding, error) {
+func (a *fakeAdapter) Findings(ctx context.Context, j job.Job, work string) ([]finding.Finding, error) {
+	_, a.findingsHasDeadline = ctx.Deadline()
+	if a.beforeFindings != nil {
+		a.beforeFindings(j)
+	}
 	if a.findingsErr != nil {
 		return nil, a.findingsErr
 	}
@@ -300,11 +317,13 @@ func sampleJob(deadline time.Duration) job.Job {
 	}
 }
 
-func (h *harness) submit(deadline time.Duration) {
+func (h *harness) submit(deadline time.Duration) job.Job {
 	h.t.Helper()
-	if err := h.d.Submit(sampleJob(deadline)); err != nil {
+	j := sampleJob(deadline)
+	if err := h.d.Submit(j); err != nil {
 		h.t.Fatalf("Submit: %v", err)
 	}
+	return j
 }
 
 // waitStatus waits for a status that ok accepts.
@@ -394,10 +413,14 @@ func partial(found []finding.Finding) []finding.Finding {
 
 func TestRunnerCompletesAJob(t *testing.T) {
 	h := newHarness(t)
-	h.start(&fakeAdapter{mode: "complete"})
-	h.submit(time.Minute)
+	a := &fakeAdapter{mode: "complete"}
+	h.start(a)
+	j := h.submit(time.Minute)
 
 	wantState(t, h.finished(), job.Completed, "")
+	if !a.commandDeadline.Equal(j.Deadline) || !a.findingsHasDeadline {
+		t.Fatalf("Command's deadline = %v, want the job's %v, and Findings had a deadline: %v", a.commandDeadline, j.Deadline, a.findingsHasDeadline)
+	}
 	if got := h.findings(); !reflect.DeepEqual(got, toolFindings()) {
 		t.Fatalf("findings = %+v, want %+v", got, toolFindings())
 	}
@@ -481,8 +504,8 @@ func TestRunnerFailsItsJobWhenItStops(t *testing.T) {
 		t.Fatalf("Status() = ok %v, %v", ok, err)
 	}
 	wantState(t, s, job.Failed, "runner stopped")
-	if got := h.findings(); !reflect.DeepEqual(got, toolFindings()) {
-		t.Fatalf("findings = %+v, want %+v", got, toolFindings())
+	if got, want := h.findings(), partial(toolFindings()); !reflect.DeepEqual(got, want) {
+		t.Fatalf("findings = %+v, want %+v", got, want)
 	}
 	h.wantLeft(job.FindingsFile, job.StatusFile)
 }
@@ -510,8 +533,10 @@ func TestRunnerHeartbeatAndPhase(t *testing.T) {
 	}
 }
 
+// The adapter's error quotes the session, as a parse error that quotes the
+// tool's output can, and status.json and the log must not carry it.
 func TestRunnerFindingsError(t *testing.T) {
-	broken := errors.New("report is truncated")
+	broken := errors.New("report is truncated after Cookie: " + secret)
 	cases := []struct {
 		name   string
 		mode   string
@@ -532,7 +557,11 @@ func TestRunnerFindingsError(t *testing.T) {
 					t.Fatalf("Cancel: %v", err)
 				}
 			}
-			wantState(t, h.finished(), tc.state, broken.Error())
+			s := h.finished()
+			wantState(t, s, tc.state, "report is truncated after Cookie: [redacted]")
+			if strings.Contains(s.Error, secret) || strings.Contains(h.log.String(), secret) {
+				t.Fatalf("the session reached the status error %q or the log", s.Error)
+			}
 			if got := h.findings(); len(got) != 0 {
 				t.Fatalf("findings = %+v, want none", got)
 			}
@@ -666,18 +695,16 @@ func TestRunnerAbandonedJob(t *testing.T) {
 	h.submit(time.Minute)
 	h.phase("waiting")
 
-	if err := h.d.Clear(); err != nil {
-		t.Fatalf("Clear: %v", err)
+	// Only job.json goes, so what the runner leaves behind is its own doing.
+	if err := os.Remove(filepath.Join(h.dir, job.JobFile)); err != nil {
+		t.Fatal(err)
 	}
 	h.waitLog(abandonedMsg)
 	if _, err := h.d.Findings(); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("Findings() = %v, want no findings.json for the abandoned job", err)
 	}
-	// A heartbeat that checked job.json just before Clear removed it may
-	// land after, so a running status of the old job is the most that may
-	// be left.
-	if s, ok, err := h.d.Status(); err != nil || (ok && (s.JobID != "7-fake" || s.State != job.Running)) {
-		t.Fatalf("Status() = %+v, ok %v, %v, want none, or the old job still running", s, ok, err)
+	if s, ok, err := h.d.Status(); err != nil || !ok || s.JobID != "7-fake" || s.State != job.Running {
+		t.Fatalf("Status() = %+v, ok %v, %v, want the old job's last running status, never a final one", s, ok, err)
 	}
 	if _, err := os.Stat(filepath.Join(h.dir, job.WorkDir)); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("work/ after the abandonment: %v, want it removed", err)
@@ -689,25 +716,67 @@ func TestRunnerAbandonedJob(t *testing.T) {
 	h.wantNextJobCompleted()
 }
 
+// replaceJob puts nextJob in job.json's place in one rename, as a server
+// that cleared the directory and submitted again looks to a runner that
+// missed the moment between.
+func (h *harness) replaceJob() {
+	h.t.Helper()
+	b, err := json.Marshal(nextJob())
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	tmp := filepath.Join(h.dir, "replacement.tmp")
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		h.t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(h.dir, job.JobFile)); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
 // The server can also put a new job in the place of one it gave up on before
-// the runner notices that the old one went.
+// the runner notices that the old one went. The new job's tool refuses to
+// start in a work/ the old one left behind.
 func TestRunnerReplacedJob(t *testing.T) {
 	h := newHarness(t)
 	h.start(&fakeAdapter{mode: "wait", byJob: map[string]string{"8-fake": "complete"}})
 	h.submit(time.Minute)
 	h.phase("waiting")
 
-	b, err := json.Marshal(nextJob())
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmp := filepath.Join(h.dir, "replacement.tmp")
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(tmp, filepath.Join(h.dir, job.JobFile)); err != nil {
-		t.Fatal(err)
-	}
+	h.replaceJob()
 	h.waitLog(abandonedMsg)
 	h.wantNextJobCompleted()
+}
+
+// A job abandoned after its tool exited, while its findings are read, must
+// write nothing into the next job's directory and leave the next job's
+// job.json alone.
+func TestRunnerAbandonedWhileReadingFindings(t *testing.T) {
+	h := newHarness(t)
+	reading := make(chan struct{})
+	release := make(chan struct{})
+	h.start(&fakeAdapter{mode: "complete", beforeFindings: func(j job.Job) {
+		if j.ID == "7-fake" {
+			close(reading)
+			<-release
+		}
+	}})
+	h.submit(time.Minute)
+
+	select {
+	case <-reading:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the runner did not read the findings within 10s")
+	}
+	h.replaceJob()
+	close(release)
+	h.waitLog(abandonedMsg)
+	h.wantNextJobCompleted()
+}
+
+func TestRedactorPrefersTheLongerValue(t *testing.T) {
+	r := runner.Redactor(job.Headers{{Name: "X-A", Value: "tok"}, {Name: "Cookie", Value: "tok-and-more"}})
+	if got, want := r.Replace("sent tok-and-more and tok"), "sent [redacted] and [redacted]"; got != want {
+		t.Fatalf("Replace = %q, want %q", got, want)
+	}
 }
