@@ -93,10 +93,14 @@ function SiteForm(props: { site?: Site }) {
   const save = useMutation(() => ({
     mutationFn: (request: { id: number | undefined; draft: SiteDraft }) =>
       request.id === undefined ? createSite(request.draft) : updateSite(request.id, request.draft),
-    onSuccess: async (saved: Site) => {
+    onSuccess: (saved: Site) => {
       queryClient.setQueryData(siteKey(saved.id), saved)
       navigate(`/sites/${saved.id}`)
-      await queryClient.invalidateQueries({ queryKey: sitesKey, exact: true })
+      // Not awaited. solid-query runs a mutation as a Solid action, which
+      // holds the navigation above until onSuccess settles, and the rail
+      // keeps the sites list active, so awaiting would hold the saved site's
+      // page on the list's refetch.
+      void queryClient.invalidateQueries({ queryKey: sitesKey, exact: true })
     },
   }))
 

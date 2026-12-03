@@ -3,6 +3,8 @@ import userEvent from "@testing-library/user-event"
 import { expect, test } from "vitest"
 import { App } from "~/App"
 import { type Handler, json, pending, stubApi } from "~/test/api"
+import { stubColorScheme } from "~/test/media"
+import { followSystemTheme } from "~/theme"
 
 const example = {
   id: 1,
@@ -62,6 +64,14 @@ test("on the sites list Sites is the current page and no site is", async () => {
   expect(within(nav).getByRole("link", { name: "Sites" })).toHaveAttribute("aria-current", "page")
   expect(within(nav).getByRole("link", { name: "Example" })).not.toHaveAttribute("aria-current")
   expect(within(nav).getByRole("link", { name: "Shop" })).not.toHaveAttribute("aria-current")
+})
+
+test("on the add site page Sites is current", async () => {
+  open("/sites/new")
+  const nav = rail()
+  await within(nav).findByRole("link", { name: "Example" })
+  expect(within(nav).getByRole("link", { name: "Sites" })).toHaveAttribute("aria-current", "true")
+  expect(within(nav).getByRole("link", { name: "Example" })).not.toHaveAttribute("aria-current")
 })
 
 test("on a site's page its entry is the current page", async () => {
@@ -161,4 +171,24 @@ test("Skip to content moves focus to the page", async () => {
   const user = userEvent.setup()
   await user.click(screen.getByRole("button", { name: "Skip to content" }))
   expect(screen.getByRole("main")).toHaveFocus()
+})
+
+test("widening the window past md closes the drawer", async () => {
+  const media = stubColorScheme(false)
+  open("/")
+  const user = userEvent.setup()
+  await user.click(screen.getByRole("button", { name: "Open navigation" }))
+  await screen.findByRole("dialog", { name: "Navigation" })
+  media.setWide(true)
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+})
+
+test("the page follows a change of the system colour scheme with the shell on screen", async () => {
+  const media = stubColorScheme(false)
+  followSystemTheme()
+  open("/")
+  await within(rail()).findByRole("link", { name: "Example" })
+  media.setDark(true)
+  expect(document.documentElement.classList.contains("dark")).toBe(true)
+  expect(screen.getByRole("radio", { name: "System" })).toBeChecked()
 })

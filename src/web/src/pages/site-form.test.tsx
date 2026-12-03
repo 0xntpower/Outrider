@@ -2,7 +2,7 @@ import { render, screen, waitFor, within } from "@solidjs/testing-library"
 import userEvent from "@testing-library/user-event"
 import { expect, test, vi } from "vitest"
 import { App } from "~/App"
-import { type Handler, json, type SentRequest, sentBody, stubApi } from "~/test/api"
+import { type Handler, json, pending, type SentRequest, sentBody, stubApi } from "~/test/api"
 
 const example = {
   id: 1,
@@ -24,7 +24,6 @@ test("a new site sends one URL per line, trimmed, and opens the site", async () 
   const requests = stubApi({
     "POST /api/v1/sites": json(created, 201),
     "GET /api/v1/sites/3": json(created),
-    "GET /api/v1/sites": json([created]),
     "GET /api/v1/sites/3/scans": json([]),
   })
   openNewSite()
@@ -208,6 +207,46 @@ test("an edit page for a site that does not exist offers the way back", async ()
     "href",
     "/",
   )
+})
+
+// The rail reads the sites list on every page, and a save refreshes it. The
+// site opens on the save's answer, not on that refresh's.
+test("an added site opens while the sites list is still being read", async () => {
+  stubApi({
+    "POST /api/v1/sites": json({ ...example, id: 3 }, 201),
+    "GET /api/v1/sites/3": json({ ...example, id: 3 }),
+    "GET /api/v1/sites": pending,
+    "GET /api/v1/sites/3/scans": json([]),
+  })
+  openNewSite()
+  const user = userEvent.setup()
+  await user.type(await screen.findByRole("textbox", { name: "Name" }), "Example")
+  await user.type(screen.getByRole("textbox", { name: "Start URLs" }), "https://example.com/")
+  await user.click(screen.getByRole("button", { name: "Add site" }))
+  expect(await screen.findByRole("heading", { level: 1, name: "Example" })).toBeInTheDocument()
+  expect(location.pathname).toBe("/sites/3")
+})
+
+test("an edited site opens while the sites list is still being read", async () => {
+  let site: Handler = json(example)
+  stubApi({
+    "GET /api/v1/sites/1": (init) => site(init),
+    "PUT /api/v1/sites/1": () => {
+      site = json({ ...example, name: "Renamed" })
+      return site(undefined)
+    },
+    "GET /api/v1/sites": pending,
+    "GET /api/v1/sites/1/scans": json([]),
+  })
+  history.pushState(null, "", "/sites/1/edit")
+  render(() => <App />)
+  const user = userEvent.setup()
+  const name = await screen.findByRole("textbox", { name: "Name" })
+  await user.clear(name)
+  await user.type(name, "Renamed")
+  await user.click(screen.getByRole("button", { name: "Save changes" }))
+  expect(await screen.findByRole("heading", { level: 1, name: "Renamed" })).toBeInTheDocument()
+  expect(location.pathname).toBe("/sites/1")
 })
 
 test("Cancel on a new site goes back to the sites list", async () => {
