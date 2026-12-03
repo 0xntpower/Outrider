@@ -1,10 +1,14 @@
 // Package finding is the one shape every scanner's results take: the
 // normalized finding, its fingerprint, the collapse of one rule's hits into
-// one finding, and the comparison of a scan with its baseline.
+// one finding, and the comparison of a scan with its baseline. Store keeps
+// each scan's findings and each site's dismissals in the findings and
+// dismissals tables, and Routes serves the dismissals under
+// /api/v1/sites/{id}/dismissals.
 //
-// The types are plain values with no synchronization. Every function reads
-// its arguments without modifying them, so concurrent calls are safe as long
-// as no caller mutates the same arguments meanwhile.
+// Store states its own contract. The other types are plain values with no
+// synchronization. Every function reads its arguments without modifying
+// them, so concurrent calls are safe as long as no caller mutates the same
+// arguments meanwhile.
 package finding
 
 import (
@@ -161,18 +165,23 @@ func Collapse(in []Finding) []Finding {
 	for _, g := range groups {
 		out = append(out, g.finding())
 	}
-	slices.SortFunc(out, func(a, b Finding) int {
-		// Scanner and rule id last make the order total, since no two merged
-		// findings share all of severity, title, host, scanner and rule id.
-		return cmp.Or(
-			cmp.Compare(b.Severity, a.Severity),
-			cmp.Compare(a.Title, b.Title),
-			cmp.Compare(a.Host, b.Host),
-			cmp.Compare(a.Scanner, b.Scanner),
-			cmp.Compare(a.RuleID, b.RuleID),
-		)
-	})
+	slices.SortFunc(out, sortOrder)
 	return out
+}
+
+// sortOrder orders findings by severity descending, then title, then host.
+// Scanner and rule id last make the order total over findings with distinct
+// fingerprints, such as Collapse's output or one scan's stored findings,
+// since no two of them share all of severity, title, normalized host,
+// scanner and rule id.
+func sortOrder(a, b Finding) int {
+	return cmp.Or(
+		cmp.Compare(b.Severity, a.Severity),
+		cmp.Compare(a.Title, b.Title),
+		cmp.Compare(a.Host, b.Host),
+		cmp.Compare(a.Scanner, b.Scanner),
+		cmp.Compare(a.RuleID, b.RuleID),
+	)
 }
 
 type locationKey struct {

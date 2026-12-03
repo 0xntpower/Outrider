@@ -4,9 +4,10 @@
 // /data/outrider.db) and brings its schema up to date, then serves the
 // dashboard and /healthz on OUTRIDER_LISTEN (default :8730) until SIGINT or
 // SIGTERM, drains in-flight requests and closes the database. The JSON API
-// lives under /api/v1 (see site.Routes). It answers only requests whose Host
-// is loopback or an entry of OUTRIDER_HOSTS, a comma-separated list of host
-// or host:port, and refuses cross-site writes (see httpguard).
+// lives under /api/v1 (see site.Routes and finding.Routes). It answers only
+// requests whose Host is loopback or an entry of OUTRIDER_HOSTS, a
+// comma-separated list of host or host:port, and refuses cross-site writes
+// (see httpguard).
 // OUTRIDER_LOG_LEVEL (debug, info, warn or error, default info) sets the level
 // of its JSON log on stderr. `outrider healthcheck` probes that server and
 // exits 0 when it answers.
@@ -26,6 +27,7 @@ import (
 	"syscall"
 	"time"
 
+	"outrider/internal/finding"
 	"outrider/internal/health"
 	"outrider/internal/platform/buildinfo"
 	"outrider/internal/platform/db"
@@ -147,7 +149,8 @@ func runServer(ctx context.Context, getenv func(string) string) (code int) {
 		"database", cfg.dbPath,
 		"hosts", cfg.hosts.String(),
 	)
-	return httpserve.Serve(ctx, logger, newServer(logger, cfg.hosts, newSites(database)), ln, shutdownTimeout)
+	srv := newServer(logger, cfg.hosts, newSites(database), finding.NewStore(database))
+	return httpserve.Serve(ctx, logger, srv, ln, shutdownTimeout)
 }
 
 // openDB opens the database at path and brings its schema up to date.
@@ -163,12 +166,13 @@ func openDB(ctx context.Context, path string) (*sql.DB, error) {
 }
 
 // newServer is the HTTP server with every route mounted, /healthz, the site
-// API from sites and the UI for everything else, behind the guard that admits
-// the Host values in hosts.
-func newServer(logger *slog.Logger, hosts httpguard.Hosts, sites *site.Store) *http.Server {
+// API from sites, the dismissal API from findings and the UI for everything
+// else, behind the guard that admits the Host values in hosts.
+func newServer(logger *slog.Logger, hosts httpguard.Hosts, sites *site.Store, findings *finding.Store) *http.Server {
 	mux := http.NewServeMux()
 	mux.Handle("/healthz", health.Handler(buildinfo.Version))
 	site.Routes(mux, sites)
+	finding.Routes(mux, findings)
 	mux.Handle("/", webui.Handler())
 	return &http.Server{
 		Handler:           httpguard.Middleware(hosts, mux),

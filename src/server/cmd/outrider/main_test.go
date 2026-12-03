@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"outrider/internal/finding"
 	"outrider/internal/platform/httpguard"
 	"outrider/internal/platform/httpserve"
-	"outrider/internal/site"
 )
 
 func env(vars map[string]string) func(string) string {
@@ -85,9 +85,9 @@ func TestLoadConfigNamesEveryBadField(t *testing.T) {
 	}
 }
 
-// testSites is the server's site store on a fresh database, closed when the
-// test ends.
-func testSites(t *testing.T) *site.Store {
+// testServer is the server with its stores on a fresh database, closed when
+// the test ends.
+func testServer(t *testing.T, logger *slog.Logger) *http.Server {
 	t.Helper()
 	database, err := openDB(t.Context(), filepath.Join(t.TempDir(), "outrider.db"))
 	if err != nil {
@@ -98,7 +98,7 @@ func testSites(t *testing.T) *site.Store {
 			t.Errorf("close the database: %v", err)
 		}
 	})
-	return newSites(database)
+	return newServer(logger, httpguard.Hosts{}, newSites(database), finding.NewStore(database))
 }
 
 func listen(t *testing.T) net.Listener {
@@ -112,13 +112,13 @@ func listen(t *testing.T) net.Listener {
 
 func TestServeAnswersThenStopsWhenCancelled(t *testing.T) {
 	logger := slog.New(slog.DiscardHandler)
-	sites := testSites(t)
+	srv := testServer(t, logger)
 	ln := listen(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	exit := make(chan int, 1)
 	go func() {
-		exit <- httpserve.Serve(ctx, logger, newServer(logger, httpguard.Hosts{}, sites), ln, shutdownTimeout)
+		exit <- httpserve.Serve(ctx, logger, srv, ln, shutdownTimeout)
 	}()
 
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+ln.Addr().String()+"/healthz", nil)
@@ -146,7 +146,7 @@ func TestServeAnswersThenStopsWhenCancelled(t *testing.T) {
 }
 
 func TestServerGuardsEveryRoute(t *testing.T) {
-	handler := newServer(slog.New(slog.DiscardHandler), httpguard.Hosts{}, testSites(t)).Handler
+	handler := testServer(t, slog.New(slog.DiscardHandler)).Handler
 	cases := []struct {
 		method, path, host, fetchSite string
 		want                          int
@@ -159,6 +159,10 @@ func TestServerGuardsEveryRoute(t *testing.T) {
 		// The site routes are mounted, and the guard stands in front of them.
 		{http.MethodPost, "/api/v1/sites", "127.0.0.1:8730", "", http.StatusBadRequest},
 		{http.MethodPost, "/api/v1/sites", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
+		// So are the dismissal routes. Unmounted, both paths would reach the UI.
+		{http.MethodPost, "/api/v1/sites/1/dismissals", "127.0.0.1:8730", "", http.StatusBadRequest},
+		{http.MethodDelete, "/api/v1/sites/1/dismissals/" + strings.Repeat("0", 64), "127.0.0.1:8730", "", http.StatusNotFound},
+		{http.MethodPost, "/api/v1/sites/1/dismissals", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
 		// A cross-site write is refused on every route, whatever the path
 		// cleans to.
 		{http.MethodPost, "/", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
