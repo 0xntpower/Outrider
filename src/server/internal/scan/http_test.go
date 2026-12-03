@@ -80,6 +80,13 @@ func wantEmpty(t *testing.T, rec *httptest.ResponseRecorder, status int) {
 	}
 }
 
+// The 409s, one message for each action the scan's state refuses, each saying
+// what to do instead.
+const (
+	cancelEnded  = "This scan has already ended."
+	deleteActive = "Cancel the scan and wait for it to end before deleting it."
+)
+
 func sitePath(siteID int64) string {
 	return "/api/v1/sites/" + strconv.FormatInt(siteID, 10) + "/scans"
 }
@@ -204,8 +211,7 @@ func TestScanRoutes(t *testing.T) {
 	wantError(t, a.do(http.MethodPost, scanPath(missing)+"/cancel", ""), http.StatusNotFound, "no such scan")
 	wantError(t, a.do(http.MethodPost, "/api/v1/scans/x/cancel", ""), http.StatusNotFound, "no such scan")
 	finish(t, f.store, first.ID, scan.Cancelled, "")
-	wantError(t, a.do(http.MethodPost, scanPath(first.ID)+"/cancel", ""), http.StatusConflict,
-		"the scan's state does not allow this")
+	wantError(t, a.do(http.MethodPost, scanPath(first.ID)+"/cancel", ""), http.StatusConflict, cancelEnded)
 
 	// DELETE removes a scan that has ended.
 	wantEmpty(t, a.do(http.MethodDelete, scanPath(first.ID), ""), http.StatusNoContent)
@@ -235,10 +241,9 @@ func TestDeleteRunningScanConflicts(t *testing.T) {
 	shop := f.site("Shop", "https://shop.example/")
 	sc := decode[scan.Scan](t, a.do(http.MethodPost, sitePath(shop.ID), `{"level":"safe"}`), http.StatusCreated)
 
-	const busy = "the scan's state does not allow this"
-	wantError(t, a.do(http.MethodDelete, scanPath(sc.ID), ""), http.StatusConflict, busy)
+	wantError(t, a.do(http.MethodDelete, scanPath(sc.ID), ""), http.StatusConflict, deleteActive)
 	markRunning(t, f.store, sc.ID)
-	wantError(t, a.do(http.MethodDelete, scanPath(sc.ID), ""), http.StatusConflict, busy)
+	wantError(t, a.do(http.MethodDelete, scanPath(sc.ID), ""), http.StatusConflict, deleteActive)
 	if got := decode[scan.View](t, a.do(http.MethodGet, scanPath(sc.ID), ""), http.StatusOK); got.Status != scan.Running {
 		t.Fatalf("after the refused DELETE the scan is %v, want it running", got.Status)
 	}
@@ -300,8 +305,7 @@ func TestScanResponsesNeverContainSessionValue(t *testing.T) {
 		if got := decode[scan.FindingsView](t, clean(a.do(http.MethodGet, scanPath(sc.ID)+"/findings", "")), http.StatusOK); len(got.Findings) != 1 {
 			t.Fatalf("the scan has %d findings, want zap's 1", len(got.Findings))
 		}
-		wantError(t, clean(a.do(http.MethodPost, scanPath(sc.ID)+"/cancel", "")), http.StatusConflict,
-			"the scan's state does not allow this")
+		wantError(t, clean(a.do(http.MethodPost, scanPath(sc.ID)+"/cancel", "")), http.StatusConflict, cancelEnded)
 		wantEmpty(t, clean(a.do(http.MethodDelete, scanPath(sc.ID), "")), http.StatusNoContent)
 		wantError(t, clean(a.do(http.MethodGet, scanPath(sc.ID), "")), http.StatusNotFound, "no such scan")
 

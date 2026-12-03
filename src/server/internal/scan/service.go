@@ -113,6 +113,26 @@ func (invalid) Is(target error) bool {
 	return target == ErrInvalid
 }
 
+// The refusals of Cancel and Delete, fit to show the owner. A scan that has
+// ended needs nothing more, and one that has not must end before it goes.
+const (
+	cancelEnded  conflict = "This scan has already ended."
+	deleteActive conflict = "Cancel the scan and wait for it to end before deleting it."
+)
+
+// conflict is a request the scan's state refuses. Its text is the message for
+// the owner, and it matches ErrConflict.
+type conflict string
+
+func (e conflict) Error() string {
+	return string(e)
+}
+
+// Is makes every conflict match ErrConflict.
+func (conflict) Is(target error) bool {
+	return target == ErrConflict
+}
+
 // dir is one scanner's job directory, by the scanner's name.
 type dir struct {
 	name    string
@@ -274,14 +294,15 @@ func (s *Service) enqueue(ctx context.Context, st site.Site, level job.Level, he
 // without a job written. A running one has its jobs cancelled, and ends
 // cancelled once its scanners have stopped and handed back what they found,
 // which is why Cancel returns before the scan ends. A scan that has ended is
-// ErrConflict, and a missing one ErrNotFound.
+// an error matching ErrConflict whose message says so, and a missing one
+// ErrNotFound.
 func (s *Service) Cancel(ctx context.Context, id int64) error {
 	sc, err := s.store.Get(ctx, id)
 	if err != nil {
 		return fmt.Errorf("cancel scan %d: %w", id, err)
 	}
 	if sc.Status.terminal() {
-		return fmt.Errorf("cancel scan %d: %w", id, ErrConflict)
+		return fmt.Errorf("cancel scan %d: %w", id, cancelEnded)
 	}
 	s.mu.Lock()
 	s.cancels[id] = struct{}{}
@@ -302,10 +323,14 @@ func (s *Service) List(ctx context.Context, siteID int64) ([]Scan, error) {
 }
 
 // Delete deletes a scan that has ended, with its runs, findings and
-// refusals. A queued or running scan is ErrConflict, to be cancelled first,
-// and a missing one ErrNotFound.
+// refusals. A queued or running scan is an error matching ErrConflict whose
+// message tells the owner to cancel it first, and a missing one ErrNotFound.
 func (s *Service) Delete(ctx context.Context, id int64) error {
-	return s.store.Delete(ctx, id)
+	err := s.store.Delete(ctx, id)
+	if errors.Is(err, ErrConflict) {
+		return fmt.Errorf("delete scan %d: %w", id, deleteActive)
+	}
+	return err
 }
 
 // Recover settles what a restart left behind, and runs before Run. The
