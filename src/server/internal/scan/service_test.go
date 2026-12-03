@@ -1,0 +1,1185 @@
+package scan_test
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"outrider/internal/egress"
+	"outrider/internal/finding"
+	"outrider/internal/platform/safego"
+	"outrider/internal/scan"
+	"outrider/internal/scanner/job"
+	"outrider/internal/scanner/nuclei"
+	"outrider/internal/scanner/testssl"
+	"outrider/internal/scanner/zap"
+	"outrider/internal/site"
+)
+
+// The worker's settings in these tests, which are the production values.
+const (
+	poll        = time.Second
+	stall       = 2 * time.Minute
+	grace       = 2 * time.Minute
+	proxy       = "http://outrider-egress:3128"
+	toolVersion = "fake 1.0"
+)
+
+// names are the bundled scanners in the order the service queues their runs,
+// sorted by name.
+var names = []string{nuclei.Name, testssl.Name, zap.Name}
+
+var testConfig = scan.Config{Proxy: proxy, Poll: poll, Stall: stall, Grace: grace}
+
+// These tests run the worker inside a synctest bubble, so its Poll, Stall and
+// Grace pass on the fake clock. The database is a real SQLite file: its calls
+// are file syscalls that return, and database/sql's own goroutines block on
+// channels of the bubble, so synctest.Wait still sees the worker settle.
+
+// recorder keeps, in order, what the service did to the fake scanners and the
+// fake scope, so a test can check the order of its steps.
+type recorder struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (r *recorder) add(event string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, event)
+}
+
+// matching returns the events that start with one of prefixes, in order.
+func (r *recorder) matching(prefixes ...string) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]string, 0, len(r.events))
+	for _, e := range r.events {
+		if slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(e, p) }) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// fakeScanner is a scanner's job directory in memory. The test plays the
+// runner, writing the status and findings of the job submitted last.
+type fakeScanner struct {
+	name string
+	rec  *recorder
+
+	mu        sync.Mutex
+	jobs      []job.Job
+	status    job.Status
+	hasStatus bool
+	found     []finding.Finding
+	hasFound  bool
+	cancels   int
+	clears    int
+}
+
+func (f *fakeScanner) Submit(j job.Job) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.jobs = append(f.jobs, j)
+	f.rec.add("submit " + j.ID)
+	return nil
+}
+
+func (f *fakeScanner) Status() (job.Status, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.status, f.hasStatus, nil
+}
+
+func (f *fakeScanner) Findings() ([]finding.Finding, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.hasFound {
+		return nil, fmt.Errorf("findings of %s: %w", f.name, fs.ErrNotExist)
+	}
+	return slices.Clone(f.found), nil
+}
+
+func (f *fakeScanner) Cancel() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cancels++
+	f.rec.add("cancel " + f.name)
+	return nil
+}
+
+func (f *fakeScanner) Clear() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.status, f.hasStatus, f.found, f.hasFound = job.Status{}, false, nil, false
+	f.clears++
+	f.rec.add("clear " + f.name)
+	return nil
+}
+
+// submitted returns every job the service submitted, oldest first.
+func (f *fakeScanner) submitted() []job.Job {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.jobs)
+}
+
+// cancelled returns how many times the service asked the job to stop.
+func (f *fakeScanner) cancelled() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cancels
+}
+
+// cleared returns how many times the service cleared the directory.
+func (f *fakeScanner) cleared() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.clears
+}
+
+// report writes a running status with phase, as a runner's heartbeat does.
+func (f *fakeScanner) report(t *testing.T, phase string) {
+	t.Helper()
+	f.write(t, job.Status{State: job.Running, Phase: phase})
+}
+
+// end writes the job's findings, then its final status, in the runner's
+// order.
+func (f *fakeScanner) end(t *testing.T, st job.State, errText string, found ...finding.Finding) {
+	t.Helper()
+	f.mu.Lock()
+	f.found, f.hasFound = found, true
+	f.mu.Unlock()
+	f.write(t, job.Status{State: st, Error: errText})
+}
+
+// restarted writes the final status a runner gives a job it found unfinished
+// at its start: failed, with no version and no findings.
+func (f *fakeScanner) restarted(t *testing.T) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.jobs) == 0 {
+		t.Fatalf("%s has no job to report on", f.name)
+	}
+	f.status = job.Status{JobID: f.jobs[len(f.jobs)-1].ID, State: job.Failed, Error: "runner restarted", UpdatedAt: time.Now().UTC()}
+	f.hasStatus = true
+}
+
+// writeStale leaves the final status and the findings of another job, as a
+// runner's write racing the server's clear of the directory can.
+func (f *fakeScanner) writeStale(jobID string, found ...finding.Finding) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.found, f.hasFound = found, true
+	f.status = job.Status{JobID: jobID, State: job.Completed, Version: toolVersion, UpdatedAt: time.Now().UTC()}
+	f.hasStatus = true
+}
+
+// write writes s as the status of the job submitted last, stamped now.
+func (f *fakeScanner) write(t *testing.T, s job.Status) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.jobs) == 0 {
+		t.Fatalf("%s has no job to report on", f.name)
+	}
+	s.JobID, s.Version, s.UpdatedAt = f.jobs[len(f.jobs)-1].ID, toolVersion, time.Now().UTC()
+	f.status, f.hasStatus = s, true
+}
+
+// fakeScope is the scope file and egress's refusal log in memory.
+type fakeScope struct {
+	rec *recorder
+
+	mu        sync.Mutex
+	published []egress.Scope
+	isLive    bool
+	refused   map[int64][]egress.Refusal
+}
+
+func (f *fakeScope) Publish(s egress.Scope) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.published = append(f.published, s)
+	f.isLive = true
+	f.rec.add("publish " + strconv.FormatInt(s.ScanID, 10))
+	return nil
+}
+
+func (f *fakeScope) Clear() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.isLive = false
+	f.rec.add("clear scope")
+	return nil
+}
+
+func (f *fakeScope) Refusals(scanID int64) ([]egress.Refusal, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rec.add("refusals " + strconv.FormatInt(scanID, 10))
+	return slices.Clone(f.refused[scanID]), nil
+}
+
+// refuse logs rs under their scans, as egress does.
+func (f *fakeScope) refuse(rs ...egress.Refusal) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, r := range rs {
+		f.refused[r.ScanID] = append(f.refused[r.ScanID], r)
+	}
+}
+
+// last returns the scope published last.
+func (f *fakeScope) last(t *testing.T) egress.Scope {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.published) == 0 {
+		t.Fatal("no scope was published")
+	}
+	return f.published[len(f.published)-1]
+}
+
+// live reports whether a scope is published.
+func (f *fakeScope) live() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.isLive
+}
+
+// fixture is a service over a fresh database, with a fake scanner of each
+// bundled name and a fake scope.
+type fixture struct {
+	t        *testing.T
+	db       *sql.DB
+	store    *scan.Store
+	sites    *site.Store
+	findings *finding.Store
+	scanners map[string]*fakeScanner
+	scope    *fakeScope
+	rec      *recorder
+	svc      *scan.Service
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	d := openDB(t)
+	store := scan.NewStore(d)
+	rec := &recorder{}
+	f := &fixture{
+		t: t, db: d, store: store, sites: site.NewStore(d, store), findings: finding.NewStore(d),
+		scanners: make(map[string]*fakeScanner, len(names)),
+		scope:    &fakeScope{rec: rec, refused: make(map[int64][]egress.Refusal)},
+		rec:      rec,
+	}
+	dirs := make(map[string]scan.Scanner, len(names))
+	for _, n := range names {
+		fake := &fakeScanner{name: n, rec: rec}
+		f.scanners[n], dirs[n] = fake, fake
+	}
+	f.svc = scan.NewService(store, f.sites, f.findings, dirs, f.scope, testConfig)
+	return f
+}
+
+// dir returns the fake scanner of name.
+func (f *fixture) dir(name string) *fakeScanner {
+	f.t.Helper()
+	fake, ok := f.scanners[name]
+	if !ok {
+		f.t.Fatalf("no fake scanner %s", name)
+	}
+	return fake
+}
+
+// runWorker runs the worker until stop is called or the test ends.
+func (f *fixture) runWorker() (stop func()) {
+	ctx, cancel := context.WithCancel(f.t.Context())
+	done := safego.Go(func() error { return f.svc.Run(ctx) })
+	stop = sync.OnceFunc(func() {
+		cancel()
+		if err := <-done; err != nil {
+			f.t.Errorf("Run: %v", err)
+		}
+	})
+	f.t.Cleanup(stop)
+	return stop
+}
+
+func (f *fixture) site(name string, urls ...string) site.Site {
+	f.t.Helper()
+	st, err := f.sites.Create(f.t.Context(), name, urls)
+	if err != nil {
+		f.t.Fatalf("create site %s: %v", name, err)
+	}
+	return st
+}
+
+// start starts a scan, then waits for the worker to act on it.
+func (f *fixture) start(siteID int64, level job.Level, confirm bool, headers job.Headers) scan.Scan {
+	f.t.Helper()
+	sc, err := f.svc.Start(f.t.Context(), siteID, level, confirm, headers)
+	if err != nil {
+		f.t.Fatalf("Start: %v", err)
+	}
+	synctest.Wait()
+	return sc
+}
+
+func (f *fixture) cancel(id int64) {
+	f.t.Helper()
+	if err := f.svc.Cancel(f.t.Context(), id); err != nil {
+		f.t.Fatalf("Cancel(%d): %v", id, err)
+	}
+	synctest.Wait()
+}
+
+// advance moves the fake clock on by d, then waits for the worker to settle.
+func (f *fixture) advance(d time.Duration) {
+	time.Sleep(d)
+	synctest.Wait()
+}
+
+// endAll ends every scanner's job in st.
+func (f *fixture) endAll(st job.State, errText string) {
+	f.t.Helper()
+	for _, n := range names {
+		f.dir(n).end(f.t, st, errText)
+	}
+}
+
+func (f *fixture) get(id int64) scan.Scan {
+	f.t.Helper()
+	return get(f.t, f.store, id)
+}
+
+func (f *fixture) stored(id int64) []finding.Stored {
+	f.t.Helper()
+	stored, err := f.findings.ForScan(f.t.Context(), id)
+	if err != nil {
+		f.t.Fatalf("ForScan(%d): %v", id, err)
+	}
+	return stored
+}
+
+func wantStatus(t *testing.T, sc scan.Scan, st scan.Status) {
+	t.Helper()
+	if sc.Status != st {
+		t.Fatalf("scan %d is %v (error %q), want %v", sc.ID, sc.Status, sc.Error, st)
+	}
+}
+
+func wantRun(t *testing.T, sc scan.Scan, scanner string, st scan.RunState) scan.Run {
+	t.Helper()
+	r := runOf(t, sc, scanner)
+	if r.State != st {
+		t.Fatalf("scan %d's %s run is %v (error %q), want %v", sc.ID, scanner, r.State, r.Error, st)
+	}
+	return r
+}
+
+// fnd is a finding of scanner's rule on host, seen at url.
+func fnd(scanner, rule, host, at string) finding.Finding {
+	return finding.Finding{
+		Scanner: scanner, RuleID: rule, Host: host, Title: rule, Severity: finding.Medium,
+		Locations: []finding.Location{{URL: at}},
+	}
+}
+
+func TestScanRunsEveryScannerAndStoresFindings(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		st := f.site("Shop", "https://shop.example/", "https://api.example:8443/v1")
+		begin := time.Now()
+		sc := f.start(st.ID, job.Safe, false, nil)
+
+		for _, n := range names {
+			jobs := f.dir(n).submitted()
+			if len(jobs) != 1 {
+				t.Fatalf("%s got %d jobs, want 1", n, len(jobs))
+			}
+			lim := scan.LimitsFor(n, job.Safe)
+			got := jobs[0]
+			// Two start URLs, so twice the deadline of one, from submission.
+			if want := begin.Add(2 * lim.Deadline); !got.Deadline.Equal(want) {
+				t.Errorf("%s job's deadline = %v, want %v", n, got.Deadline, want)
+			}
+			got.Deadline = time.Time{}
+			want := job.Job{
+				ID: strconv.FormatInt(sc.ID, 10) + "-" + n, ScanID: sc.ID, Scanner: n, Level: job.Safe,
+				URLs: st.URLs, Proxy: proxy, Rate: lim.Rate,
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("%s job = %+v, want %+v", n, got, want)
+			}
+		}
+		wantScope := egress.Scope{ScanID: sc.ID, Hosts: []string{"api.example", "shop.example"}, Ports: []int{80, 443, 8443}}
+		if got := f.scope.last(t); !reflect.DeepEqual(got, wantScope) {
+			t.Errorf("scope = %+v, want %+v", got, wantScope)
+		}
+		running := f.get(sc.ID)
+		wantStatus(t, running, scan.Running)
+		for _, n := range names {
+			wantRun(t, running, n, scan.RunRunning)
+		}
+
+		f.dir(zap.Name).report(t, "spidering")
+		f.advance(poll)
+		if r := wantRun(t, f.get(sc.ID), zap.Name, scan.RunRunning); r.Phase != "spidering" || r.Version != toolVersion {
+			t.Fatalf("zap run = %+v, want its phase and version recorded", r)
+		}
+
+		f.dir(zap.Name).end(t, job.Completed, "",
+			fnd(zap.Name, "10038", "shop.example", "https://shop.example/"),
+			fnd(zap.Name, "10038", "shop.example", "https://shop.example/login"))
+		f.dir(nuclei.Name).end(t, job.Completed, "", fnd(nuclei.Name, "git-config", "shop.example", "https://shop.example/.git/config"))
+		f.dir(testssl.Name).end(t, job.Completed, "")
+		f.advance(poll)
+
+		done := f.get(sc.ID)
+		wantStatus(t, done, scan.Completed)
+		for _, n := range names {
+			if r := wantRun(t, done, n, scan.RunCompleted); r.Version != toolVersion || r.Error != "" {
+				t.Errorf("%s run = %+v, want the version and no error", n, r)
+			}
+		}
+		stored := f.stored(sc.ID)
+		if len(stored) != 2 {
+			t.Fatalf("stored %d findings, want 2: %+v", len(stored), stored)
+		}
+		for i := range stored {
+			if stored[i].Scanner == zap.Name && (stored[i].LocationCount != 2 || len(stored[i].Locations) != 2) {
+				t.Errorf("zap's finding = %+v, want its two URLs collapsed into one finding", stored[i])
+			}
+		}
+	})
+}
+
+// logBuffer collects the default logger's JSON lines while a test runs.
+type logBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *logBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *logBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+func captureLogs(t *testing.T) *logBuffer {
+	t.Helper()
+	buf := &logBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
+
+// assertNotStored fails if a value of any row of any table in d holds secret.
+func assertNotStored(t *testing.T, d *sql.DB, secret string) {
+	t.Helper()
+	tables := tableNames(t, d)
+	values := 0
+	for _, table := range tables {
+		values += assertTableClean(t, d, table, secret)
+	}
+	if !slices.Contains(tables, "scans") || values == 0 {
+		t.Fatalf("searched %d values in tables %v, want the scans table and its rows", values, tables)
+	}
+}
+
+// tableNames returns the name of every table in d.
+func tableNames(t *testing.T, d *sql.DB) []string {
+	t.Helper()
+	rows, err := d.QueryContext(t.Context(), `SELECT name FROM sqlite_master WHERE type = 'table'`)
+	if err != nil {
+		t.Fatalf("list tables: %v", err)
+	}
+	defer rows.Close()
+	var tables []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("list tables: %v", err)
+		}
+		tables = append(tables, name)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("list tables: %v", err)
+	}
+	return tables
+}
+
+// assertTableClean fails if a value in table holds secret, and returns how
+// many values it read.
+func assertTableClean(t *testing.T, d *sql.DB, table, secret string) int {
+	t.Helper()
+	rows, err := d.QueryContext(t.Context(), "SELECT * FROM "+strconv.Quote(table))
+	if err != nil {
+		t.Fatalf("read %s: %v", table, err)
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		t.Fatalf("read %s: %v", table, err)
+	}
+	vals := make([]any, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	n := 0
+	for rows.Next() {
+		if err := rows.Scan(ptrs...); err != nil {
+			t.Fatalf("read %s: %v", table, err)
+		}
+		for i, v := range vals {
+			text := fmt.Sprint(v)
+			if b, ok := v.([]byte); ok {
+				text = string(b)
+			}
+			if strings.Contains(text, secret) {
+				t.Errorf("%s.%s holds the session", table, cols[i])
+			}
+			n++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read %s: %v", table, err)
+	}
+	return n
+}
+
+func TestSessionNeverStored(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logs := captureLogs(t)
+		f := newFixture(t)
+		f.runWorker()
+		const secret = "s3ss10n-Value-7f3a9c"
+		session := job.Headers{{Name: "Cookie", Value: "sid=" + secret}, {Name: "Authorization", Value: "Bearer " + secret}}
+		st := f.site("Shop", "https://shop.example/")
+		sc := f.start(st.ID, job.Safe, false, session)
+		if !sc.HasSession {
+			t.Fatal("Start returned a scan without has_session")
+		}
+		for _, n := range names {
+			jobs := f.dir(n).submitted()
+			if len(jobs) != 1 || !reflect.DeepEqual(jobs[0].Headers, session) {
+				t.Fatalf("%s did not get the session in its one job", n)
+			}
+		}
+		if f.svc.HoldsSession(sc.ID) {
+			t.Error("the service holds the session after the jobs were written")
+		}
+
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+		done := f.get(sc.ID)
+		wantStatus(t, done, scan.Completed)
+		if !done.HasSession || count(t, f.db, `SELECT count(*) FROM scans WHERE id = ? AND has_session = 1`, sc.ID) != 1 {
+			t.Error("has_session is not recorded")
+		}
+		assertNotStored(t, f.db, secret)
+
+		out := logs.String()
+		if strings.Contains(out, secret) {
+			t.Error("a log line holds the session")
+		}
+		lines := 0
+		for line := range strings.Lines(out) {
+			var rec map[string]any
+			if err := json.Unmarshal([]byte(line), &rec); err != nil {
+				t.Fatalf("log line %q: %v", line, err)
+			}
+			if _, ok := rec["scan_id"]; !ok {
+				t.Errorf("log line without scan_id: %s", line)
+			}
+			lines++
+		}
+		if lines == 0 {
+			t.Error("the service logged nothing")
+		}
+	})
+}
+
+func TestBadSessionRefused(t *testing.T) {
+	f := newFixture(t)
+	st := f.site("Shop", "https://shop.example/")
+	const secret = "s3ss10n-Value-7f3a9c"
+	cases := []struct {
+		name    string
+		session job.Headers
+		names   string
+	}{
+		{"CR and LF in a value", job.Headers{{Name: "Cookie", Value: "sid=" + secret + "\r\nX-Admin: 1"}}, "header 1"},
+		{"a bad name", job.Headers{{Name: "Cookie", Value: "sid=abcdef"}, {Name: "X Token", Value: secret}}, "header 2"},
+	}
+	for _, c := range cases {
+		_, err := f.svc.Start(t.Context(), st.ID, job.Safe, false, c.session)
+		if !errors.Is(err, scan.ErrInvalid) || !strings.Contains(err.Error(), c.names) || strings.Contains(err.Error(), secret) {
+			t.Errorf("%s: Start = %v, want ErrInvalid naming %s and not the value", c.name, err, c.names)
+		}
+	}
+	if scans, err := f.store.ListForSite(t.Context(), st.ID); err != nil || len(scans) != 0 {
+		t.Fatalf("ListForSite = %d scans, %v, want none queued", len(scans), err)
+	}
+}
+
+func TestSessionScanIsHTTPSOnly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		session := job.Headers{{Name: "Cookie", Value: "sid=abcdef"}}
+
+		mixed := f.site("Mixed", "https://shop.example/", "http://blog.example/")
+		_, err := f.svc.Start(t.Context(), mixed.ID, job.Safe, false, session)
+		if !errors.Is(err, scan.ErrInvalid) || !strings.Contains(err.Error(), "http://blog.example/") {
+			t.Fatalf("Start of a session scan on a site with an http URL = %v, want ErrInvalid naming the URL", err)
+		}
+		if scans, err := f.store.ListForSite(t.Context(), mixed.ID); err != nil || len(scans) != 0 {
+			t.Fatalf("ListForSite = %d scans, %v, want none queued", len(scans), err)
+		}
+
+		// An https URL on port 80 still leaves 80 out (R5).
+		secure := f.site("Secure", "https://shop.example/", "https://admin.example:8443/", "https://legacy.example:80/")
+		sc := f.start(secure.ID, job.Safe, false, session)
+		want := egress.Scope{
+			ScanID: sc.ID, Hosts: []string{"admin.example", "legacy.example", "shop.example"},
+			Ports: []int{443, 8443}, HTTPSOnly: true,
+		}
+		if got := f.scope.last(t); !reflect.DeepEqual(got, want) {
+			t.Fatalf("scope = %+v, want %+v, HTTPS only and no port 80", got, want)
+		}
+	})
+}
+
+func TestAttackNeedsConfirmationAndAllowsOOB(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		st := f.site("Shop", "https://shop.example/")
+
+		cases := []struct {
+			name    string
+			level   job.Level
+			confirm bool
+		}{
+			{"attack unconfirmed", job.Attack, false},
+			{"no level", 0, true},
+		}
+		for _, c := range cases {
+			_, err := f.svc.Start(t.Context(), st.ID, c.level, c.confirm, nil)
+			if !errors.Is(err, scan.ErrInvalid) || err.Error() == scan.ErrInvalid.Error() {
+				t.Errorf("%s: Start = %v, want ErrInvalid with a message of its own", c.name, err)
+			}
+		}
+		synctest.Wait()
+		if scans, err := f.store.ListForSite(t.Context(), st.ID); err != nil || len(scans) != 0 {
+			t.Fatalf("ListForSite = %d scans, %v, want none queued", len(scans), err)
+		}
+
+		sc := f.start(st.ID, job.Attack, true, nil)
+		want := egress.Scope{ScanID: sc.ID, Hosts: []string{"shop.example"}, Ports: []int{80, 443}, AllowOOB: true}
+		if got := f.scope.last(t); !reflect.DeepEqual(got, want) {
+			t.Fatalf("scope = %+v, want %+v", got, want)
+		}
+		for _, n := range names {
+			jobs := f.dir(n).submitted()
+			if len(jobs) != 1 || jobs[0].Level != job.Attack || jobs[0].Rate != scan.LimitsFor(n, job.Attack).Rate {
+				t.Errorf("%s jobs = %d, want one attack job", n, len(jobs))
+			}
+		}
+	})
+}
+
+func TestScopeLifecycle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		st := f.site("Shop", "https://shop.example/")
+
+		completed := f.start(st.ID, job.Safe, false, nil)
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+		failed := f.start(st.ID, job.Safe, false, nil)
+		f.endAll(job.Failed, "the tool exited with code 1")
+		f.advance(poll)
+		cancelled := f.start(st.ID, job.Safe, false, nil)
+		f.cancel(cancelled.ID)
+		f.endAll(job.Cancelled, "")
+		f.advance(poll)
+
+		wantStatus(t, f.get(completed.ID), scan.Completed)
+		wantStatus(t, f.get(failed.ID), scan.Failed)
+		wantStatus(t, f.get(cancelled.ID), scan.Cancelled)
+		if f.scope.live() {
+			t.Error("a scope is still published with no scan running")
+		}
+		// Each scan: the scope, then each directory cleared and its job
+		// written, and at the end the refusals saved, the scope cleared and
+		// every directory cleared.
+		want := make([]string, 0, 36)
+		for _, id := range []int64{completed.ID, failed.ID, cancelled.ID} {
+			n := strconv.FormatInt(id, 10)
+			want = append(want, "publish "+n)
+			for _, name := range names {
+				want = append(want, "clear "+name, "submit "+n+"-"+name)
+			}
+			want = append(want, "refusals "+n, "clear scope")
+			for _, name := range names {
+				want = append(want, "clear "+name)
+			}
+		}
+		if got := f.rec.matching("publish", "submit", "clear", "refusals"); !reflect.DeepEqual(got, want) {
+			t.Fatalf("steps =\n%v\nwant\n%v", got, want)
+		}
+	})
+}
+
+func TestCancelRunningScan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		st := f.site("Shop", "https://shop.example/")
+		sc := f.start(st.ID, job.Safe, false, nil)
+		f.dir(testssl.Name).end(t, job.Completed, "", fnd(testssl.Name, "BREACH", "shop.example", "https://shop.example/"))
+		f.dir(zap.Name).report(t, "active scan 40%")
+		f.advance(poll)
+
+		f.cancel(sc.ID)
+		for _, n := range []string{zap.Name, nuclei.Name} {
+			if got := f.dir(n).cancelled(); got != 1 {
+				t.Errorf("%s got %d cancels, want 1", n, got)
+			}
+		}
+		if got := f.dir(testssl.Name).cancelled(); got != 0 {
+			t.Errorf("testssl, which had ended, got %d cancels", got)
+		}
+		wantStatus(t, f.get(sc.ID), scan.Running)
+
+		partial := fnd(zap.Name, "40012", "shop.example", "https://shop.example/search")
+		partial.Partial = true
+		f.dir(zap.Name).end(t, job.Cancelled, "", partial)
+		f.dir(nuclei.Name).end(t, job.Cancelled, "")
+		f.advance(poll)
+
+		done := f.get(sc.ID)
+		wantStatus(t, done, scan.Cancelled)
+		wantRun(t, done, zap.Name, scan.RunCancelled)
+		wantRun(t, done, nuclei.Name, scan.RunCancelled)
+		wantRun(t, done, testssl.Name, scan.RunCompleted)
+		stored := f.stored(sc.ID)
+		if len(stored) != 2 {
+			t.Fatalf("stored %d findings, want testssl's and zap's partial one", len(stored))
+		}
+		for i := range stored {
+			if stored[i].Scanner == zap.Name && !stored[i].Partial {
+				t.Errorf("zap's finding = %+v, want it partial", stored[i])
+			}
+		}
+		if err := f.svc.Cancel(t.Context(), sc.ID); !errors.Is(err, scan.ErrConflict) {
+			t.Fatalf("Cancel of an ended scan = %v, want ErrConflict", err)
+		}
+	})
+}
+
+func TestCancelQueuedScan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		first := f.start(f.site("A", "https://a.example/").ID, job.Safe, false, nil)
+		queued := f.start(f.site("B", "https://b.example/").ID, job.Safe, false, job.Headers{{Name: "Cookie", Value: "sid=abcdef"}})
+		wantStatus(t, f.get(queued.ID), scan.Queued)
+		if !f.svc.HoldsSession(queued.ID) {
+			t.Fatal("the service does not hold the queued scan's session")
+		}
+
+		f.cancel(queued.ID)
+		got := f.get(queued.ID)
+		wantStatus(t, got, scan.Cancelled)
+		for _, n := range names {
+			wantRun(t, got, n, scan.RunCancelled)
+			if c := f.dir(n).cancelled(); c != 0 {
+				t.Errorf("%s got %d cancels, but its job belongs to the running scan", n, c)
+			}
+		}
+		if f.svc.HoldsSession(queued.ID) {
+			t.Error("the service holds the cancelled scan's session")
+		}
+		wantStatus(t, f.get(first.ID), scan.Running)
+
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+		wantStatus(t, f.get(first.ID), scan.Completed)
+		wantStatus(t, f.get(queued.ID), scan.Cancelled)
+		for _, n := range names {
+			jobs := f.dir(n).submitted()
+			for i := range jobs {
+				if jobs[i].ScanID == queued.ID {
+					t.Errorf("%s got a job of the cancelled scan", n)
+				}
+			}
+		}
+		if err := f.svc.Cancel(t.Context(), queued.ID+100); !errors.Is(err, scan.ErrNotFound) {
+			t.Fatalf("Cancel of a missing scan = %v, want ErrNotFound", err)
+		}
+	})
+}
+
+func TestStalledScannerFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		sc := f.start(f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+		f.dir(zap.Name).report(t, "spidering")
+		f.dir(testssl.Name).end(t, job.Completed, "")
+		// Another job's final status and findings are not this job's (R14).
+		f.dir(nuclei.Name).writeStale("0-"+nuclei.Name, fnd(nuclei.Name, "stale", "shop.example", "https://shop.example/"))
+
+		// The worker reads zap's status at the first poll. nuclei never
+		// writes one of its own, so its clock runs from the job's submission.
+		f.advance(stall - poll)
+		for _, n := range []string{zap.Name, nuclei.Name} {
+			if c := f.dir(n).cancelled(); c != 0 {
+				t.Fatalf("%s stopped after %v, before the stall timeout", n, stall-poll)
+			}
+		}
+		f.advance(poll)
+		if c := f.dir(nuclei.Name).cancelled(); c != 1 {
+			t.Fatalf("nuclei got %d cancels %v after its job without a status, want 1", c, stall)
+		}
+		if r := wantRun(t, f.get(sc.ID), nuclei.Name, scan.RunFailed); !strings.Contains(r.Error, "stopped reporting") {
+			t.Errorf("nuclei run error = %q, want the stall named", r.Error)
+		}
+		if c := f.dir(zap.Name).cancelled(); c != 0 {
+			t.Fatal("zap stopped before its own status went unchanged for the stall timeout")
+		}
+		f.advance(poll)
+		if c := f.dir(zap.Name).cancelled(); c != 1 {
+			t.Fatalf("zap got %d cancels, want 1", c)
+		}
+		done := f.get(sc.ID)
+		wantStatus(t, done, scan.Completed)
+		if r := wantRun(t, done, zap.Name, scan.RunFailed); r.Phase != "spidering" || r.Version != toolVersion {
+			t.Errorf("zap run = %+v, want its last phase and version kept", r)
+		}
+		if stored := f.stored(sc.ID); len(stored) != 0 {
+			t.Errorf("stored %+v, want nothing from another job's findings", stored)
+		}
+	})
+}
+
+func TestDeadlineTimesOut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		sc := f.start(f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+		f.dir(zap.Name).end(t, job.Completed, "")
+		// nuclei's runner stopped it at its deadline, as runners do.
+		partial := fnd(nuclei.Name, "tech-detect", "shop.example", "https://shop.example/")
+		partial.Partial = true
+		f.dir(nuclei.Name).end(t, job.TimedOut, "", partial)
+
+		// testssl keeps reporting, so it never stalls, but never ends.
+		tls := f.dir(testssl.Name)
+		cutoff := tls.submitted()[0].Deadline.Add(grace)
+		for time.Until(cutoff) > time.Minute {
+			tls.report(t, "testing protocols")
+			f.advance(time.Minute)
+		}
+		tls.report(t, "testing ciphers")
+		f.advance(time.Until(cutoff) - poll)
+		if c := tls.cancelled(); c != 0 {
+			t.Fatalf("testssl stopped before its grace past the deadline ran out")
+		}
+		wantRun(t, f.get(sc.ID), testssl.Name, scan.RunRunning)
+		f.advance(poll)
+		if c := tls.cancelled(); c != 1 {
+			t.Fatalf("testssl got %d cancels at the end of its grace, want 1", c)
+		}
+
+		done := f.get(sc.ID)
+		wantStatus(t, done, scan.Completed)
+		if r := wantRun(t, done, testssl.Name, scan.RunTimedOut); r.Error == "" || r.Phase != "testing ciphers" || r.Version != toolVersion {
+			t.Errorf("testssl run = %+v, want a reason, its last phase and its version", r)
+		}
+		wantRun(t, done, nuclei.Name, scan.RunTimedOut)
+		stored := f.stored(sc.ID)
+		if len(stored) != 1 || stored[0].Scanner != nuclei.Name || !stored[0].Partial {
+			t.Fatalf("stored %+v, want nuclei's partial finding", stored)
+		}
+	})
+}
+
+func TestAllScannersFailedFailsScan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		sc := f.start(f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+		f.dir(zap.Name).report(t, "spidering")
+		f.advance(poll)
+		// zap's runner restarts, and settles the job without a version.
+		f.dir(zap.Name).restarted(t)
+		f.dir(nuclei.Name).end(t, job.Failed, "the tool exited with code 2")
+		f.dir(testssl.Name).end(t, job.Failed, "the tool exited with code 2")
+		f.advance(poll)
+
+		done := f.get(sc.ID)
+		wantStatus(t, done, scan.Failed)
+		if done.Error == "" {
+			t.Error("the failed scan has no error")
+		}
+		for _, n := range []string{nuclei.Name, testssl.Name} {
+			if r := wantRun(t, done, n, scan.RunFailed); r.Error != "the tool exited with code 2" || r.Version != toolVersion {
+				t.Errorf("%s run = %+v, want the scanner's own error and version", n, r)
+			}
+		}
+		if r := wantRun(t, done, zap.Name, scan.RunFailed); r.Error != "runner restarted" || r.Version != toolVersion {
+			t.Errorf("zap run = %+v, want the runner's error and the version it reported before", r)
+		}
+	})
+}
+
+func TestOneScannerFailedStillCompletes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		sc := f.start(f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+		f.dir(zap.Name).end(t, job.Failed, "the tool exited with code 2", fnd(zap.Name, "10038", "shop.example", "https://shop.example/"))
+		f.dir(nuclei.Name).end(t, job.Completed, "")
+		f.dir(testssl.Name).end(t, job.Completed, "")
+		f.advance(poll)
+
+		done := f.get(sc.ID)
+		wantStatus(t, done, scan.Completed)
+		if r := wantRun(t, done, zap.Name, scan.RunFailed); r.Error != "the tool exited with code 2" {
+			t.Errorf("zap run error = %q, want the scanner's own", r.Error)
+		}
+		if stored := f.stored(sc.ID); len(stored) != 1 || stored[0].Scanner != zap.Name {
+			t.Fatalf("stored %+v, want the failed run's finding kept", stored)
+		}
+	})
+}
+
+func TestScannerWithoutLimitsFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		// A scanner LimitsFor has no row for gets no job.
+		odd := &fakeScanner{name: "odd", rec: f.rec}
+		dirs := map[string]scan.Scanner{zap.Name: f.dir(zap.Name), odd.name: odd}
+		f.svc = scan.NewService(f.store, f.sites, f.findings, dirs, f.scope, testConfig)
+		f.runWorker()
+		sc := f.start(f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+
+		if jobs := odd.submitted(); len(jobs) != 0 {
+			t.Fatalf("a scanner without limits got %d jobs, want none", len(jobs))
+		}
+		if r := wantRun(t, f.get(sc.ID), odd.name, scan.RunFailed); !strings.Contains(r.Error, "no deadline or rate") {
+			t.Errorf("its run error = %q, want the missing limits named", r.Error)
+		}
+		f.dir(zap.Name).end(t, job.Completed, "")
+		f.advance(poll)
+		wantStatus(t, f.get(sc.ID), scan.Completed)
+	})
+}
+
+func TestOneScanAtATime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		first := f.start(f.site("A", "https://a.example/").ID, job.Safe, false, nil)
+		second := f.start(f.site("B", "https://b.example/").ID, job.Safe, false, nil)
+		wantStatus(t, f.get(second.ID), scan.Queued)
+		for _, n := range names {
+			if jobs := f.dir(n).submitted(); len(jobs) != 1 || jobs[0].ScanID != first.ID {
+				t.Fatalf("%s got %d jobs while the first scan ran, want only the first scan's", n, len(jobs))
+			}
+		}
+
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+		wantStatus(t, f.get(first.ID), scan.Completed)
+		wantStatus(t, f.get(second.ID), scan.Running)
+		for _, n := range names {
+			if jobs := f.dir(n).submitted(); len(jobs) != 2 || jobs[1].ScanID != second.ID {
+				t.Fatalf("%s got %d jobs, want the second scan's after the first's", n, len(jobs))
+			}
+		}
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+		wantStatus(t, f.get(second.ID), scan.Completed)
+	})
+}
+
+func TestRefusalsStoredAtEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		sc := f.start(f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+		cdn := egress.Refusal{ScanID: sc.ID, Host: "cdn.example", Port: 443, Reason: egress.ReasonOutOfScope}
+		port := egress.Refusal{ScanID: sc.ID, Host: "shop.example", Port: 8080, Reason: egress.ReasonPort}
+		f.scope.refuse(port, cdn, cdn)
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+
+		got, err := f.store.Refusals(t.Context(), sc.ID)
+		want := []scan.Refused{
+			{Host: "cdn.example", Port: 443, Reason: egress.ReasonOutOfScope},
+			{Host: "shop.example", Port: 8080, Reason: egress.ReasonPort},
+		}
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("Refusals = %+v, %v, want %+v", got, err, want)
+		}
+		n := strconv.FormatInt(sc.ID, 10)
+		if steps := f.rec.matching("refusals", "clear scope"); !reflect.DeepEqual(steps, []string{"refusals " + n, "clear scope"}) {
+			t.Fatalf("steps = %v, want the refusals read before the scope is cleared", steps)
+		}
+	})
+}
+
+func TestRecoverClearsScopeAndJobs(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	st := f.site("Shop", "https://shop.example/")
+	running, err := f.store.Enqueue(ctx, st.ID, job.Safe, false, st.URLs, st.Hosts, names)
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	markRunning(t, f.store, running.ID)
+	queued, err := f.store.Enqueue(ctx, st.ID, job.Safe, false, st.URLs, st.Hosts, names)
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	session, err := f.svc.Start(ctx, st.ID, job.Safe, false, job.Headers{{Name: "Cookie", Value: "sid=abcdef"}})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if !f.svc.HoldsSession(session.ID) {
+		t.Fatal("the service does not hold the queued scan's session")
+	}
+	if err := f.scope.Publish(egress.Scope{ScanID: running.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := f.svc.Recover(ctx); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if got := f.get(running.ID); got.Status != scan.Failed || got.Error != "Outrider restarted mid-scan" {
+		t.Errorf("running scan = %v %q, want failed by the restart", got.Status, got.Error)
+	}
+	if got := f.get(session.ID); got.Status != scan.Failed || !strings.Contains(got.Error, "session") {
+		t.Errorf("queued session scan = %v %q, want failed for its lost session", got.Status, got.Error)
+	}
+	wantStatus(t, f.get(queued.ID), scan.Queued)
+	if f.svc.HoldsSession(session.ID) {
+		t.Error("the service still holds the session of a scan Recover failed")
+	}
+	for _, n := range names {
+		if c := f.dir(n).cleared(); c != 1 {
+			t.Errorf("%s directory cleared %d times, want 1", n, c)
+		}
+	}
+	if f.scope.live() {
+		t.Error("the scope is still published")
+	}
+}
+
+func TestQueuedSessionScanWithoutItsSessionFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		st := f.site("Shop", "https://shop.example/")
+		// Queued with a session by a process whose memory is gone.
+		lost, err := f.store.Enqueue(t.Context(), st.ID, job.Safe, true, st.URLs, st.Hosts, names)
+		if err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		f.runWorker()
+		synctest.Wait()
+
+		if got := f.get(lost.ID); got.Status != scan.Failed || !strings.Contains(got.Error, "session") {
+			t.Fatalf("scan = %v %q, want failed for its lost session", got.Status, got.Error)
+		}
+		for _, n := range names {
+			if jobs := f.dir(n).submitted(); len(jobs) != 0 {
+				t.Errorf("%s got a job of a scan without its session", n)
+			}
+		}
+		if steps := f.rec.matching("publish"); len(steps) != 0 {
+			t.Errorf("published a scope for a scan without its session: %v", steps)
+		}
+	})
+}
+
+func TestVanishedScanIsDropped(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		gone := f.site("Gone", "https://gone.example/")
+		vanished := f.start(gone.ID, job.Safe, false, nil)
+		next := f.start(f.site("Kept", "https://kept.example/").ID, job.Safe, false, nil)
+		// Deleted with its site, in the gap site.Store.Delete leaves (R36).
+		exec(t, f.db, `DELETE FROM sites WHERE id = ?`, gone.ID)
+		f.dir(zap.Name).end(t, job.Completed, "", fnd(zap.Name, "10038", "gone.example", "https://gone.example/"))
+		f.advance(poll)
+
+		if _, err := f.store.Get(t.Context(), vanished.ID); !errors.Is(err, scan.ErrNotFound) {
+			t.Fatalf("Get of the vanished scan = %v, want ErrNotFound", err)
+		}
+		wantStatus(t, f.get(next.ID), scan.Running)
+		dirs := make([]string, 0, len(names))
+		for _, name := range names {
+			dirs = append(dirs, "clear "+name)
+		}
+		// Its directories cleared for its jobs, then its scope and
+		// directories cleared, then the next scan's scope and directories.
+		want := slices.Concat([]string{"publish " + strconv.FormatInt(vanished.ID, 10)}, dirs,
+			[]string{"clear scope"}, dirs, []string{"publish " + strconv.FormatInt(next.ID, 10)}, dirs)
+		if got := f.rec.matching("publish", "clear"); !reflect.DeepEqual(got, want) {
+			t.Fatalf("steps =\n%v\nwant\n%v", got, want)
+		}
+	})
+}
+
+func TestShutdownAbandonsTheRunningScan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		stop := f.runWorker()
+		sc := f.start(f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+		stop()
+
+		if f.scope.live() {
+			t.Error("the scope is still published after the worker stopped")
+		}
+		for _, n := range names {
+			if c := f.dir(n).cleared(); c != 2 {
+				t.Errorf("%s directory cleared %d times, want before its job and at the stop", n, c)
+			}
+		}
+		// The store keeps it running, for Recover to fail at the next start.
+		wantStatus(t, f.get(sc.ID), scan.Running)
+	})
+}
