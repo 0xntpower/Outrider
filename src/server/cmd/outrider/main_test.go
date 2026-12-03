@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -21,8 +22,8 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
-	if cfg.listen != ":8730" || cfg.logLevel != slog.LevelInfo {
-		t.Fatalf("cfg = %+v, want :8730 at info", cfg)
+	if cfg.listen != ":8730" || cfg.logLevel != slog.LevelInfo || cfg.dbPath != "/data/outrider.db" {
+		t.Fatalf("cfg = %+v, want :8730 at info with /data/outrider.db", cfg)
 	}
 }
 
@@ -30,12 +31,31 @@ func TestLoadConfigReadsTheEnvironment(t *testing.T) {
 	cfg, err := loadConfig(env(map[string]string{
 		"OUTRIDER_LISTEN":    "127.0.0.1:9000",
 		"OUTRIDER_LOG_LEVEL": "debug",
+		"OUTRIDER_DB":        "/elsewhere/o.db",
 	}))
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
-	if cfg.listen != "127.0.0.1:9000" || cfg.logLevel != slog.LevelDebug {
-		t.Fatalf("cfg = %+v, want 127.0.0.1:9000 at debug", cfg)
+	if cfg.listen != "127.0.0.1:9000" || cfg.logLevel != slog.LevelDebug || cfg.dbPath != "/elsewhere/o.db" {
+		t.Fatalf("cfg = %+v, want 127.0.0.1:9000 at debug with /elsewhere/o.db", cfg)
+	}
+}
+
+func TestRunServerExitsOneWhenTheDatabaseCannotOpen(t *testing.T) {
+	// A port that was free a moment ago: a server that skipped the database
+	// would serve on it until ctx ends and then exit 0.
+	ln := listen(t)
+	addr := ln.Addr().String()
+	ln.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	code := runServer(ctx, env(map[string]string{
+		"OUTRIDER_LISTEN": addr,
+		// Its directory does not exist, so the file cannot be created.
+		"OUTRIDER_DB": filepath.Join(t.TempDir(), "missing", "outrider.db"),
+	}))
+	if code != 1 {
+		t.Fatalf("exit = %d with a database that cannot open, want 1", code)
 	}
 }
 
