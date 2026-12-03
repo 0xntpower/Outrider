@@ -24,11 +24,14 @@ type Sites interface {
 	Get(ctx context.Context, id int64) (site.Site, error)
 }
 
-// Findings stores what the scanners found. finding.Store implements it. The
-// worker hands each run's findings to Save in one call (see
+// Findings stores what the scanners found, and gives the scan's findings and
+// its site's dismissals back for the findings view. finding.Store implements
+// it. The worker hands each run's findings to Save in one call (see
 // finding.Store.Save).
 type Findings interface {
 	Save(ctx context.Context, scanID int64, found []finding.Finding) error
+	ForScan(ctx context.Context, scanID int64) ([]finding.Stored, error)
+	Dismissals(ctx context.Context, siteID int64) (map[string]finding.Dismissal, error)
 }
 
 // Scanner is one scanner's job directory, as the worker drives it. job.Dir
@@ -286,6 +289,23 @@ func (s *Service) Cancel(ctx context.Context, id int64) error {
 	s.wakeWorker()
 	slog.InfoContext(ctx, "scan cancel requested", "scan_id", id, "status", sc.Status.String())
 	return nil
+}
+
+// List returns the site's scans with their runs, newest first, and an empty
+// list for a site without scans. A site that does not exist is the Sites
+// error, which site.Store gives as site.ErrNotFound.
+func (s *Service) List(ctx context.Context, siteID int64) ([]Scan, error) {
+	if _, err := s.sites.Get(ctx, siteID); err != nil {
+		return nil, fmt.Errorf("list the scans of site %d: %w", siteID, err)
+	}
+	return s.store.ListForSite(ctx, siteID)
+}
+
+// Delete deletes a scan that has ended, with its runs, findings and
+// refusals. A queued or running scan is ErrConflict, to be cancelled first,
+// and a missing one ErrNotFound.
+func (s *Service) Delete(ctx context.Context, id int64) error {
+	return s.store.Delete(ctx, id)
 }
 
 // Recover settles what a restart left behind, and runs before Run. The

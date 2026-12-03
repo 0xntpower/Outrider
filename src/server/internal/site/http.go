@@ -2,9 +2,7 @@ package site
 
 import (
 	"errors"
-	"log/slog"
 	"net/http"
-	"strconv"
 
 	"outrider/internal/platform/httpjson"
 )
@@ -68,7 +66,7 @@ func (h handler) create(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handler) get(w http.ResponseWriter, r *http.Request) {
-	id, ok := pathID(r)
+	id, ok := httpjson.PathID(r)
 	if !ok {
 		writeError(w, r, ErrNotFound)
 		return
@@ -82,7 +80,7 @@ func (h handler) get(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handler) update(w http.ResponseWriter, r *http.Request) {
-	id, ok := pathID(r)
+	id, ok := httpjson.PathID(r)
 	if !ok {
 		writeError(w, r, ErrNotFound)
 		return
@@ -101,7 +99,7 @@ func (h handler) update(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handler) delete(w http.ResponseWriter, r *http.Request) {
-	id, ok := pathID(r)
+	id, ok := httpjson.PathID(r)
 	if !ok {
 		writeError(w, r, ErrNotFound)
 		return
@@ -111,13 +109,6 @@ func (h handler) delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-// pathID reads the {id} of r's path. ok is false when it is not a positive
-// integer, which no site has as its id.
-func pathID(r *http.Request) (int64, bool) {
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	return id, err == nil && id > 0
 }
 
 // writeError answers err, an error of the store, with its status and
@@ -136,7 +127,6 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, ErrBusy):
 		httpjson.Error(ctx, w, http.StatusConflict, ErrBusy.Error(), nil)
 	default:
-		slog.ErrorContext(ctx, "site request failed", "method", r.Method, "path", r.URL.Path, "error", err)
-		httpjson.Error(ctx, w, http.StatusInternalServerError, "internal error", nil)
+		httpjson.InternalError(w, r, err)
 	}
 }

@@ -8,6 +8,10 @@
 // RunRunning, and ends RunCompleted, RunFailed, RunCancelled or RunTimedOut,
 // or ends straight from RunPending. No run outlives its scan: Finish, and
 // Recover after a restart, end every run the scan still has open.
+//
+// Service starts and cancels scans, and its worker runs them. View and
+// FindingsView compose what a scan's page shows, and Routes serves all of it
+// under /api/v1.
 package scan
 
 import (

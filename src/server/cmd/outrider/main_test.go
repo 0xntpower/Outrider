@@ -2,17 +2,21 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"outrider/internal/finding"
-	"outrider/internal/platform/httpguard"
 	"outrider/internal/platform/httpserve"
 )
 
@@ -31,14 +35,22 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if hosts := cfg.hosts.String(); hosts != "" {
 		t.Fatalf("hosts = %q, want none beyond loopback", hosts)
 	}
+	if cfg.jobsDir != "/jobs" || cfg.scopeFile != "/scope/scope.json" || cfg.egressLogDir != "/egress-log" ||
+		cfg.egressProxy != "http://outrider-egress:3128" {
+		t.Fatalf("cfg = %+v, want /jobs, /scope/scope.json, /egress-log and http://outrider-egress:3128", cfg)
+	}
 }
 
 func TestLoadConfigReadsTheEnvironment(t *testing.T) {
 	cfg, err := loadConfig(env(map[string]string{
-		"OUTRIDER_LISTEN":    "127.0.0.1:9000",
-		"OUTRIDER_LOG_LEVEL": "debug",
-		"OUTRIDER_DB":        "/elsewhere/o.db",
-		"OUTRIDER_HOSTS":     "beast.tailf3a2aa.ts.net:8730",
+		"OUTRIDER_LISTEN":         "127.0.0.1:9000",
+		"OUTRIDER_LOG_LEVEL":      "debug",
+		"OUTRIDER_DB":             "/elsewhere/o.db",
+		"OUTRIDER_HOSTS":          "beast.tailf3a2aa.ts.net:8730",
+		"OUTRIDER_JOBS_DIR":       "/srv/jobs",
+		"OUTRIDER_SCOPE_FILE":     "/srv/scope/current.json",
+		"OUTRIDER_EGRESS_LOG_DIR": "/srv/refused",
+		"OUTRIDER_EGRESS_PROXY":   "http://10.0.0.5:8080",
 	}))
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
@@ -48,6 +60,10 @@ func TestLoadConfigReadsTheEnvironment(t *testing.T) {
 	}
 	if hosts := cfg.hosts.String(); hosts != "beast.tailf3a2aa.ts.net:8730" {
 		t.Fatalf("hosts = %q, want beast.tailf3a2aa.ts.net:8730", hosts)
+	}
+	if cfg.jobsDir != "/srv/jobs" || cfg.scopeFile != "/srv/scope/current.json" || cfg.egressLogDir != "/srv/refused" ||
+		cfg.egressProxy != "http://10.0.0.5:8080" {
+		t.Fatalf("cfg = %+v, want the jobs, scope, egress log and proxy settings", cfg)
 	}
 }
 
@@ -69,27 +85,172 @@ func TestRunServerExitsOneWhenTheDatabaseCannotOpen(t *testing.T) {
 	}
 }
 
+// freeAddr is a loopback address whose port was free a moment ago.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	ln := listen(t)
+	addr := ln.Addr().String()
+	ln.Close()
+	return addr
+}
+
+func TestRunServerExitsOneWhenRecoverFails(t *testing.T) {
+	vars := scanEnv(t)
+	// zap's job directory is missing, so Recover cannot clear it. A server
+	// that skipped Recover would serve until ctx ends and then exit 0.
+	if err := os.Remove(filepath.Join(vars["OUTRIDER_JOBS_DIR"], "zap")); err != nil {
+		t.Fatalf("remove zap's job directory: %v", err)
+	}
+	vars["OUTRIDER_LISTEN"] = freeAddr(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if code := runServer(ctx, env(vars)); code != 1 {
+		t.Fatalf("exit = %d when Recover fails, want 1", code)
+	}
+}
+
+// waitFor polls cond until it holds, and fails the test after 10 s.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !cond(); {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// call sends method url with body as JSON and returns the status and body.
+// It reports status 0 when the request fails.
+func call(t *testing.T, method, url, body string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, ""
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("%s %s: read the body: %v", method, url, err)
+	}
+	return resp.StatusCode, string(b)
+}
+
+func TestRunServerRunsScansAndStopsItsWorker(t *testing.T) {
+	vars := scanEnv(t)
+	addr := freeAddr(t)
+	vars["OUTRIDER_LISTEN"] = addr
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	exit := make(chan int, 1)
+	go func() {
+		exit <- runServer(ctx, env(vars))
+	}()
+
+	base := "http://" + addr
+	waitFor(t, "the server to answer", func() bool {
+		code, _ := call(t, http.MethodGet, base+"/healthz", "")
+		return code == http.StatusOK
+	})
+	code, body := call(t, http.MethodPost, base+"/api/v1/sites", `{"name":"Shop","urls":["https://shop.example/"]}`)
+	var created struct {
+		ID int64 `json:"id"`
+	}
+	if code != http.StatusCreated || json.Unmarshal([]byte(body), &created) != nil {
+		t.Fatalf("POST /api/v1/sites = %d %s, want 201 with the site", code, body)
+	}
+	scansURL := base + "/api/v1/sites/" + strconv.FormatInt(created.ID, 10) + "/scans"
+	if code, body := call(t, http.MethodPost, scansURL, `{"level":"safe"}`); code != http.StatusCreated {
+		t.Fatalf("POST %s = %d %s, want 201", scansURL, code, body)
+	}
+
+	// The worker runs: it publishes the scope and hands each scanner its job.
+	jobs := vars["OUTRIDER_JOBS_DIR"]
+	for _, name := range []string{"nuclei", "testssl", "zap"} {
+		waitFor(t, name+"'s job", func() bool {
+			_, err := os.Stat(filepath.Join(jobs, name, "job.json"))
+			return err == nil
+		})
+	}
+	if _, err := os.Stat(vars["OUTRIDER_SCOPE_FILE"]); err != nil {
+		t.Fatalf("the scope was not published: %v", err)
+	}
+
+	cancel()
+	select {
+	case code := <-exit:
+		if code != 0 {
+			t.Fatalf("exit = %d after a clean stop, want 0", code)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the server did not stop after its context was cancelled")
+	}
+	// runServer waited for the worker, which cleared the scan's jobs and the
+	// scope on its way out.
+	for _, name := range []string{"nuclei", "testssl", "zap"} {
+		entries, err := os.ReadDir(filepath.Join(jobs, name))
+		if err != nil || len(entries) != 0 {
+			t.Errorf("%s's job directory holds %v (%v), want it cleared", name, entries, err)
+		}
+	}
+	if _, err := os.Stat(vars["OUTRIDER_SCOPE_FILE"]); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the scope file is still there (%v), want it cleared", err)
+	}
+}
+
 func TestLoadConfigNamesEveryBadField(t *testing.T) {
 	_, err := loadConfig(env(map[string]string{
-		"OUTRIDER_LISTEN":    "nowhere",
-		"OUTRIDER_LOG_LEVEL": "loud",
-		"OUTRIDER_HOSTS":     "https://beast.tailf3a2aa.ts.net:8730",
+		"OUTRIDER_LISTEN":       "nowhere",
+		"OUTRIDER_LOG_LEVEL":    "loud",
+		"OUTRIDER_HOSTS":        "https://beast.tailf3a2aa.ts.net:8730",
+		"OUTRIDER_EGRESS_PROXY": "outrider-egress:3128",
 	}))
 	if err == nil {
-		t.Fatal("loadConfig accepted a bad listen address, log level and host list")
+		t.Fatal("loadConfig accepted a bad listen address, log level, host list and proxy")
 	}
-	for _, field := range []string{"OUTRIDER_LISTEN", "OUTRIDER_LOG_LEVEL", "OUTRIDER_HOSTS"} {
+	for _, field := range []string{"OUTRIDER_LISTEN", "OUTRIDER_LOG_LEVEL", "OUTRIDER_HOSTS", "OUTRIDER_EGRESS_PROXY"} {
 		if !strings.Contains(err.Error(), field) {
 			t.Fatalf("error %q does not name %s", err, field)
 		}
 	}
 }
 
-// testServer is the server with its stores on a fresh database, closed when
-// the test ends.
+// scanEnv is the environment of a server whose job, scope and egress log
+// directories are fresh ones, with a job directory for every bundled
+// scanner, and whose database is a fresh file.
+func scanEnv(t *testing.T) map[string]string {
+	t.Helper()
+	dir := t.TempDir()
+	jobs := filepath.Join(dir, "jobs")
+	for _, d := range []string{"jobs/nuclei", "jobs/testssl", "jobs/zap", "scope", "egress-log"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o700); err != nil {
+			t.Fatalf("make %s: %v", d, err)
+		}
+	}
+	return map[string]string{
+		"OUTRIDER_DB":             filepath.Join(dir, "outrider.db"),
+		"OUTRIDER_JOBS_DIR":       jobs,
+		"OUTRIDER_SCOPE_FILE":     filepath.Join(dir, "scope", "scope.json"),
+		"OUTRIDER_EGRESS_LOG_DIR": filepath.Join(dir, "egress-log"),
+		"OUTRIDER_LOG_LEVEL":      "error",
+	}
+}
+
+// testServer is the server with its stores and scan service on a fresh
+// database and fresh directories, closed when the test ends. Its worker does
+// not run.
 func testServer(t *testing.T, logger *slog.Logger) *http.Server {
 	t.Helper()
-	database, err := openDB(t.Context(), filepath.Join(t.TempDir(), "outrider.db"))
+	cfg, err := loadConfig(env(scanEnv(t)))
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	database, err := openDB(t.Context(), cfg.dbPath)
 	if err != nil {
 		t.Fatalf("openDB: %v", err)
 	}
@@ -98,7 +259,11 @@ func testServer(t *testing.T, logger *slog.Logger) *http.Server {
 			t.Errorf("close the database: %v", err)
 		}
 	})
-	return newServer(logger, httpguard.Hosts{}, newSites(database), finding.NewStore(database))
+	srv, _, err := newServer(logger, cfg, database)
+	if err != nil {
+		t.Fatalf("newServer: %v", err)
+	}
+	return srv
 }
 
 func listen(t *testing.T) net.Listener {
@@ -163,6 +328,18 @@ func TestServerGuardsEveryRoute(t *testing.T) {
 		{http.MethodPost, "/api/v1/sites/1/dismissals", "127.0.0.1:8730", "", http.StatusBadRequest},
 		{http.MethodDelete, "/api/v1/sites/1/dismissals/" + strings.Repeat("0", 64), "127.0.0.1:8730", "", http.StatusNotFound},
 		{http.MethodPost, "/api/v1/sites/1/dismissals", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
+		// And the scan routes. Site 1 and scan 1 do not exist, and an empty
+		// start request has no level.
+		{http.MethodPost, "/api/v1/sites/1/scans", "127.0.0.1:8730", "", http.StatusBadRequest},
+		{http.MethodPost, "/api/v1/sites/1/scans", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
+		{http.MethodGet, "/api/v1/sites/1/scans", "127.0.0.1:8730", "", http.StatusNotFound},
+		{http.MethodGet, "/api/v1/sites/1/scans", "evil.example:8730", "", http.StatusForbidden},
+		{http.MethodGet, "/api/v1/scans/1", "127.0.0.1:8730", "", http.StatusNotFound},
+		{http.MethodGet, "/api/v1/scans/1/findings", "127.0.0.1:8730", "", http.StatusNotFound},
+		{http.MethodPost, "/api/v1/scans/1/cancel", "127.0.0.1:8730", "", http.StatusNotFound},
+		{http.MethodPost, "/api/v1/scans/1/cancel", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
+		{http.MethodDelete, "/api/v1/scans/1", "127.0.0.1:8730", "", http.StatusNotFound},
+		{http.MethodDelete, "/api/v1/scans/1", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
 		// A cross-site write is refused on every route, whatever the path
 		// cleans to.
 		{http.MethodPost, "/", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
@@ -180,5 +357,61 @@ func TestServerGuardsEveryRoute(t *testing.T) {
 		if rec.Code != tc.want {
 			t.Errorf("%s %s with Host %s = %d, want %d", tc.method, tc.path, tc.host, rec.Code, tc.want)
 		}
+	}
+}
+
+// serveLoopback sends method path with a JSON body to handler as a same-origin
+// request on loopback, which the guard lets through.
+func serveLoopback(handler http.Handler, method, path string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader("{}"))
+	req.Host = "127.0.0.1:8730"
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestWrongMethodOnAnAPIRouteIs405(t *testing.T) {
+	handler := testServer(t, slog.New(slog.DiscardHandler)).Handler
+	cases := []struct{ method, path string }{
+		{http.MethodPatch, "/api/v1/sites/1"},
+		{http.MethodPost, "/api/v1/sites/1"},
+		{http.MethodPut, "/api/v1/sites"},
+		{http.MethodPut, "/api/v1/scans/1"},
+		{http.MethodPatch, "/api/v1/scans/1/cancel"},
+		{http.MethodDelete, "/api/v1/sites/1/scans"},
+		// The UI takes GET and HEAD alone.
+		{http.MethodPost, "/"},
+		{http.MethodPut, "/sites/1"},
+		{http.MethodPost, "/healthz"},
+	}
+	for _, tc := range cases {
+		rec := serveLoopback(handler, tc.method, tc.path)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s %s = %d, want 405 (body %.80q)", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+	// The UI still answers the page routes, whether or not it was built in.
+	for _, path := range []string{"/", "/sites/1"} {
+		if rec := serveLoopback(handler, http.MethodGet, path); rec.Code != http.StatusOK && rec.Code != http.StatusServiceUnavailable {
+			t.Errorf("GET %s = %d, want the UI's page or its 503", path, rec.Code)
+		}
+	}
+}
+
+func TestUnknownAPIPathIsAJSON404(t *testing.T) {
+	handler := testServer(t, slog.New(slog.DiscardHandler)).Handler
+	for _, path := range []string{"/api/", "/api/v1/nope", "/api/v2/sites", "/api/v1/sites/1/nope"} {
+		rec := serveLoopback(handler, http.MethodGet, path)
+		if rec.Code != http.StatusNotFound || rec.Header().Get("Content-Type") != "application/json" {
+			t.Errorf("GET %s = %d %s, want a JSON 404", path, rec.Code, rec.Header().Get("Content-Type"))
+			continue
+		}
+		if got, want := strings.TrimSpace(rec.Body.String()), `{"error":"no such API route","fields":{}}`; got != want {
+			t.Errorf("GET %s answered %s, want %s", path, got, want)
+		}
+	}
+	if rec := serveLoopback(handler, http.MethodHead, "/api/v1/nope"); rec.Code != http.StatusNotFound {
+		t.Errorf("HEAD /api/v1/nope = %d, want 404", rec.Code)
 	}
 }

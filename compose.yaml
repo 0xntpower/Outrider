@@ -19,8 +19,16 @@ services:
     restart: unless-stopped
     ports:
       - "${OUTRIDER_BIND:-127.0.0.1}:${OUTRIDER_PORT:-8730}:8730"
+    # The server reaches the scanners and egress through these volumes alone,
+    # and shares no network with them. It writes each scanner's jobs and the
+    # running scan's scope, and reads what egress refused.
     volumes:
       - "${OUTRIDER_DATA:-./data}:/data"
+      - "job-nuclei:/jobs/nuclei"
+      - "job-testssl:/jobs/testssl"
+      - "job-zap:/jobs/zap"
+      - "scope:/scope"
+      - "egress-log:/egress-log:ro"
     environment:
       # The host names the dashboard answers to besides loopback.
       OUTRIDER_HOSTS: ${OUTRIDER_HOSTS:-}
@@ -207,9 +215,10 @@ networks:
   outbound: {}
 
 volumes:
-  # The current scan's scope, which egress reads.
+  # The current scan's scope, which the server writes and egress reads.
   scope: {}
-  # The destinations egress refused, one file per scan.
+  # The destinations egress refused, one file per scan, which the server
+  # reads.
   egress-log: {}
   # nuclei's job directory, which the server writes jobs into.
   job-nuclei: {}
