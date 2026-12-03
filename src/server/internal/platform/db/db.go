@@ -135,6 +135,31 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 	return migrate(ctx, db, fsys)
 }
 
+// InTx runs fn in a transaction on db and commits it when fn returns nil.
+// When fn fails, InTx rolls the transaction back, so a failed write leaves
+// nothing behind, and returns fn's error as fn returned it. fn must use only
+// tx: the pool's one connection is the transaction's until it ends, so a call
+// on db would wait for it until ctx ends.
+func InTx(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) (err error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	defer func() {
+		// After a commit there is nothing left to roll back.
+		if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
+			err = errors.Join(err, fmt.Errorf("roll back: %w", rerr))
+		}
+	}()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	return nil
+}
+
 // migration is one file of the set: its version, the number before the
 // first underscore of its name, and its SQL.
 type migration struct {
