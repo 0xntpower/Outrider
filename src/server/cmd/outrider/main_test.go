@@ -139,6 +139,10 @@ func TestServerGuardsEveryRoute(t *testing.T) {
 		{http.MethodGet, "/api/v1/sites", "evil.example:8730", "", http.StatusForbidden},
 		// No route answers /api/ yet, and the guard already stands in front of it.
 		{http.MethodPost, "/api/v1/sites", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
+		// A cross-site write is refused on every route, whatever the path
+		// cleans to.
+		{http.MethodPost, "/", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
+		{http.MethodPost, "/api/..%2fx", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
 	}
 	for _, tc := range cases {
 		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader("{}"))

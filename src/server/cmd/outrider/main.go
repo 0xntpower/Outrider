@@ -5,8 +5,8 @@
 // dashboard and /healthz on OUTRIDER_LISTEN (default :8730) until SIGINT or
 // SIGTERM, drains in-flight requests and closes the database. It answers only
 // requests whose Host is loopback or an entry of OUTRIDER_HOSTS, a
-// comma-separated list of host or host:port, and refuses cross-site writes to
-// /api/ (see httpguard).
+// comma-separated list of host or host:port, and refuses cross-site writes
+// (see httpguard).
 // OUTRIDER_LOG_LEVEL (debug, info, warn or error, default info) sets the level
 // of its JSON log on stderr. `outrider healthcheck` probes that server and
 // exits 0 when it answers.
