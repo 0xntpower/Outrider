@@ -25,7 +25,7 @@ jobs:
   release:
     name: release
     runs-on: [self-hosted, beast-outrider]
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       # make.py labels every container it starts with the run, so the last
       # steps can remove what a cancelled run leaves behind.

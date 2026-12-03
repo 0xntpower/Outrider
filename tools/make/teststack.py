@@ -50,10 +50,16 @@ TESTTARGET_DIR = "deploy/testtarget"
 # How long a stack has to report every service it starts healthy.
 UP_TIMEOUT_S = 180.0
 DOCKER_TIMEOUT_S = 120.0
+# How long down gives each container to stop before it is killed. A test
+# stack keeps nothing, so a scanner taken down mid-job need not hand over its
+# findings, and compose.yaml's 3 minute stop_grace_period for that would
+# outlast DOCKER_TIMEOUT_S and leave the stack half removed.
+_STOP_TIMEOUT_S = 10
 
 # The server answers only the Host values OUTRIDER_HOSTS lists, and inside the
-# stack it is reached by its service name.
-_SERVER_HOSTS = "outrider:8730"
+# stack it is reached by its service name. The override lists this address,
+# and smoke's API client sends it.
+SERVER_ADDRESS = f"{SERVER}:8730"
 # Slot k of TEST_RANGE is 10.236.(3k).0/24 and the two /24s after it.
 _SLOTS = 84
 # What the daemon says when a pinned subnet overlaps a network it already has.
@@ -151,7 +157,7 @@ def override(  # noqa: PLR0913
 def _service_settings(service: str, subnets: Subnets) -> list[str]:
     """What the override sets on service beyond what it sets on every one."""
     if service == SERVER:
-        return ["    environment:", f"      OUTRIDER_HOSTS: {json.dumps(_SERVER_HOSTS)}"]
+        return ["    environment:", f"      OUTRIDER_HOSTS: {json.dumps(SERVER_ADDRESS)}"]
     if service == EGRESS:
         cidr = json.dumps(subnets.outbound)
         return ["    environment:", f"      OUTRIDER_EGRESS_TEST_ALLOW_CIDR: {cidr}"]
@@ -326,7 +332,9 @@ def _up_once(stack: Stack, start: Sequence[str], wait_s: float) -> runner.RunRes
 
 def _down(stack: Stack) -> bool:
     """Take the stack down with its volumes, and say whether it went."""
-    down = stack.compose(["down", "--volumes", "--remove-orphans"])
+    down = stack.compose(
+        ["down", "--volumes", "--remove-orphans", "--timeout", str(_STOP_TIMEOUT_S)]
+    )
     if down.ok:
         output.detail(f"removed {stack.project}")
     else:
