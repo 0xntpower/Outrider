@@ -1,5 +1,5 @@
 import { apiFetch } from "./client"
-import { isSite, isSiteList, type Site } from "./types"
+import { isNothing, isSite, isSiteList, type Site } from "./types"
 
 // Query keys nest under the sites list, so invalidating sitesKey reaches
 // every site and its scans.
@@ -12,8 +12,6 @@ export interface SiteDraft {
   name: string
   urls: string[]
 }
-
-const isNothing = (value: unknown): value is undefined => value === undefined
 
 export function listSites(): Promise<Site[]> {
   return apiFetch("/api/v1/sites", isSiteList)

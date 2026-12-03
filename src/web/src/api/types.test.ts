@@ -1,5 +1,13 @@
 import { describe, expect, test } from "vitest"
-import { isHealth, isScan, isScanList, isScanView, isSite, isSiteList } from "./types"
+import {
+  isFindingsView,
+  isHealth,
+  isScan,
+  isScanList,
+  isScanView,
+  isSite,
+  isSiteList,
+} from "./types"
 
 const site = {
   id: 1,
@@ -136,5 +144,93 @@ describe("isScanView", () => {
     ["a scan that is not valid", { ...view, status: "paused" }],
   ])("refuses %s", (_name, value) => {
     expect(isScanView(value)).toBe(false)
+  })
+})
+
+describe("isFindingsView", () => {
+  // A finding with every optional field, as the server sends one.
+  const full = {
+    id: 31,
+    fingerprint: "a".repeat(64),
+    scanner: "zap",
+    rule_id: "40012",
+    host: "example.com",
+    title: "Cross Site Scripting (Reflected)",
+    severity: "high",
+    confidence: "medium",
+    cwe: 79,
+    description: "The page echoes the parameter.",
+    solution: "Encode the output.",
+    references: ["https://owasp.org/www-community/attacks/xss/"],
+    locations: [
+      { url: "https://example.com/search", method: "GET", param: "q", evidence: "<script>" },
+    ],
+    location_count: 4,
+    partial: true,
+    new: true,
+    unknown: false,
+    dismissed: false,
+    dismissal_reason: "",
+  }
+  // The server leaves the empty optional fields out of the JSON.
+  const bare = {
+    id: 32,
+    fingerprint: "b".repeat(64),
+    scanner: "testssl",
+    rule_id: "BREACH",
+    host: "example.com",
+    title: "BREACH",
+    severity: "medium",
+    locations: [{ url: "https://example.com/" }],
+    location_count: 1,
+    new: false,
+    unknown: true,
+    dismissed: true,
+    dismissal_reason: "Compression is off at the CDN",
+  }
+  const {
+    new: _new,
+    unknown: _unknown,
+    dismissed: _dismissed,
+    dismissal_reason: _reason,
+    ...fixed
+  } = full
+  const view = {
+    has_baseline: true,
+    baseline_scan_id: 7,
+    findings: [full, bare],
+    fixed: [fixed],
+    dismissed_count: 1,
+  }
+
+  test("takes a scan's findings compared with a baseline", () => {
+    expect(isFindingsView(view)).toBe(true)
+  })
+
+  test("takes findings with no baseline, which leaves its id out", () => {
+    expect(
+      isFindingsView({ has_baseline: false, findings: [], fixed: [], dismissed_count: 0 }),
+    ).toBe(true)
+  })
+
+  test.each(["critical", "high", "medium", "low", "info"])("takes the severity %s", (severity) => {
+    expect(isFindingsView({ ...view, findings: [{ ...full, severity }] })).toBe(true)
+  })
+
+  test.each([
+    ["an unknown severity", { ...view, findings: [{ ...full, severity: "severe" }] }],
+    ["a finding without its marks", { ...view, findings: [fixed] }],
+    ["a CWE that is text", { ...view, findings: [{ ...full, cwe: "79" }] }],
+    ["references that are not text", { ...view, findings: [{ ...full, references: [1] }] }],
+    ["a location without a URL", { ...view, findings: [{ ...full, locations: [{}] }] }],
+    ["a missing location count", { ...view, findings: [{ ...full, location_count: undefined }] }],
+    ["a partial mark that is text", { ...view, findings: [{ ...full, partial: "yes" }] }],
+    ["a reason that is not text", { ...view, findings: [{ ...bare, dismissal_reason: null }] }],
+    ["a fixed finding that is not valid", { ...view, fixed: [{ ...fixed, title: undefined }] }],
+    ["a baseline id that is text", { ...view, baseline_scan_id: "7" }],
+    ["a missing dismissed count", { ...view, dismissed_count: undefined }],
+    ["missing findings", { ...view, findings: undefined }],
+  ])("refuses %s", (_name, value) => {
+    expect(isFindingsView(value)).toBe(false)
   })
 })

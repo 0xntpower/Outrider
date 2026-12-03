@@ -43,6 +43,7 @@ import {
 } from "~/components/primitives/table"
 import { BackLink } from "~/components/ui/back-link"
 import { Button } from "~/components/ui/button"
+import { Findings } from "~/components/ui/findings"
 import { LoadError } from "~/components/ui/load-error"
 import { RunStateBadge, ScanStatusBadge } from "~/components/ui/status-badge"
 import { Time } from "~/components/ui/time"
@@ -50,8 +51,8 @@ import { Time } from "~/components/ui/time"
 type CancelMutation = UseMutationResult<undefined, Error, number>
 
 /** One scan: its progress per scanner, cancelling it while it runs, the
- *  destinations egress refused, and its export. The scan is polled every 2 s
- *  until it ends. */
+ *  destinations egress refused, its findings, and its export. The scan is
+ *  polled every 2 s until it ends. */
 export function ScanPage() {
   const params = useParams<{ id: string }>()
   const scanId = () => Number(params.id)
@@ -155,6 +156,7 @@ function ScanBody(props: { scan: ScanView }) {
       <Show when={props.scan.coverage_warning}>
         <Refusals refusals={props.scan.refusals} />
       </Show>
+      <Findings scan={props.scan} />
     </>
   )
 }

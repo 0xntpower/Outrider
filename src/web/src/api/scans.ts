@@ -1,5 +1,6 @@
 import { apiFetch } from "./client"
 import {
+  isNothing,
   isScan,
   isScanList,
   isScanView,
@@ -34,8 +35,6 @@ export interface ScanStart {
   confirm_attack: boolean
   headers: SessionHeader[]
 }
-
-const isNothing = (value: unknown): value is undefined => value === undefined
 
 /** The site's scans, newest first. */
 export function listSiteScans(siteId: number): Promise<Scan[]> {
