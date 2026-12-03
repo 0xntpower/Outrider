@@ -1,6 +1,6 @@
 import { render, screen, waitFor, within } from "@solidjs/testing-library"
 import userEvent from "@testing-library/user-event"
-import { expect, test } from "vitest"
+import { expect, test, vi } from "vitest"
 import { App } from "~/App"
 import { type Handler, json, noContent, pending, stubApi } from "~/test/api"
 
@@ -72,7 +72,39 @@ test("a site that does not exist says so", async () => {
   openSite({ "GET /api/v1/sites/1": json({ error: "no such site", fields: {} }, 404) })
   const alert = await screen.findByRole("alert")
   expect(within(alert).getByText("Site could not be loaded")).toBeInTheDocument()
-  expect(within(alert).getByText("no such site")).toBeInTheDocument()
+  expect(
+    within(alert).getByText(
+      "no such site. Go back to the sites list, as it may have been deleted.",
+    ),
+  ).toBeInTheDocument()
+})
+
+test("a failed refetch keeps the site, its scans and an open delete dialog", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  let site: Handler = json(example)
+  let scans: Handler = json([running, completed])
+  stubApi({
+    "GET /api/v1/sites/1": (init) => site(init),
+    "GET /api/v1/sites/1/scans": (init) => scans(init),
+  })
+  history.pushState(null, "", "/sites/1")
+  render(() => <App />)
+  const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+  await screen.findByRole("row", { name: /Attack/ })
+  await user.click(screen.getByRole("button", { name: "Delete site" }))
+  await screen.findByRole("alertdialog", { name: "Delete Example?" })
+  site = json({ error: "internal error", fields: {} }, 500)
+  scans = site
+  // The owner comes back to the tab, which refetches the stale site and scans.
+  window.dispatchEvent(new Event("visibilitychange"))
+  await vi.advanceTimersByTimeAsync(10_000)
+  expect(screen.getByRole("alertdialog", { name: "Delete Example?" })).toBeInTheDocument()
+  expect(
+    screen.getByRole("heading", { level: 1, name: "Example", hidden: true }),
+  ).toBeInTheDocument()
+  expect(screen.getByRole("row", { name: /Attack/, hidden: true })).toBeInTheDocument()
+  expect(screen.queryByText("Site could not be loaded")).not.toBeInTheDocument()
+  expect(screen.queryByText("Scans could not be loaded")).not.toBeInTheDocument()
 })
 
 test("deleting a site asks first, and Cancel keeps it", async () => {

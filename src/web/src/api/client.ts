@@ -4,8 +4,9 @@ import { isErrorBody } from "./types"
 // skeleton left up for good.
 const timeoutMs = 10_000
 
-/** An error answer from Outrider: its status, its message, and what is wrong
- *  with each request field it names, keyed as the server keys them. */
+/** An error answer from Outrider: its status, a message for the owner that
+ *  names the next step, and what is wrong with each request field it names,
+ *  keyed as the server keys them. */
 export class ApiError extends Error {
   status: number
   fields: Record<string, string>
@@ -18,16 +19,25 @@ export class ApiError extends Error {
   }
 }
 
+/** Outrider did not answer within the timeout. A retry would wait as long
+ *  again, so queries do not retry it. */
+export class ApiTimeoutError extends Error {
+  constructor() {
+    super("Outrider did not answer within 10 s. Check that it is running, then retry.")
+    this.name = "ApiTimeoutError"
+  }
+}
+
 /**
  * Sends a request to Outrider's API and answers its JSON body once guard
  * accepts it, or undefined for a 204. A write, any method but GET, goes out
  * marked as JSON whether it has a body or not, since the server's request
  * guard refuses a write that is not. The request gives up after 10 s.
  *
- * Throws an ApiError for an error answer, with the server's message and
- * fields when it sent its error body, and an Error that names the next step
- * when Outrider cannot be reached, does not answer in time, or answers with
- * a body that is not the expected JSON.
+ * Every error it throws has a message for the owner that names the next
+ * step: an ApiError for an error answer (see answerMessage), an
+ * ApiTimeoutError when no answer came in time, and an Error when Outrider
+ * cannot be reached or answers with a body that is not the expected JSON.
  */
 export async function apiFetch<T>(
   path: string,
@@ -40,9 +50,7 @@ export async function apiFetch<T>(
   try {
     response = await fetch(path, { ...init, headers, signal: AbortSignal.timeout(timeoutMs) })
   } catch (error) {
-    if (error instanceof DOMException && error.name === "TimeoutError") {
-      throw new Error("Outrider did not answer within 10 s. Check that it is running, then retry.")
-    }
+    if (error instanceof DOMException && error.name === "TimeoutError") throw new ApiTimeoutError()
     // fetch rejects with a TypeError when the request never got an answer.
     if (error instanceof TypeError) {
       throw new Error("Outrider could not be reached. Check that it is running, then retry.")
@@ -51,12 +59,42 @@ export async function apiFetch<T>(
   }
   const body = await readBody(response)
   if (!response.ok) {
-    if (isErrorBody(body)) throw new ApiError(response.status, body.error, body.fields)
-    throw new ApiError(response.status, `Outrider answered ${response.status}.`, {})
+    const fields = isErrorBody(body) ? body.fields : {}
+    throw new ApiError(response.status, answerMessage(response.status, body), fields)
   }
-  if (body === notJSON) throw new Error(`Outrider's answer to ${path} is not JSON.`)
-  if (!guard(body)) throw new Error(`Outrider's answer to ${path} has an unexpected shape.`)
+  // A body the UI cannot read is most likely a page loaded before the server
+  // changed, which a reload replaces.
+  if (body === notJSON) {
+    throw new Error(`Outrider's answer to ${path} is not JSON. Reload the page, then retry.`)
+  }
+  if (!guard(body)) {
+    throw new Error(
+      `Outrider's answer to ${path} has an unexpected shape. Reload the page, then retry.`,
+    )
+  }
   return body
+}
+
+/**
+ * The owner's message for an error answer with status and body. A refusal in
+ * the API's error body keeps the server's message, which names the fix,
+ * and a record that is gone (404) adds the way back. The API's 5xx says only
+ * "internal error", so it becomes where to look. An answer without the error
+ * body came from something in front of the API: the request guard refusing
+ * a request (4xx), or a proxy whose upstream is down (5xx).
+ */
+function answerMessage(status: number, body: unknown): string {
+  if (status >= 500) {
+    return isErrorBody(body)
+      ? "Outrider failed on this request. Check its log for the cause, then retry."
+      : `Outrider answered ${status}. Check that it is running, then retry.`
+  }
+  if (!isErrorBody(body)) {
+    return `Outrider refused the request with ${status}. Reload the page, then retry.`
+  }
+  if (status === 404)
+    return `${body.error}. Go back to the sites list, as it may have been deleted.`
+  return body.error
 }
 
 const notJSON = Symbol("not JSON")

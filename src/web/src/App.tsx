@@ -1,7 +1,7 @@
 import { createRouter } from "@solidjs/router"
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/solid-query"
 import { Match, type ParentProps, Switch } from "solid-js"
-import { ApiError, apiFetch } from "~/api/client"
+import { ApiError, ApiTimeoutError, apiFetch } from "~/api/client"
 import { isHealth } from "~/api/types"
 import { Skeleton } from "~/components/primitives/skeleton"
 import { Button } from "~/components/ui/button"
@@ -23,8 +23,10 @@ const Router = createRouter({
 })
 
 /** Retries a failed query up to three times, unless Outrider refused the
- *  request (a 4xx), which it would refuse again. */
+ *  request (a 4xx), which it would refuse again, or did not answer within
+ *  the timeout, which each retry would wait out again. */
 function retryUnlessRefused(failureCount: number, error: Error): boolean {
+  if (error instanceof ApiTimeoutError) return false
   return failureCount < 3 && !(error instanceof ApiError && error.status < 500)
 }
 
