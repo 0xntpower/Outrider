@@ -22,16 +22,17 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
-	"runtime/debug"
-	"strconv"
 	"syscall"
 	"time"
 
 	"outrider/internal/egress"
 	"outrider/internal/platform/buildinfo"
+	"outrider/internal/platform/httpserve"
+	"outrider/internal/platform/logging"
 )
 
 const (
+	listenEnv        = "OUTRIDER_EGRESS_LISTEN"
 	defaultListen    = ":3128"
 	defaultScopeFile = "/scope/scope.json"
 	defaultLogDir    = "/log"
@@ -46,9 +47,6 @@ const (
 	// shutdownTimeout bounds the drain after a signal. A request still
 	// running then is cut off.
 	shutdownTimeout = 15 * time.Second
-	// healthcheckTimeout bounds the whole probe, from connect to the last
-	// body byte.
-	healthcheckTimeout = 3 * time.Second
 )
 
 func main() {
@@ -89,7 +87,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 		logDir:    orDefault(getenv("OUTRIDER_EGRESS_LOG_DIR"), defaultLogDir),
 	}
 	var errs []error
-	if _, err := listenPort(cfg.listen); err != nil {
+	if _, err := httpserve.ListenPort(listenEnv, cfg.listen); err != nil {
 		errs = append(errs, err)
 	}
 	if s := getenv("OUTRIDER_EGRESS_TEST_ALLOW_CIDR"); s != "" {
@@ -99,7 +97,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 			cfg.testAllow = prefix.Masked()
 		}
 	}
-	level, err := parseLogLevel(getenv("OUTRIDER_LOG_LEVEL"))
+	level, err := logging.ParseLevel(getenv("OUTRIDER_LOG_LEVEL"))
 	if err != nil {
 		errs = append(errs, err)
 	}
@@ -117,45 +115,7 @@ func orDefault(s, def string) string {
 // listenAddr is OUTRIDER_EGRESS_LISTEN, or defaultListen when it is unset or
 // empty.
 func listenAddr(getenv func(string) string) string {
-	return orDefault(getenv("OUTRIDER_EGRESS_LISTEN"), defaultListen)
-}
-
-// listenPort is the port of listen, which must be host:port with a numeric
-// port from 1 to 65535. The host may be empty. Port 0, a random port, is
-// refused because the healthcheck could not find it.
-func listenPort(listen string) (int, error) {
-	_, port, err := net.SplitHostPort(listen)
-	if err != nil {
-		return 0, fmt.Errorf("OUTRIDER_EGRESS_LISTEN %q is not host:port: %w", listen, err)
-	}
-	n, err := strconv.Atoi(port)
-	if err != nil {
-		return 0, fmt.Errorf("OUTRIDER_EGRESS_LISTEN %q: port %q is not a number: %w", listen, port, err)
-	}
-	if n < 1 || n > 65535 {
-		return 0, fmt.Errorf("OUTRIDER_EGRESS_LISTEN %q: port %d is not from 1 to 65535", listen, n)
-	}
-	return n, nil
-}
-
-// parseLogLevel reads OUTRIDER_LOG_LEVEL. Empty means info.
-func parseLogLevel(s string) (slog.Level, error) {
-	switch s {
-	case "debug":
-		return slog.LevelDebug, nil
-	case "", "info":
-		return slog.LevelInfo, nil
-	case "warn":
-		return slog.LevelWarn, nil
-	case "error":
-		return slog.LevelError, nil
-	}
-	return slog.LevelInfo, fmt.Errorf("OUTRIDER_LOG_LEVEL %q is not one of debug, info, warn, error", s)
-}
-
-// newLogger is the process's JSON logger on stderr.
-func newLogger(level slog.Level) *slog.Logger {
-	return slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	return orDefault(getenv(listenEnv), defaultListen)
 }
 
 // runServer loads the config, listens, and serves the proxy until ctx is
@@ -164,10 +124,10 @@ func runServer(ctx context.Context, getenv func(string) string) int {
 	cfg, err := loadConfig(getenv)
 	if err != nil {
 		// The configured level is unknown while the config is bad.
-		newLogger(slog.LevelInfo).ErrorContext(ctx, "invalid configuration", "error", err)
+		logging.New(slog.LevelInfo).ErrorContext(ctx, "invalid configuration", "error", err)
 		return 1
 	}
-	logger := newLogger(cfg.logLevel)
+	logger := logging.New(cfg.logLevel)
 	if cfg.testAllow.IsValid() {
 		logger.WarnContext(ctx, "OUTRIDER_EGRESS_TEST_ALLOW_CIDR is set, so egress admits these addresses although they are not public, which only a test may do",
 			"cidr", cfg.testAllow.String())
@@ -194,7 +154,7 @@ func runServer(ctx context.Context, getenv func(string) string) int {
 		TestAllow: cfg.testAllow,
 		Logger:    logger,
 	}
-	return serve(ctx, logger, newServer(logger, proxy), ln)
+	return httpserve.Serve(ctx, logger, newServer(logger, proxy), ln, shutdownTimeout)
 }
 
 // newServer is the HTTP server that runs proxy. Shutdown leaves the tunnels
@@ -214,84 +174,9 @@ func newServer(logger *slog.Logger, proxy *egress.Proxy) *http.Server {
 	return srv
 }
 
-// serve runs srv on ln until ctx is cancelled, then drains in-flight requests
-// for up to shutdownTimeout. It returns 0 after a clean drain, and 1 when
-// serving stops on its own or the drain fails.
-func serve(ctx context.Context, logger *slog.Logger, srv *http.Server, ln net.Listener) int {
-	served := goSafe(func() error { return srv.Serve(ln) })
-	select {
-	case err := <-served:
-		logger.ErrorContext(ctx, "server stopped unexpectedly", "error", err)
-		return 1
-	case <-ctx.Done():
-	}
-	logger.InfoContext(ctx, "shutting down", "deadline", shutdownTimeout.String())
-	// ctx is already cancelled, and the drain still needs a deadline of its own.
-	drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
-	defer cancel()
-	shutdownErr := srv.Shutdown(drainCtx)
-	// Serve returns as soon as Shutdown closes the listener, so this wait is
-	// short, and the goroutine has ended once it is over.
-	serveErr := <-served
-	if shutdownErr != nil {
-		logger.ErrorContext(ctx, "drain did not finish", "error", shutdownErr)
-		return 1
-	}
-	if !errors.Is(serveErr, http.ErrServerClosed) {
-		logger.ErrorContext(ctx, "server stopped with an error", "error", serveErr)
-		return 1
-	}
-	logger.InfoContext(ctx, "stopped")
-	return 0
-}
-
-// goSafe runs fn in a goroutine and delivers its result on the returned
-// channel. A panic in fn is delivered as an error carrying the stack instead
-// of crashing the process. The channel holds that one value, so the goroutine
-// ends whether or not its owner still receives.
-func goSafe(fn func() error) <-chan error {
-	done := make(chan error, 1)
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				done <- fmt.Errorf("panic: %v\n%s", r, debug.Stack())
-			}
-		}()
-		done <- fn()
-	}()
-	return done
-}
-
 // healthcheck probes the proxy that OUTRIDER_EGRESS_LISTEN in getenv
-// configures and returns the exit code. It is the runtime image's health
-// check, since the image has no shell or curl. A bad OUTRIDER_EGRESS_LISTEN
-// fails it, saying why on out.
+// configures and returns the exit code. A bad OUTRIDER_EGRESS_LISTEN fails
+// it, saying why on out.
 func healthcheck(ctx context.Context, getenv func(string) string, out io.Writer) int {
-	port, err := listenPort(listenAddr(getenv))
-	if err != nil {
-		fmt.Fprintf(out, "healthcheck: %v\n", err)
-		return 1
-	}
-	// ponytail: always loopback, which reaches a proxy on every interface
-	// (":3128", "0.0.0.0:3128"). A proxy bound to one other address would
-	// need that address here.
-	url := "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(port)) + "/healthz"
-	ctx, cancel := context.WithTimeout(ctx, healthcheckTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		fmt.Fprintf(out, "healthcheck: %v\n", err)
-		return 1
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		fmt.Fprintf(out, "healthcheck: %v\n", err)
-		return 1
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		fmt.Fprintf(out, "healthcheck: %s answered %s\n", url, resp.Status)
-		return 1
-	}
-	return 0
+	return httpserve.Healthcheck(ctx, listenEnv, listenAddr(getenv), out)
 }
