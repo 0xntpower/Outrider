@@ -7,6 +7,7 @@ package runner
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -51,7 +53,8 @@ type Adapter interface {
 	// directory, and returns the command unstarted, built with exec.Command
 	// and with Stdout and Stderr unset. The runner owns the process from then
 	// on: it starts it in a process group of its own, reads its output and
-	// stops it. ctx bounds only the preparation.
+	// stops it. ctx, which ends at the job's deadline at the latest, bounds
+	// only the preparation.
 	Command(ctx context.Context, j job.Job, work string) (*exec.Cmd, error)
 	// Progress returns the phase text that one line of the tool's output
 	// shows, such as "spidering", or "" for a line that shows none.
@@ -59,7 +62,8 @@ type Adapter interface {
 	// ExitOK reports whether the tool's exit code means it finished its run.
 	ExitOK(code int) bool
 	// Findings reads the normalized findings from what the tool left in work.
-	// The runner calls it once after the tool exits, for any reason.
+	// The runner calls it once after the tool exits, for any reason, with a
+	// deadline of its own on ctx, since the job's may have passed.
 	Findings(ctx context.Context, j job.Job, work string) ([]finding.Finding, error)
 	// Version returns the tool's own version.
 	Version(ctx context.Context) (string, error)
@@ -128,8 +132,11 @@ func (s stopReason) String() string {
 }
 
 // result is how a job ended. An abandoned job has nothing else to report.
+// partial is set when the runner stopped the tool, so its findings may be
+// incomplete.
 type result struct {
 	abandoned bool
+	partial   bool
 	state     job.State
 	err       error
 	phase     string
@@ -227,7 +234,11 @@ func (r *Runner) runJob(ctx context.Context, j job.Job) {
 	logger := r.Logger.With("job_id", j.ID)
 	logger.InfoContext(ctx, "job started", "job", j)
 	res := r.execute(ctx, logger, j)
-	if res.abandoned {
+	// The server may abandon the job after the tool exited, while its
+	// output drains and its findings are read. finish would then write into
+	// the next job's directory and remove the next job's job.json, so the
+	// check runs again here, just before the first write.
+	if res.abandoned || r.abandoned(ctx, logger, j) {
 		r.abandon(ctx, logger)
 		return
 	}
@@ -238,10 +249,10 @@ func (r *Runner) runJob(ctx context.Context, j job.Job) {
 // server or to the next job now, so nothing is written for this one, and only
 // its work/ goes.
 func (r *Runner) abandon(ctx context.Context, logger *slog.Logger) {
-	logger.WarnContext(ctx, "job abandoned by the server")
 	if err := r.Dir.RemoveWork(); err != nil {
 		logger.ErrorContext(ctx, "cannot remove the work directory", "error", err)
 	}
+	logger.WarnContext(ctx, "job abandoned by the server")
 }
 
 // execute runs the tool for j and collects its findings.
@@ -283,7 +294,7 @@ type tool struct {
 // stderr on one pipe whose lines go to the debug log and through Progress.
 // Each line's session values are redacted first.
 func (r *Runner) start(ctx context.Context, logger *slog.Logger, j job.Job, work string) (*tool, error) {
-	cmd, err := r.Adapter.Command(ctx, j, work)
+	cmd, err := r.command(ctx, j, work)
 	if err != nil {
 		return nil, fmt.Errorf("prepare the tool: %w", err)
 	}
@@ -320,17 +331,33 @@ func (r *Runner) start(ctx context.Context, logger *slog.Logger, j job.Job, work
 	return t, nil
 }
 
+// command asks the adapter for the tool's command, with the preparation
+// bounded by the job's deadline.
+func (r *Runner) command(ctx context.Context, j job.Job, work string) (*exec.Cmd, error) {
+	ctx, cancel := context.WithDeadline(ctx, j.Deadline)
+	defer cancel()
+	return r.Adapter.Command(ctx, j, work)
+}
+
 // redactor replaces each session value with [redacted]. A tool may echo the
-// headers it sends.
+// headers it sends, in its output and in the errors its run ends with.
+// Longer values go first: at one position the Replacer takes the first value
+// that matches, so a value that starts another would leave the other's tail
+// in clear.
 //
 // ponytail: exact values only, so a value the tool prints encoded or in part
 // gets through. That is why tool output is logged at debug level alone.
 func redactor(h job.Headers) *strings.Replacer {
-	pairs := make([]string, 0, 2*len(h))
+	values := make([]string, 0, len(h))
 	for _, hd := range h {
 		if hd.Value != "" {
-			pairs = append(pairs, hd.Value, "[redacted]")
+			values = append(values, hd.Value)
 		}
+	}
+	slices.SortFunc(values, func(a, b string) int { return cmp.Compare(len(b), len(a)) })
+	pairs := make([]string, 0, 2*len(values))
+	for _, v := range values {
+		pairs = append(pairs, v, "[redacted]")
 	}
 	return strings.NewReplacer(pairs...)
 }
@@ -468,11 +495,11 @@ func (t *tool) closeOutput(ctx context.Context, logger *slog.Logger) {
 func (r *Runner) outcome(stop stopReason, ps *os.ProcessState, waitErr error) result {
 	switch stop {
 	case stopCancel:
-		return result{state: job.Cancelled}
+		return result{state: job.Cancelled, partial: true}
 	case stopDeadline:
-		return result{state: job.TimedOut}
+		return result{state: job.TimedOut, partial: true}
 	case stopShutdown:
-		return result{state: job.Failed, err: errStopped}
+		return result{state: job.Failed, err: errStopped, partial: true}
 	case stopAbandoned:
 		return result{abandoned: true}
 	}
@@ -488,21 +515,23 @@ func (r *Runner) outcome(stop stopReason, ps *os.ProcessState, waitErr error) re
 }
 
 // collect reads the findings once the tool is gone. A failure to read them
-// fails the run, unless it was cancelled or timed out, whose state stands with
-// the failure noted. Every finding of a cancelled or timed-out run is partial.
+// fails the run, unless the runner stopped the tool, whose state stands with
+// the failure noted. Every finding of a run the runner stopped (cancelled,
+// timed out, or cut off by the runner's own shutdown) is partial.
 func (r *Runner) collect(ctx context.Context, j job.Job, work string, res *result) {
-	// A runner that is stopping still collects what the tool found.
+	// A runner that is stopping still collects what the tool found, and a
+	// run that timed out is past the job's deadline, so the read gets a
+	// deadline of its own.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), findingsTimeout)
 	defer cancel()
 	found, err := r.Adapter.Findings(ctx, j, work)
-	stopped := res.state == job.Cancelled || res.state == job.TimedOut
 	if err != nil {
 		res.err = errors.Join(res.err, fmt.Errorf("read the tool's findings: %w", err))
-		if !stopped {
+		if !res.partial {
 			res.state = job.Failed
 		}
 	}
-	if stopped {
+	if res.partial {
 		for i := range found {
 			found[i].Partial = true
 		}
@@ -523,7 +552,9 @@ func (r *Runner) finish(ctx context.Context, logger *slog.Logger, j job.Job, res
 	}
 	s := job.Status{JobID: j.ID, State: res.state, Phase: res.phase}
 	if res.err != nil {
-		s.Error = res.err.Error()
+		// An adapter's error can quote the tool's output, and status.json
+		// reaches the server's database.
+		s.Error = redactor(j.Headers).Replace(res.err.Error())
 	}
 	r.writeFinal(ctx, logger, s)
 	r.cleanup(ctx, logger)
