@@ -19,8 +19,9 @@
 // (default /scope/scope.json), reads what egress refused from
 // OUTRIDER_EGRESS_LOG_DIR (default /egress-log), and has the scanners send
 // their requests through OUTRIDER_EGRESS_PROXY (default
-// http://outrider-egress:3128). A job or scope directory that does not exist
-// fails the start.
+// http://outrider-egress:3128). A job directory, the scope file's directory or
+// the egress log directory that is missing, or is not a directory, fails the
+// start.
 package main
 
 import (
@@ -169,10 +170,10 @@ func listenAddr(getenv func(string) string) string {
 	return defaultListen
 }
 
-// runServer loads the config, opens the database, recovers the scans a
-// restart interrupted, listens, and serves and runs the scan worker until ctx
-// is cancelled. It closes the database after the drain and the worker's stop,
-// and returns the exit code.
+// runServer loads the config, opens the database, checks the scan
+// directories, recovers the scans a restart interrupted, listens, and serves
+// and runs the scan worker until ctx is cancelled. It closes the database
+// after the drain and the worker's stop, and returns the exit code.
 func runServer(ctx context.Context, getenv func(string) string) (code int) {
 	cfg, err := loadConfig(getenv)
 	if err != nil {
@@ -194,6 +195,10 @@ func runServer(ctx context.Context, getenv func(string) string) (code int) {
 			code = 1
 		}
 	}()
+	if err := checkDirs(cfg); err != nil {
+		logger.ErrorContext(ctx, "cannot use the scan directories", "error", err)
+		return 1
+	}
 	srv, scans, err := newServer(logger, cfg, database)
 	if err != nil {
 		logger.ErrorContext(ctx, "cannot set up the server", "error", err)
@@ -224,6 +229,31 @@ func runServer(ctx context.Context, getenv func(string) string) (code int) {
 		"egress_proxy", cfg.egressProxy,
 	)
 	return serve(ctx, logger, srv, ln, scans)
+}
+
+// checkDirs fails unless every directory the scan service uses is there and
+// is a directory: each scanner's job directory, the scope file's directory and
+// the egress log directory. The error names each one that is not, with the
+// setting it comes from. Recover would catch a missing job or scope directory
+// too, but nothing at the start reads the egress log.
+func checkDirs(cfg config) error {
+	type dir struct{ setting, path string }
+	dirs := make([]dir, 0, len(scanners)+2)
+	for _, name := range scanners {
+		dirs = append(dirs, dir{jobsDirEnv, filepath.Join(cfg.jobsDir, name)})
+	}
+	dirs = append(dirs, dir{scopeFileEnv, filepath.Dir(cfg.scopeFile)}, dir{egressLogDirEnv, cfg.egressLogDir})
+	var errs []error
+	for _, d := range dirs {
+		info, err := os.Stat(d.path)
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Errorf("%s: %w", d.setting, err))
+		case !info.IsDir():
+			errs = append(errs, fmt.Errorf("%s: %s is not a directory", d.setting, d.path))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // serve runs the scan worker and srv on ln until ctx is cancelled, or until

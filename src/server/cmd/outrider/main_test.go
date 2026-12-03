@@ -96,10 +96,11 @@ func freeAddr(t *testing.T) string {
 
 func TestRunServerExitsOneWhenRecoverFails(t *testing.T) {
 	vars := scanEnv(t)
-	// zap's job directory is missing, so Recover cannot clear it. A server
-	// that skipped Recover would serve until ctx ends and then exit 0.
-	if err := os.Remove(filepath.Join(vars["OUTRIDER_JOBS_DIR"], "zap")); err != nil {
-		t.Fatalf("remove zap's job directory: %v", err)
+	// The scope file is a directory with a file in it, which Recover cannot
+	// remove when it clears the scope. A server that skipped Recover would
+	// serve until ctx ends and then exit 0.
+	if err := os.MkdirAll(filepath.Join(vars["OUTRIDER_SCOPE_FILE"], "planted"), 0o700); err != nil {
+		t.Fatalf("plant a directory at the scope file: %v", err)
 	}
 	vars["OUTRIDER_LISTEN"] = freeAddr(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -107,6 +108,62 @@ func TestRunServerExitsOneWhenRecoverFails(t *testing.T) {
 	if code := runServer(ctx, env(vars)); code != 1 {
 		t.Fatalf("exit = %d when Recover fails, want 1", code)
 	}
+}
+
+func TestRunServerExitsOneWhenAScanDirectoryIsMissing(t *testing.T) {
+	cases := []struct {
+		name, setting string
+		// spoil breaks one directory of the environment vars.
+		spoil func(t *testing.T, vars map[string]string) (path string)
+	}{
+		{"a job directory missing", "OUTRIDER_JOBS_DIR", func(t *testing.T, vars map[string]string) string {
+			return remove(t, filepath.Join(vars["OUTRIDER_JOBS_DIR"], "testssl"))
+		}},
+		{"the scope file's directory missing", "OUTRIDER_SCOPE_FILE", func(t *testing.T, vars map[string]string) string {
+			return remove(t, filepath.Dir(vars["OUTRIDER_SCOPE_FILE"]))
+		}},
+		{"the egress log directory missing", "OUTRIDER_EGRESS_LOG_DIR", func(t *testing.T, vars map[string]string) string {
+			return remove(t, vars["OUTRIDER_EGRESS_LOG_DIR"])
+		}},
+		{"the egress log directory a file", "OUTRIDER_EGRESS_LOG_DIR", func(t *testing.T, vars map[string]string) string {
+			path := remove(t, vars["OUTRIDER_EGRESS_LOG_DIR"])
+			if err := os.WriteFile(path, nil, 0o600); err != nil {
+				t.Fatalf("write %s: %v", path, err)
+			}
+			return path
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vars := scanEnv(t)
+			path := tc.spoil(t, vars)
+			vars["OUTRIDER_LISTEN"] = freeAddr(t)
+			cfg, err := loadConfig(env(vars))
+			if err != nil {
+				t.Fatalf("loadConfig: %v", err)
+			}
+			if err := checkDirs(cfg); err == nil || !strings.Contains(err.Error(), tc.setting) ||
+				!strings.Contains(err.Error(), path) {
+				t.Fatalf("checkDirs = %v, want an error naming %s and %s", err, tc.setting, path)
+			}
+			// A server that skipped the check would serve until ctx ends and
+			// then exit 0.
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if code := runServer(ctx, env(vars)); code != 1 {
+				t.Fatalf("exit = %d, want 1", code)
+			}
+		})
+	}
+}
+
+// remove removes the directory at path and returns path.
+func remove(t *testing.T, path string) string {
+	t.Helper()
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("remove %s: %v", path, err)
+	}
+	return path
 }
 
 // waitFor polls cond until it holds, and fails the test after 10 s.

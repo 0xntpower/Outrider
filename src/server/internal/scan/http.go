@@ -37,7 +37,8 @@ type handler struct {
 // A scan is the JSON of Scan. A refusal is httpjson's error body: 400 for a
 // body that does not decode, or a start Start refuses, with Start's message
 // for the owner, 404 for an id no site or scan has, and 409 for a cancel of a
-// scan that has ended or a delete of one that has not. A failure of the
+// scan that has ended or a delete of one that has not, each with its own
+// message for the owner. A failure of the
 // server's own is a 500 that names nothing of its cause, which is logged.
 //
 // The headers are the scan's session. No handler logs a request's body, and
@@ -156,13 +157,15 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 		httpjson.Error(ctx, w, http.StatusBadRequest, string(refused), nil)
 		return
 	}
+	if refused, ok := errors.AsType[conflict](err); ok {
+		httpjson.Error(ctx, w, http.StatusConflict, string(refused), nil)
+		return
+	}
 	switch {
 	case errors.Is(err, ErrNotFound):
 		httpjson.Error(ctx, w, http.StatusNotFound, ErrNotFound.Error(), nil)
 	case errors.Is(err, site.ErrNotFound):
 		httpjson.Error(ctx, w, http.StatusNotFound, site.ErrNotFound.Error(), nil)
-	case errors.Is(err, ErrConflict):
-		httpjson.Error(ctx, w, http.StatusConflict, ErrConflict.Error(), nil)
 	default:
 		httpjson.InternalError(w, r, err)
 	}
