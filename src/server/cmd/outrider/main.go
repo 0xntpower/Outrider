@@ -3,7 +3,10 @@
 // With no arguments it opens the SQLite database at OUTRIDER_DB (default
 // /data/outrider.db) and brings its schema up to date, then serves the
 // dashboard and /healthz on OUTRIDER_LISTEN (default :8730) until SIGINT or
-// SIGTERM, drains in-flight requests and closes the database.
+// SIGTERM, drains in-flight requests and closes the database. It answers only
+// requests whose Host is loopback or an entry of OUTRIDER_HOSTS, a
+// comma-separated list of host or host:port, and refuses cross-site writes to
+// /api/ (see httpguard).
 // OUTRIDER_LOG_LEVEL (debug, info, warn or error, default info) sets the level
 // of its JSON log on stderr. `outrider healthcheck` probes that server and
 // exits 0 when it answers.
@@ -26,6 +29,7 @@ import (
 	"outrider/internal/health"
 	"outrider/internal/platform/buildinfo"
 	"outrider/internal/platform/db"
+	"outrider/internal/platform/httpguard"
 	"outrider/internal/platform/httpserve"
 	"outrider/internal/platform/logging"
 	"outrider/internal/webui"
@@ -36,6 +40,7 @@ const (
 	defaultListen = ":8730"
 	dbEnv         = "OUTRIDER_DB"
 	defaultDB     = "/data/outrider.db"
+	hostsEnv      = "OUTRIDER_HOSTS"
 
 	readHeaderTimeout = 10 * time.Second
 	readTimeout       = 30 * time.Second
@@ -70,6 +75,8 @@ type config struct {
 	listen   string
 	logLevel slog.Level
 	dbPath   string
+	// hosts are the Host values the server answers besides loopback.
+	hosts httpguard.Hosts
 }
 
 // loadConfig reads the server's environment through getenv. The error names
@@ -85,6 +92,11 @@ func loadConfig(getenv func(string) string) (config, error) {
 		errs = append(errs, err)
 	}
 	cfg.logLevel = level
+	hosts, err := httpguard.ParseHosts(getenv(hostsEnv))
+	if err != nil {
+		errs = append(errs, fmt.Errorf("%s: %w", hostsEnv, err))
+	}
+	cfg.hosts = hosts
 	return cfg, errors.Join(errs...)
 }
 
@@ -132,8 +144,9 @@ func runServer(ctx context.Context, getenv func(string) string) (code int) {
 		"listen", ln.Addr().String(),
 		"log_level", cfg.logLevel.String(),
 		"database", cfg.dbPath,
+		"hosts", cfg.hosts.String(),
 	)
-	return httpserve.Serve(ctx, logger, newServer(logger), ln, shutdownTimeout)
+	return httpserve.Serve(ctx, logger, newServer(logger, cfg.hosts), ln, shutdownTimeout)
 }
 
 // openDB opens the database at path and brings its schema up to date.
@@ -148,14 +161,14 @@ func openDB(ctx context.Context, path string) (*sql.DB, error) {
 	return database, nil
 }
 
-// newServer is the HTTP server with every route mounted: /healthz, and the UI
-// for everything else.
-func newServer(logger *slog.Logger) *http.Server {
+// newServer is the HTTP server with every route mounted, /healthz and the UI
+// for everything else, behind the guard that admits the Host values in hosts.
+func newServer(logger *slog.Logger, hosts httpguard.Hosts) *http.Server {
 	mux := http.NewServeMux()
 	mux.Handle("/healthz", health.Handler(buildinfo.Version))
 	mux.Handle("/", webui.Handler())
 	return &http.Server{
-		Handler:           mux,
+		Handler:           httpguard.Middleware(hosts, mux),
 		ReadHeaderTimeout: readHeaderTimeout,
 		ReadTimeout:       readTimeout,
 		WriteTimeout:      writeTimeout,

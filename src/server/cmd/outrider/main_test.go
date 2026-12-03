@@ -5,11 +5,13 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"outrider/internal/platform/httpguard"
 	"outrider/internal/platform/httpserve"
 )
 
@@ -25,6 +27,9 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if cfg.listen != ":8730" || cfg.logLevel != slog.LevelInfo || cfg.dbPath != "/data/outrider.db" {
 		t.Fatalf("cfg = %+v, want :8730 at info with /data/outrider.db", cfg)
 	}
+	if hosts := cfg.hosts.String(); hosts != "" {
+		t.Fatalf("hosts = %q, want none beyond loopback", hosts)
+	}
 }
 
 func TestLoadConfigReadsTheEnvironment(t *testing.T) {
@@ -32,12 +37,16 @@ func TestLoadConfigReadsTheEnvironment(t *testing.T) {
 		"OUTRIDER_LISTEN":    "127.0.0.1:9000",
 		"OUTRIDER_LOG_LEVEL": "debug",
 		"OUTRIDER_DB":        "/elsewhere/o.db",
+		"OUTRIDER_HOSTS":     "beast.tailf3a2aa.ts.net:8730",
 	}))
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
 	if cfg.listen != "127.0.0.1:9000" || cfg.logLevel != slog.LevelDebug || cfg.dbPath != "/elsewhere/o.db" {
 		t.Fatalf("cfg = %+v, want 127.0.0.1:9000 at debug with /elsewhere/o.db", cfg)
+	}
+	if hosts := cfg.hosts.String(); hosts != "beast.tailf3a2aa.ts.net:8730" {
+		t.Fatalf("hosts = %q, want beast.tailf3a2aa.ts.net:8730", hosts)
 	}
 }
 
@@ -63,11 +72,12 @@ func TestLoadConfigNamesEveryBadField(t *testing.T) {
 	_, err := loadConfig(env(map[string]string{
 		"OUTRIDER_LISTEN":    "nowhere",
 		"OUTRIDER_LOG_LEVEL": "loud",
+		"OUTRIDER_HOSTS":     "https://beast.tailf3a2aa.ts.net:8730",
 	}))
 	if err == nil {
-		t.Fatal("loadConfig accepted a bad listen address and a bad log level")
+		t.Fatal("loadConfig accepted a bad listen address, log level and host list")
 	}
-	for _, field := range []string{"OUTRIDER_LISTEN", "OUTRIDER_LOG_LEVEL"} {
+	for _, field := range []string{"OUTRIDER_LISTEN", "OUTRIDER_LOG_LEVEL", "OUTRIDER_HOSTS"} {
 		if !strings.Contains(err.Error(), field) {
 			t.Fatalf("error %q does not name %s", err, field)
 		}
@@ -89,7 +99,9 @@ func TestServeAnswersThenStopsWhenCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	exit := make(chan int, 1)
-	go func() { exit <- httpserve.Serve(ctx, logger, newServer(logger), ln, shutdownTimeout) }()
+	go func() {
+		exit <- httpserve.Serve(ctx, logger, newServer(logger, httpguard.Hosts{}), ln, shutdownTimeout)
+	}()
 
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+ln.Addr().String()+"/healthz", nil)
 	if err != nil {
@@ -112,5 +124,33 @@ func TestServeAnswersThenStopsWhenCancelled(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("serve did not return after its context was cancelled")
+	}
+}
+
+func TestServerGuardsEveryRoute(t *testing.T) {
+	handler := newServer(slog.New(slog.DiscardHandler), httpguard.Hosts{}).Handler
+	cases := []struct {
+		method, path, host, fetchSite string
+		want                          int
+	}{
+		{http.MethodGet, "/healthz", "127.0.0.1:8730", "", http.StatusOK},
+		{http.MethodGet, "/healthz", "evil.example:8730", "", http.StatusForbidden},
+		{http.MethodGet, "/", "evil.example:8730", "", http.StatusForbidden},
+		{http.MethodGet, "/api/v1/sites", "evil.example:8730", "", http.StatusForbidden},
+		// No route answers /api/ yet, and the guard already stands in front of it.
+		{http.MethodPost, "/api/v1/sites", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader("{}"))
+		req.Host = tc.host
+		req.Header.Set("Content-Type", "application/json")
+		if tc.fetchSite != "" {
+			req.Header.Set("Sec-Fetch-Site", tc.fetchSite)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Errorf("%s %s with Host %s = %d, want %d", tc.method, tc.path, tc.host, rec.Code, tc.want)
+		}
 	}
 }

@@ -21,6 +21,9 @@ services:
       - "${OUTRIDER_BIND:-127.0.0.1}:${OUTRIDER_PORT:-8730}:8730"
     volumes:
       - "${OUTRIDER_DATA:-./data}:/data"
+    environment:
+      # The host names the dashboard answers to besides loopback.
+      OUTRIDER_HOSTS: ${OUTRIDER_HOSTS:-}
     read_only: true
     tmpfs:
       - /tmp
