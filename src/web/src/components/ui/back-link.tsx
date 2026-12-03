@@ -1,7 +1,8 @@
 import { ChevronLeft } from "@lucide/solid"
 import type { ParentProps } from "solid-js"
 
-/** The link above a page's title back to the page it was reached from. */
+/** A muted link with a back chevron to href, set above a page's title, named
+ *  by its children. */
 export function BackLink(props: ParentProps<{ href: string }>) {
   return (
     <a

@@ -71,7 +71,10 @@ export function SitesList() {
                 <For each={sites.data} keyed={(site) => site.id}>
                   {(site) => (
                     <TableRow>
-                      <TableCell data-label="Name" class="min-w-40 wrap-break-word">
+                      {/* wrap-anywhere, not wrap-break-word: the stacked row is a grid whose
+                          column grows to its min-content, and only anywhere
+                          lets a host or name without a break point lower it. */}
+                      <TableCell data-label="Name" class="min-w-40 wrap-anywhere">
                         <a
                           href={`/sites/${site().id}`}
                           class="font-medium underline-offset-4 hover:underline"
@@ -81,7 +84,7 @@ export function SitesList() {
                       </TableCell>
                       <TableCell
                         data-label="Hosts"
-                        class="font-mono wrap-break-word text-muted-foreground"
+                        class="font-mono wrap-anywhere text-muted-foreground"
                       >
                         {site().hosts.join(", ")}
                       </TableCell>

@@ -35,9 +35,10 @@ export class ApiTimeoutError extends Error {
  * guard refuses a write that is not. The request gives up after 10 s.
  *
  * Every error it throws has a message for the owner that names the next
- * step: an ApiError for an error answer (see answerMessage), an
- * ApiTimeoutError when no answer came in time, and an Error when Outrider
- * cannot be reached or answers with a body that is not the expected JSON.
+ * step, except a missing record's 404, whose step is the page's own way back:
+ * an ApiError for an error answer (see answerMessage), an ApiTimeoutError
+ * when no answer came in time, and an Error when Outrider cannot be reached
+ * or answers with a body that is not the expected JSON.
  */
 export async function apiFetch<T>(
   path: string,
@@ -75,13 +76,20 @@ export async function apiFetch<T>(
   return body
 }
 
+// The message of the server's 404 for a GET under /api/ that no route takes
+// (noSuchRoute in cmd/outrider). Only a page older than the server asks for
+// one, and a reload fetches the current page.
+const noSuchRoute = "no such API route"
+
 /**
  * The owner's message for an error answer with status and body. A refusal in
- * the API's error body keeps the server's message, which names the fix,
- * and a record that is gone (404) adds the way back. The API's 5xx says only
- * "internal error", so it becomes where to look. An answer without the error
- * body came from something in front of the API: the request guard refusing
- * a request (4xx), or a proxy whose upstream is down (5xx).
+ * the API's error body keeps the server's message, which names the fix. A
+ * record that is gone (404) keeps the server's message too, which names what
+ * was not found, and the page's own way back is the step. A route that is
+ * gone adds the reload. The API's 5xx says only "internal error", so it
+ * becomes where to look. An answer without the error body came from something
+ * in front of the API: the request guard refusing a request (4xx), or a proxy
+ * whose upstream is down (5xx).
  */
 function answerMessage(status: number, body: unknown): string {
   if (status >= 500) {
@@ -92,8 +100,9 @@ function answerMessage(status: number, body: unknown): string {
   if (!isErrorBody(body)) {
     return `Outrider refused the request with ${status}. Reload the page, then retry.`
   }
-  if (status === 404)
-    return `${body.error}. Go back to the sites list, as it may have been deleted.`
+  if (status === 404 && body.error === noSuchRoute) {
+    return `${noSuchRoute}. Reload the page, then retry.`
+  }
   return body.error
 }
 

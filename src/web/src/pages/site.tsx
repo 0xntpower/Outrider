@@ -211,7 +211,9 @@ function DeleteSite(props: { site: Site }) {
       </AlertDialogTrigger>
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>Delete {props.site.name}?</AlertDialogTitle>
+          {/* The dialog's header is a grid, which sizes to min-content, so a name
+              without a break point needs wrap-anywhere to wrap. */}
+          <AlertDialogTitle class="wrap-anywhere">Delete {props.site.name}?</AlertDialogTitle>
           <AlertDialogDescription>
             Its scans, findings and dismissals are deleted with it. This cannot be undone.
           </AlertDialogDescription>

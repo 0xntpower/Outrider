@@ -72,11 +72,9 @@ test("a site that does not exist says so", async () => {
   openSite({ "GET /api/v1/sites/1": json({ error: "no such site", fields: {} }, 404) })
   const alert = await screen.findByRole("alert")
   expect(within(alert).getByText("Site could not be loaded")).toBeInTheDocument()
-  expect(
-    within(alert).getByText(
-      "no such site. Go back to the sites list, as it may have been deleted.",
-    ),
-  ).toBeInTheDocument()
+  // What was not found is the message, and the page's own link is the way back.
+  expect(within(alert).getByText("no such site")).toBeInTheDocument()
+  expect(screen.getByRole("link", { name: "Sites" })).toHaveAttribute("href", "/")
 })
 
 test("a failed refetch keeps the site, its scans and an open delete dialog", async () => {
