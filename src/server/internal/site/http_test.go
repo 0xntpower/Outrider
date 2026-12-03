@@ -145,7 +145,8 @@ func TestRoutes(t *testing.T) {
 
 	// DELETE.
 	active.busy[created.ID] = true
-	wantError(t, a.do(http.MethodDelete, sitePath(created.ID), ""), http.StatusConflict, "the site has a scan queued or running")
+	wantError(t, a.do(http.MethodDelete, sitePath(created.ID), ""), http.StatusConflict,
+		"Cancel this site's queued and running scans and wait for them to end before deleting the site.")
 	active.busy[created.ID] = false
 	rec := a.do(http.MethodDelete, sitePath(created.ID), "")
 	if rec.Code != http.StatusNoContent || rec.Body.Len() != 0 {
