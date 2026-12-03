@@ -32,10 +32,15 @@ import (
 // The worker's settings in these tests, which are the production values.
 const (
 	poll        = time.Second
-	stall       = 2 * time.Minute
-	grace       = 2 * time.Minute
+	stall       = 4 * time.Minute
+	grace       = 4 * time.Minute
 	proxy       = "http://outrider-egress:3128"
 	toolVersion = "fake 1.0"
+	// runnerSilence is the most a well-behaved runner goes without writing a
+	// status, as Config's godoc derives it: a heartbeat (5 s) and SIGTERM's
+	// grace (30 s) in cmd/outrider-runner, then outputDrain (5 s) and
+	// findingsTimeout (2 min) in scanner/runner.
+	runnerSilence = 5*time.Second + 30*time.Second + 5*time.Second + 2*time.Minute
 )
 
 // names are the bundled scanners in the order the service queues their runs,
@@ -89,6 +94,8 @@ type fakeScanner struct {
 	hasFound  bool
 	cancels   int
 	clears    int
+	// statusErr, when set, is what reading the status fails with.
+	statusErr error
 }
 
 func (f *fakeScanner) Submit(j job.Job) error {
@@ -102,7 +109,17 @@ func (f *fakeScanner) Submit(j job.Job) error {
 func (f *fakeScanner) Status() (job.Status, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.statusErr != nil {
+		return job.Status{}, false, f.statusErr
+	}
 	return f.status, f.hasStatus, nil
+}
+
+// failStatus makes reading the status fail with err, or work again for nil.
+func (f *fakeScanner) failStatus(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.statusErr = err
 }
 
 func (f *fakeScanner) Findings() ([]finding.Finding, error) {
@@ -294,8 +311,18 @@ func newFixture(t *testing.T) *fixture {
 		fake := &fakeScanner{name: n, rec: rec}
 		f.scanners[n], dirs[n] = fake, fake
 	}
-	f.svc = scan.NewService(store, f.sites, f.findings, dirs, f.scope, testConfig)
+	f.svc = f.newService(dirs)
 	return f
+}
+
+// newService is a service on the fixture's stores and scope with dirs.
+func (f *fixture) newService(dirs map[string]scan.Scanner) *scan.Service {
+	f.t.Helper()
+	svc, err := scan.NewService(f.store, f.sites, f.findings, dirs, f.scope, testConfig)
+	if err != nil {
+		f.t.Fatalf("NewService: %v", err)
+	}
+	return svc
 }
 
 // dir returns the fake scanner of name.
@@ -490,6 +517,31 @@ func (l *logBuffer) String() string {
 	return l.b.String()
 }
 
+// records decodes each line logged so far.
+func (l *logBuffer) records(t *testing.T) []map[string]any {
+	t.Helper()
+	var recs []map[string]any
+	for line := range strings.Lines(l.String()) {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("log line %q: %v", line, err)
+		}
+		recs = append(recs, rec)
+	}
+	return recs
+}
+
+// withMessage counts the records whose msg is msg.
+func withMessage(recs []map[string]any, msg string) int {
+	n := 0
+	for _, rec := range recs {
+		if rec["msg"] == msg {
+			n++
+		}
+	}
+	return n
+}
+
 func captureLogs(t *testing.T) *logBuffer {
 	t.Helper()
 	buf := &logBuffer{}
@@ -605,22 +657,16 @@ func TestSessionNeverStored(t *testing.T) {
 		}
 		assertNotStored(t, f.db, secret)
 
-		out := logs.String()
-		if strings.Contains(out, secret) {
+		if strings.Contains(logs.String(), secret) {
 			t.Error("a log line holds the session")
 		}
-		lines := 0
-		for line := range strings.Lines(out) {
-			var rec map[string]any
-			if err := json.Unmarshal([]byte(line), &rec); err != nil {
-				t.Fatalf("log line %q: %v", line, err)
-			}
+		recs := logs.records(t)
+		for _, rec := range recs {
 			if _, ok := rec["scan_id"]; !ok {
-				t.Errorf("log line without scan_id: %s", line)
+				t.Errorf("log line without scan_id: %v", rec)
 			}
-			lines++
 		}
-		if lines == 0 {
+		if len(recs) == 0 {
 			t.Error("the service logged nothing")
 		}
 	})
@@ -987,11 +1033,12 @@ func TestOneScannerFailedStillCompletes(t *testing.T) {
 
 func TestScannerWithoutLimitsFails(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		logs := captureLogs(t)
 		f := newFixture(t)
 		// A scanner LimitsFor has no row for gets no job.
 		odd := &fakeScanner{name: "odd", rec: f.rec}
 		dirs := map[string]scan.Scanner{zap.Name: f.dir(zap.Name), odd.name: odd}
-		f.svc = scan.NewService(f.store, f.sites, f.findings, dirs, f.scope, testConfig)
+		f.svc = f.newService(dirs)
 		f.runWorker()
 		sc := f.start(f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
 
@@ -1000,6 +1047,15 @@ func TestScannerWithoutLimitsFails(t *testing.T) {
 		}
 		if r := wantRun(t, f.get(sc.ID), odd.name, scan.RunFailed); !strings.Contains(r.Error, "no deadline or rate") {
 			t.Errorf("its run error = %q, want the missing limits named", r.Error)
+		}
+		recs := logs.records(t)
+		if withMessage(recs, "cannot hand the scanner its job") != 1 {
+			t.Errorf("logged %v, want the refused job logged once", recs)
+		}
+		for _, rec := range recs {
+			if v, ok := rec["error"]; ok && v == nil {
+				t.Errorf("log line with a nil error: %v", rec)
+			}
 		}
 		f.dir(zap.Name).end(t, job.Completed, "")
 		f.advance(poll)
@@ -1181,5 +1237,173 @@ func TestShutdownAbandonsTheRunningScan(t *testing.T) {
 		}
 		// The store keeps it running, for Recover to fail at the next start.
 		wantStatus(t, f.get(sc.ID), scan.Running)
+	})
+}
+
+func TestNewServiceRefusesNonPositiveDurations(t *testing.T) {
+	cases := []struct {
+		name  string
+		cfg   scan.Config
+		names []string
+	}{
+		{"zero poll", scan.Config{Proxy: proxy, Stall: stall, Grace: grace}, []string{"Poll"}},
+		{"negative stall", scan.Config{Proxy: proxy, Poll: poll, Stall: -stall, Grace: grace}, []string{"Stall"}},
+		{"zero grace", scan.Config{Proxy: proxy, Poll: poll, Stall: stall}, []string{"Grace"}},
+		{"none set", scan.Config{Proxy: proxy}, []string{"Poll", "Stall", "Grace"}},
+	}
+	for _, c := range cases {
+		svc, err := scan.NewService(nil, nil, nil, nil, nil, c.cfg)
+		if err == nil || svc != nil {
+			t.Errorf("%s: NewService = %v, %v, want an error and no service", c.name, svc, err)
+			continue
+		}
+		for _, n := range c.names {
+			if !strings.Contains(err.Error(), n) {
+				t.Errorf("%s: error %q does not name %s", c.name, err, n)
+			}
+		}
+	}
+	if _, err := scan.NewService(nil, nil, nil, nil, nil, testConfig); err != nil {
+		t.Fatalf("NewService of a valid config: %v", err)
+	}
+}
+
+func TestCancelledRunKeepsFindingsCollectedSlowly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		sc := f.start(f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+		f.dir(nuclei.Name).end(t, job.Completed, "")
+		f.dir(testssl.Name).end(t, job.Completed, "")
+		z := f.dir(zap.Name)
+		z.report(t, "active scan 40%")
+		f.advance(poll)
+
+		// zap's runner stops the tool and reads its findings, writing nothing
+		// for as long as a runner may.
+		f.cancel(sc.ID)
+		f.advance(runnerSilence)
+		if c := z.cancelled(); c != 1 {
+			t.Fatalf("zap got %d cancels, want only the owner's: the worker stopped a runner still collecting", c)
+		}
+		partial := fnd(zap.Name, "40012", "shop.example", "https://shop.example/search")
+		partial.Partial = true
+		z.end(t, job.Cancelled, "", partial)
+		f.advance(poll)
+
+		done := f.get(sc.ID)
+		wantStatus(t, done, scan.Cancelled)
+		if r := wantRun(t, done, zap.Name, scan.RunCancelled); r.Error != "" {
+			t.Errorf("zap run error = %q, want none of the worker's", r.Error)
+		}
+		if stored := f.stored(sc.ID); len(stored) != 1 || stored[0].Scanner != zap.Name || !stored[0].Partial {
+			t.Fatalf("stored %+v, want zap's partial finding", stored)
+		}
+	})
+}
+
+func TestTimedOutRunKeepsFindingsReportedWithinGrace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		sc := f.start(f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+		f.dir(nuclei.Name).end(t, job.Completed, "")
+		f.dir(zap.Name).end(t, job.Completed, "")
+		tls := f.dir(testssl.Name)
+		deadline := tls.submitted()[0].Deadline
+		for time.Until(deadline) > 0 {
+			tls.report(t, "testing protocols")
+			f.advance(time.Minute)
+		}
+
+		// At its deadline the runner stops the tool. It heartbeats through
+		// SIGTERM's grace, then drains the output and reads the findings
+		// writing nothing, and reports timed out, all as late as it may.
+		tls.report(t, "testing protocols")
+		f.advance(30 * time.Second)
+		tls.report(t, "testing protocols")
+		f.advance(runnerSilence - 30*time.Second)
+		partial := fnd(testssl.Name, "BREACH", "shop.example", "https://shop.example/")
+		partial.Partial = true
+		tls.end(t, job.TimedOut, "", partial)
+		f.advance(poll)
+
+		if c := tls.cancelled(); c != 0 {
+			t.Fatalf("testssl got %d cancels, want none: the worker stopped a runner still within its grace", c)
+		}
+		done := f.get(sc.ID)
+		wantStatus(t, done, scan.Completed)
+		if r := wantRun(t, done, testssl.Name, scan.RunTimedOut); r.Error != "" {
+			t.Errorf("testssl run error = %q, want none of the worker's", r.Error)
+		}
+		if stored := f.stored(sc.ID); len(stored) != 1 || stored[0].Scanner != testssl.Name || !stored[0].Partial {
+			t.Fatalf("stored %+v, want testssl's partial finding", stored)
+		}
+	})
+}
+
+func TestStatusReadErrorLoggedOncePerChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logs := captureLogs(t)
+		f := newFixture(t)
+		f.runWorker()
+		sc := f.start(f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+		z := f.dir(zap.Name)
+		z.failStatus(errors.New("decode status.json: unexpected end of JSON input"))
+		f.advance(3 * poll)
+		notRegular := errors.New("status.json is not a regular file")
+		z.failStatus(notRegular)
+		f.advance(3 * poll)
+		z.failStatus(nil)
+		z.report(t, "spidering")
+		f.advance(poll)
+		// After a read that works, the error before it is news again.
+		z.failStatus(notRegular)
+		f.advance(2 * poll)
+		z.failStatus(nil)
+		z.report(t, "passive scan")
+		f.advance(poll)
+
+		if n := withMessage(logs.records(t), "cannot read the scanner's status"); n != 3 {
+			t.Fatalf("logged %d warnings over eight failed reads in three spells, want one per spell", n)
+		}
+		wantRun(t, f.get(sc.ID), zap.Name, scan.RunRunning)
+	})
+}
+
+func TestCancelBetweenPickupAndStartWritesNoJob(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		ctx := t.Context()
+		st := f.site("Shop", "https://shop.example/")
+		sc, err := f.svc.Start(ctx, st.ID, job.Safe, false, job.Headers{{Name: "Cookie", Value: "sid=abcdef"}})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		// The worker has settled the cancels and picked the scan when the
+		// owner's cancel arrives.
+		picked, ok, err := f.store.NextQueued(ctx)
+		if err != nil || !ok || picked.ID != sc.ID {
+			t.Fatalf("NextQueued = %d, %v, %v, want scan %d", picked.ID, ok, err, sc.ID)
+		}
+		if err := f.svc.Cancel(ctx, sc.ID); err != nil {
+			t.Fatalf("Cancel: %v", err)
+		}
+		f.svc.RunPicked(ctx, picked)
+
+		got := f.get(sc.ID)
+		wantStatus(t, got, scan.Cancelled)
+		for _, n := range names {
+			wantRun(t, got, n, scan.RunCancelled)
+			if jobs := f.dir(n).submitted(); len(jobs) != 0 {
+				t.Errorf("%s got a job of a scan cancelled before it started", n)
+			}
+		}
+		if steps := f.rec.matching("publish"); len(steps) != 0 {
+			t.Errorf("published a scope for a scan cancelled before it started: %v", steps)
+		}
+		if f.svc.HoldsSession(sc.ID) {
+			t.Error("the service holds the session of a cancelled scan")
+		}
 	})
 }

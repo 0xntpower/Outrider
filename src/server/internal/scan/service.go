@@ -50,8 +50,19 @@ type Scope interface {
 	Refusals(scanID int64) ([]egress.Refusal, error)
 }
 
-// Config sets how the worker drives the scanners. Every duration must be
-// positive.
+// Config sets how the worker drives the scanners. NewService refuses a Poll,
+// Stall or Grace that is not positive.
+//
+// Stall and Grace must outlast the longest a well-behaved runner writes no
+// status, or the worker stops a job whose runner is still reporting in its
+// own time, and the run loses the findings the runner was about to hand
+// back. That silence is at most about 2 min 40 s: one heartbeat (heartbeat,
+// 5 s, in cmd/outrider-runner), then, once the runner stops the tool at a
+// cancel or at the deadline, the tool's grace after SIGTERM (stopGrace,
+// 30 s, in cmd/outrider-runner), the wait for its output to close
+// (outputDrain, 5 s, in scanner/runner) and the read of its findings
+// (findingsTimeout, 2 min, in scanner/runner). A runner past its deadline
+// reports within the same window. 4 min each leaves room above it.
 type Config struct {
 	// Proxy is the egress address each job sends its requests through.
 	Proxy string // http://outrider-egress:3128
@@ -59,13 +70,27 @@ type Config struct {
 	// scan's jobs.
 	Poll time.Duration // 1 s
 	// Stall is how long a job's status may stay unchanged before the worker
-	// takes its scanner as stuck, stops the job and fails the run. A runner
-	// rewrites the status every few seconds while its tool runs.
-	Stall time.Duration // 2 min
+	// takes its scanner as stuck, stops the job and fails the run.
+	Stall time.Duration // 4 min
 	// Grace is how long past a job's deadline the worker waits for the
 	// scanner to end the job before it stops the job itself and records the
 	// run timed out.
-	Grace time.Duration // 2 min
+	Grace time.Duration // 4 min
+}
+
+// validate names every duration of c that is not positive.
+func (c Config) validate() error {
+	durations := []struct {
+		name string
+		d    time.Duration
+	}{{"Poll", c.Poll}, {"Stall", c.Stall}, {"Grace", c.Grace}}
+	var errs []error
+	for _, v := range durations {
+		if v.d <= 0 {
+			errs = append(errs, fmt.Errorf("the scan worker's %s is %v, and must be positive", v.name, v.d))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // ErrInvalid matches the error Start returns for a request it refuses before
@@ -129,8 +154,13 @@ type Service struct {
 
 // NewService returns the service of the scans in store. scanners are the job
 // directories by scanner name, every scan runs all of them, and scope is
-// where the running scan's scope goes.
-func NewService(store *Store, sites Sites, findings Findings, scanners map[string]Scanner, scope Scope, cfg Config) *Service {
+// where the running scan's scope goes. A Config with a duration that is not
+// positive is an error naming each, so the server fails at its start rather
+// than with a worker that cannot run.
+func NewService(store *Store, sites Sites, findings Findings, scanners map[string]Scanner, scope Scope, cfg Config) (*Service, error) {
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
 	dirs := make([]dir, 0, len(scanners))
 	for name, sc := range scanners {
 		dirs = append(dirs, dir{name: name, scanner: sc})
@@ -146,7 +176,7 @@ func NewService(store *Store, sites Sites, findings Findings, scanners map[strin
 		wake:     make(chan struct{}, 1),
 		sessions: make(map[int64]job.Headers),
 		cancels:  make(map[int64]struct{}),
-	}
+	}, nil
 }
 
 // Start queues a scan of the site at level, by every scanner, and wakes the
@@ -319,6 +349,16 @@ func (s *Service) takeCancels() []int64 {
 	ids := slices.Sorted(maps.Keys(s.cancels))
 	clear(s.cancels)
 	return ids
+}
+
+// takeCancel reports whether the owner asked to stop the scan with id, and
+// takes the request when so.
+func (s *Service) takeCancel(id int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.cancels[id]
+	delete(s.cancels, id)
+	return ok
 }
 
 // requestCancel puts back a cancel the worker could not act on yet.

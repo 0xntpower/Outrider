@@ -80,6 +80,9 @@ type task struct {
 	last       job.Status
 	changed    time.Time
 	cancelSent bool
+	// readErr is the text of the last failed read of the job's status, empty
+	// once a read works.
+	readErr string
 }
 
 // open reports whether the task's run has yet to end.
@@ -185,6 +188,14 @@ func (s *Service) run(ctx context.Context, sc Scan, headers job.Headers) bool {
 		return false
 	}
 	r := &running{scan: sc}
+	if s.takeCancel(sc.ID) {
+		// The owner cancelled after this pass settled the cancels, and before
+		// the scan was marked running. It ends with no job written.
+		s.forget(sc.ID)
+		r.cancelled = true
+		s.finish(ctx, r, nil)
+		return true
+	}
 	err := s.begin(ctx, r, headers)
 	// The jobs hold the session now, and the service lets go of it.
 	s.forget(sc.ID)
@@ -253,8 +264,11 @@ func scopeOf(sc Scan) egress.Scope {
 // the reason the job was not handed over.
 func (s *Service) submit(ctx context.Context, sc Scan, name string, headers job.Headers) *task {
 	failed := func(reason string, err error) *task {
-		slog.WarnContext(ctx, "cannot hand the scanner its job", "scan_id", sc.ID, "scanner", name, "reason", reason,
-			"error", err)
+		attrs := []any{"scan_id", sc.ID, "scanner", name, "reason", reason}
+		if err != nil {
+			attrs = append(attrs, "error", err)
+		}
+		slog.WarnContext(ctx, "cannot hand the scanner its job", attrs...)
 		return &task{run: Run{Scanner: name, State: RunFailed, Error: reason}}
 	}
 	i := slices.IndexFunc(s.dirs, func(d dir) bool { return d.name == name })
@@ -344,10 +358,8 @@ func (s *Service) cancelJob(ctx context.Context, id int64, t *task) {
 // that has not ended Grace past its deadline, is stopped.
 func (s *Service) check(ctx context.Context, id int64, t *task, now time.Time) error {
 	st, ok, err := t.scanner.Status()
-	switch {
-	case err != nil:
-		slog.WarnContext(ctx, "cannot read the scanner's status", "scan_id", id, "scanner", t.run.Scanner, "error", err)
-	case ok && st.JobID == t.jobID && changed(st, t.last):
+	noteReadError(ctx, id, t, err)
+	if err == nil && ok && st.JobID == t.jobID && changed(st, t.last) {
 		t.last, t.changed = st, now
 		if st.State.Terminal() {
 			return s.settle(ctx, id, t, st)
@@ -365,6 +377,20 @@ func (s *Service) check(ctx context.Context, id int64, t *task, now time.Time) e
 			"the scanner stopped reporting for "+s.cfg.Stall.String()+", so Outrider stopped its job")
 	}
 	return nil
+}
+
+// noteReadError logs a failure to read the job's status once for each change
+// of error, since the worker reads the status every Poll, and forgets the
+// error after a read that works. err is the read's result.
+func noteReadError(ctx context.Context, id int64, t *task, err error) {
+	if err == nil {
+		t.readErr = ""
+		return
+	}
+	if msg := err.Error(); msg != t.readErr {
+		t.readErr = msg
+		slog.WarnContext(ctx, "cannot read the scanner's status", "scan_id", id, "scanner", t.run.Scanner, "error", err)
+	}
 }
 
 // changed reports whether st differs from last, the job's status as the
