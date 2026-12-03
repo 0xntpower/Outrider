@@ -13,6 +13,7 @@ import (
 
 	"outrider/internal/platform/httpguard"
 	"outrider/internal/platform/httpserve"
+	"outrider/internal/site"
 )
 
 func env(vars map[string]string) func(string) string {
@@ -84,6 +85,22 @@ func TestLoadConfigNamesEveryBadField(t *testing.T) {
 	}
 }
 
+// testSites is the server's site store on a fresh database, closed when the
+// test ends.
+func testSites(t *testing.T) *site.Store {
+	t.Helper()
+	database, err := openDB(t.Context(), filepath.Join(t.TempDir(), "outrider.db"))
+	if err != nil {
+		t.Fatalf("openDB: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Errorf("close the database: %v", err)
+		}
+	})
+	return newSites(database)
+}
+
 func listen(t *testing.T) net.Listener {
 	t.Helper()
 	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
@@ -95,12 +112,13 @@ func listen(t *testing.T) net.Listener {
 
 func TestServeAnswersThenStopsWhenCancelled(t *testing.T) {
 	logger := slog.New(slog.DiscardHandler)
+	sites := testSites(t)
 	ln := listen(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	exit := make(chan int, 1)
 	go func() {
-		exit <- httpserve.Serve(ctx, logger, newServer(logger, httpguard.Hosts{}), ln, shutdownTimeout)
+		exit <- httpserve.Serve(ctx, logger, newServer(logger, httpguard.Hosts{}, sites), ln, shutdownTimeout)
 	}()
 
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+ln.Addr().String()+"/healthz", nil)
@@ -128,7 +146,7 @@ func TestServeAnswersThenStopsWhenCancelled(t *testing.T) {
 }
 
 func TestServerGuardsEveryRoute(t *testing.T) {
-	handler := newServer(slog.New(slog.DiscardHandler), httpguard.Hosts{}).Handler
+	handler := newServer(slog.New(slog.DiscardHandler), httpguard.Hosts{}, testSites(t)).Handler
 	cases := []struct {
 		method, path, host, fetchSite string
 		want                          int
@@ -136,8 +154,10 @@ func TestServerGuardsEveryRoute(t *testing.T) {
 		{http.MethodGet, "/healthz", "127.0.0.1:8730", "", http.StatusOK},
 		{http.MethodGet, "/healthz", "evil.example:8730", "", http.StatusForbidden},
 		{http.MethodGet, "/", "evil.example:8730", "", http.StatusForbidden},
+		{http.MethodGet, "/api/v1/sites", "127.0.0.1:8730", "", http.StatusOK},
 		{http.MethodGet, "/api/v1/sites", "evil.example:8730", "", http.StatusForbidden},
-		// No route answers /api/ yet, and the guard already stands in front of it.
+		// The site routes are mounted, and the guard stands in front of them.
+		{http.MethodPost, "/api/v1/sites", "127.0.0.1:8730", "", http.StatusBadRequest},
 		{http.MethodPost, "/api/v1/sites", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
 		// A cross-site write is refused on every route, whatever the path
 		// cleans to.
