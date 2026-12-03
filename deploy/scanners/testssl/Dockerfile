@@ -39,13 +39,18 @@ RUN CGO_ENABLED=0 GOAMD64=v1 go build -trimpath \
 FROM ${SCANNER_IMAGE}
 ARG OUTRIDER_VERSION
 ARG OUTRIDER_COMMIT
+ARG OUTRIDER_BUILD_TIME
+# Every label upstream sets is replaced, so none of its values describes this
+# image. licenses covers what the image ships: the runner under Apache-2.0,
+# and testssl.sh under GPLv2, which its header grants without "or later".
 LABEL org.opencontainers.image.title="Outrider testssl.sh" \
       org.opencontainers.image.description="testssl.sh with Outrider's runner, which runs it for the scans Outrider hands it" \
       org.opencontainers.image.source="https://github.com/0xntpower/Outrider" \
       org.opencontainers.image.url="https://github.com/0xntpower/Outrider" \
       org.opencontainers.image.version="${OUTRIDER_VERSION}" \
       org.opencontainers.image.revision="${OUTRIDER_COMMIT}" \
-      org.opencontainers.image.licenses="Apache-2.0"
+      org.opencontainers.image.created="${OUTRIDER_BUILD_TIME}" \
+      org.opencontainers.image.licenses="Apache-2.0 AND GPL-2.0-only"
 COPY --from=runner /out/outrider-runner /outrider-runner
 # The job volume mounts here. Docker gives an empty named volume the ownership
 # of the first image that mounts it, so the mount point belongs to the user
