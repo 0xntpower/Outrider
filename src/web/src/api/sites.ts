@@ -1,5 +1,5 @@
 import { apiFetch } from "./client"
-import { isScanList, isSite, isSiteList, type Scan, type Site } from "./types"
+import { isSite, isSiteList, type Site } from "./types"
 
 // Query keys nest under the sites list, so invalidating sitesKey reaches
 // every site and its scans.
@@ -35,9 +35,4 @@ export function updateSite(id: number, draft: SiteDraft): Promise<Site> {
  *  an ApiError with status 409. */
 export function deleteSite(id: number): Promise<undefined> {
   return apiFetch(`/api/v1/sites/${id}`, isNothing, { method: "DELETE" })
-}
-
-/** The site's scans, newest first. */
-export function listSiteScans(id: number): Promise<Scan[]> {
-  return apiFetch(`/api/v1/sites/${id}/scans`, isScanList)
 }

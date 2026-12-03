@@ -62,6 +62,22 @@ export interface Scan {
   runs: Run[]
 }
 
+/** A destination egress refused during a scan: once per host, port and
+ *  reason. */
+export interface Refusal {
+  host: string
+  port: number
+  reason: string
+}
+
+/** A scan as its page shows it. refusals are sorted by host, port and
+ *  reason, and coverage_warning is set when there is any, since each one is
+ *  part of what the site serves that the scanners could not reach. */
+export interface ScanView extends Scan {
+  refusals: Refusal[]
+  coverage_warning: boolean
+}
+
 const levels: readonly string[] = ["safe", "attack"] satisfies Level[]
 const statuses: readonly string[] = [
   "queued",
@@ -154,4 +170,23 @@ export function isScan(value: unknown): value is Scan {
 
 export function isScanList(value: unknown): value is Scan[] {
   return Array.isArray(value) && value.every(isScan)
+}
+
+function isRefusal(value: unknown): value is Refusal {
+  return (
+    isRecord(value) &&
+    isString(value.host) &&
+    typeof value.port === "number" &&
+    isString(value.reason)
+  )
+}
+
+export function isScanView(value: unknown): value is ScanView {
+  return (
+    isScan(value) &&
+    isRecord(value) &&
+    Array.isArray(value.refusals) &&
+    value.refusals.every(isRefusal) &&
+    typeof value.coverage_warning === "boolean"
+  )
 }

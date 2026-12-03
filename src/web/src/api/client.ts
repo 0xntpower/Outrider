@@ -30,9 +30,10 @@ export class ApiTimeoutError extends Error {
 
 /**
  * Sends a request to Outrider's API and answers its JSON body once guard
- * accepts it, or undefined for a 204. A write, any method but GET, goes out
- * marked as JSON whether it has a body or not, since the server's request
- * guard refuses a write that is not. The request gives up after 10 s.
+ * accepts it, or undefined for an answer with no body. A write, any method
+ * but GET, goes out marked as JSON whether it has a body or not, since the
+ * server's request guard refuses a write that is not. The request gives up
+ * after 10 s.
  *
  * Every error it throws has a message for the owner that names the next
  * step, except a missing record's 404, whose step is the page's own way back:
@@ -108,11 +109,13 @@ function answerMessage(status: number, body: unknown): string {
 
 const notJSON = Symbol("not JSON")
 
-/** The JSON body of response, undefined when it has none, or notJSON. */
+/** The JSON body of response, undefined when it has none (a 204, or a 202
+ *  such as a scan's cancel), or notJSON. */
 async function readBody(response: Response): Promise<unknown> {
-  if (response.status === 204) return undefined
+  const text = await response.text()
+  if (text === "") return undefined
   try {
-    return await response.json()
+    return JSON.parse(text)
   } catch {
     // An error answer from the request guard is its status text, and a
     // success that is not JSON is a fault the caller names.

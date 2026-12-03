@@ -53,14 +53,50 @@ test("the site page shows the site and its scans with their status", async () =>
   expect(screen.getByText("https://www.example.com/login")).toBeInTheDocument()
   const attack = await screen.findByRole("row", { name: /Attack/ })
   expect(within(attack).getByText("Running")).toBeInTheDocument()
+  expect(within(attack).getByRole("link")).toHaveAttribute("href", "/scans/9")
   const safe = screen.getByRole("row", { name: /Safe/ })
   expect(within(safe).getByText("Completed")).toBeInTheDocument()
+  expect(within(safe).getByRole("link")).toHaveAttribute("href", "/scans/8")
   expect(screen.getByRole("link", { name: "Edit site" })).toHaveAttribute("href", "/sites/1/edit")
+  expect(screen.getByRole("link", { name: "Start a scan" })).toHaveAttribute(
+    "href",
+    "/sites/1/scans/new",
+  )
 })
 
 test("the site page says when the site has no scans", async () => {
   openSite({ "GET /api/v1/sites/1/scans": json([]) })
-  expect(await screen.findByText("No scans of this site yet.")).toBeInTheDocument()
+  expect(
+    await screen.findByText("No scans of this site yet. Start a scan to check it."),
+  ).toBeInTheDocument()
+})
+
+test("the scans poll every 5 s while one is queued or running, and stop when none is", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  let scans: Handler = json([running, completed])
+  const requests = stubApi({
+    "GET /api/v1/sites/1": json(example),
+    "GET /api/v1/sites/1/scans": (init) => scans(init),
+  })
+  history.pushState(null, "", "/sites/1")
+  render(() => <App />)
+  await screen.findByRole("row", { name: /Attack/ })
+  const reads = () => requests.filter((r) => r.path === "/api/v1/sites/1/scans").length
+  expect(reads()).toBe(1)
+  await vi.advanceTimersByTimeAsync(4000)
+  expect(reads()).toBe(1)
+  await vi.advanceTimersByTimeAsync(1100)
+  expect(reads()).toBe(2)
+  scans = json([{ ...running, status: "completed" }, completed])
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(reads()).toBe(3)
+  await waitFor(() =>
+    expect(
+      within(screen.getByRole("row", { name: /Attack/ })).getByText("Completed"),
+    ).toBeInTheDocument(),
+  )
+  await vi.advanceTimersByTimeAsync(30_000)
+  expect(reads()).toBe(3)
 })
 
 test("the site page shows a skeleton while its scans load", async () => {

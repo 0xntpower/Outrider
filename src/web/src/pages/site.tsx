@@ -1,8 +1,9 @@
-import { Pencil, Trash2 } from "@lucide/solid"
+import { Pencil, Radar, Trash2 } from "@lucide/solid"
 import { useNavigate, useParams } from "@solidjs/router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/solid-query"
 import { For, Match, Repeat, Show, Switch } from "solid-js"
-import { deleteSite, getSite, listSiteScans, siteKey, siteScansKey, sitesKey } from "~/api/sites"
+import { listSiteScans, scanEnded } from "~/api/scans"
+import { deleteSite, getSite, siteKey, siteScansKey, sitesKey } from "~/api/sites"
 import type { Level, Site } from "~/api/types"
 import { Alert, AlertDescription, AlertTitle } from "~/components/primitives/alert"
 import {
@@ -34,8 +35,8 @@ import { Time } from "~/components/ui/time"
 
 const levels: Record<Level, string> = { safe: "Safe", attack: "Attack" }
 
-/** One site: its start URLs and scope, its scans, and editing and deleting
- *  it. */
+/** One site: its start URLs and scope, its scans, starting a scan, and
+ *  editing and deleting the site. */
 export function SitePage() {
   const params = useParams<{ id: string }>()
   const siteId = () => Number(params.id)
@@ -64,7 +65,11 @@ export function SitePage() {
         <Match when={site.isSuccess || site.isRefetchError}>
           <div class="flex flex-wrap items-start justify-between gap-4">
             <h1 class="min-w-0 text-display font-semibold wrap-break-word">{site.data.name}</h1>
-            <div class="flex gap-2">
+            <div class="flex flex-wrap gap-2">
+              <a href={`/sites/${site.data.id}/scans/new`} class={buttonVariants()}>
+                <Radar aria-hidden="true" />
+                Start a scan
+              </a>
               <a
                 href={`/sites/${site.data.id}/edit`}
                 class={buttonVariants({ variant: "outline" })}
@@ -112,10 +117,14 @@ function SiteDetails(props: { site: Site }) {
   )
 }
 
+/** The site's scans, newest first, each linked to its page. The list is
+ *  polled every 5 s while a scan in it has not ended. */
 function SiteScans(props: { siteId: number }) {
   const scans = useQuery(() => ({
     queryKey: siteScansKey(props.siteId),
     queryFn: ({ queryKey }) => listSiteScans(queryKey[1]),
+    refetchInterval: (query) =>
+      query.state.data?.some((scan) => !scanEnded(scan.status)) === true ? 5000 : false,
   }))
   return (
     <section class="flex flex-col gap-3">
@@ -140,7 +149,9 @@ function SiteScans(props: { siteId: number }) {
         {/* A failed background refetch keeps the scans the query holds. */}
         <Match when={(scans.isSuccess || scans.isRefetchError) && scans.data.length === 0}>
           <Card class="px-4">
-            <p class="text-muted-foreground">No scans of this site yet.</p>
+            <p class="text-muted-foreground">
+              No scans of this site yet. Start a scan to check it.
+            </p>
           </Card>
         </Match>
         <Match when={scans.isSuccess || scans.isRefetchError}>
@@ -159,7 +170,12 @@ function SiteScans(props: { siteId: number }) {
                   {(scan) => (
                     <TableRow class="max-md:grid-cols-2">
                       <TableCell data-label="Queued" class="whitespace-nowrap">
-                        <Time value={scan().queued_at} withTime />
+                        <a
+                          href={`/scans/${scan().id}`}
+                          class="font-medium underline-offset-4 hover:underline"
+                        >
+                          <Time value={scan().queued_at} withTime />
+                        </a>
                       </TableCell>
                       <TableCell data-label="Level" class="whitespace-nowrap">
                         {levels[scan().level]}

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest"
-import { isHealth, isScan, isScanList, isSite, isSiteList } from "./types"
+import { isHealth, isScan, isScanList, isScanView, isSite, isSiteList } from "./types"
 
 const site = {
   id: 1,
@@ -110,5 +110,31 @@ describe("isScan", () => {
     ["runs that are not a list", { ...queued, runs: undefined }],
   ])("refuses %s", (_name, value) => {
     expect(isScan(value)).toBe(false)
+  })
+})
+
+describe("isScanView", () => {
+  const view = {
+    ...ended,
+    refusals: [{ host: "cdn.example.net", port: 443, reason: "host out of scope" }],
+    coverage_warning: true,
+  }
+
+  test("takes a scan with the destinations egress refused", () => {
+    expect(isScanView(view)).toBe(true)
+  })
+
+  test("takes a scan with no refusals", () => {
+    expect(isScanView({ ...queued, refusals: [], coverage_warning: false })).toBe(true)
+  })
+
+  test.each([
+    ["missing refusals", { ...view, refusals: undefined }],
+    ["a missing coverage warning", { ...view, coverage_warning: undefined }],
+    ["a port that is text", { ...view, refusals: [{ ...view.refusals[0], port: "443" }] }],
+    ["a refusal without a reason", { ...view, refusals: [{ host: "cdn.example.net", port: 443 }] }],
+    ["a scan that is not valid", { ...view, status: "paused" }],
+  ])("refuses %s", (_name, value) => {
+    expect(isScanView(value)).toBe(false)
   })
 })
