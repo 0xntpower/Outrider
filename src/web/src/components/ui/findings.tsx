@@ -52,9 +52,6 @@ type Change = { kind: "dismissed" | "restored"; fingerprint: string }
 /** Whether a run in state has ended, so its findings are stored. */
 const runEnded = (state: RunState) => state !== "pending" && state !== "running"
 
-/** A list of names as the copy writes one: "a", "a and b", "a, b and c". */
-const names = new Intl.ListFormat("en-GB", { type: "conjunction" })
-
 /** The scan's last findings the cache holds, from before its latest run
  *  ended, never another scan's. */
 function earlierFindings(queryClient: QueryClient, scanId: number): FindingsView | undefined {
@@ -128,7 +125,7 @@ export function Findings(props: ParentProps<{ scan: Scan }>) {
         </Switch>
       </section>
       <Show when={loaded() && findings.data.has_baseline}>
-        <Fixed view={findings.data} scan={props.scan} />
+        <Fixed findings={findings.data.fixed} />
       </Show>
     </>
   )
@@ -651,40 +648,21 @@ function Dismissal(props: {
   )
 }
 
-/** The scanners known not to have completed in both the scan and its
- *  baseline: those whose run in the scan has not completed, and those of a
- *  finding marked unknown. A scanner that completed in this scan but not in
- *  the baseline, and found nothing now, cannot be told from the view, so the
- *  copy names these without saying the rest were compared. */
-function notCompared(scan: Scan, view: FindingsView): string[] {
-  const scanners = new Set(
-    scan.runs.filter((run) => run.state !== "completed").map((run) => run.scanner),
-  )
-  for (const finding of view.findings) {
-    if (finding.unknown) scanners.add(finding.scanner)
-  }
-  return [...scanners].sort()
-}
-
 /** The baseline's findings this scan no longer has. The server lists only
- *  those of scanners that completed in both scans, which the section says,
- *  naming the scanners it knows did not. */
-function Fixed(props: { view: FindingsView; scan: Scan }) {
+ *  those of scanners that completed in both scans, which the section says.
+ *  It names no scanner: the view holds only this scan's runs, and a scanner
+ *  that failed in the baseline but completed now with nothing found leaves
+ *  no trace in it, so a list would read as complete when it may not be. */
+function Fixed(props: { findings: Finding[] }) {
   const headingId = createUniqueId()
-  const scope = () => {
-    const missing = notCompared(props.scan, props.view)
-    const compared = "Only scanners that completed in both scans are compared"
-    if (missing.length === 0) return `${compared}.`
-    return `${compared}, and ${names.format(missing)} ${missing.length === 1 ? "has" : "have"} not.`
-  }
   return (
     <section aria-labelledby={headingId} class="flex flex-col gap-3">
       <h2 id={headingId} class="text-title font-semibold">
         Fixed since the earlier scan
       </h2>
-      <p class="text-muted-foreground">{scope()}</p>
+      <p class="text-muted-foreground">Only scanners that completed in both scans are compared.</p>
       <Show
-        when={props.view.fixed.length > 0}
+        when={props.findings.length > 0}
         fallback={
           <Card class="px-4">
             <p class="text-muted-foreground">
@@ -695,7 +673,7 @@ function Fixed(props: { view: FindingsView; scan: Scan }) {
       >
         <Card class="gap-0 px-2 py-1">
           <ul>
-            <For each={props.view.fixed} keyed={(finding) => finding.id}>
+            <For each={props.findings} keyed={(finding) => finding.id}>
               {(finding) => (
                 <li class="flex px-2 py-2.5 not-last:border-b">
                   <FindingSummary finding={finding()} />

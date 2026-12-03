@@ -455,9 +455,10 @@ test("a Fixed since section with nothing fixed says so", async () => {
   ).toBeInTheDocument()
 })
 
-test("Fixed since says only scanners that completed in both scans are compared, naming those known not to have", async () => {
+test("Fixed since names no scanner, even when the page sees some did not complete", async () => {
   // nuclei timed out in this scan, and BREACH is testssl's finding marked
-  // unknown, so testssl did not complete in the earlier scan.
+  // unknown. The page still cannot see every scanner that failed in the
+  // earlier scan, so it names none.
   renderFindings(
     {},
     {
@@ -471,24 +472,12 @@ test("Fixed since says only scanners that completed in both scans are compared, 
   )
   const fixed = await screen.findByRole("region", { name: "Fixed since the earlier scan" })
   expect(
-    within(fixed).getByText(
-      "Only scanners that completed in both scans are compared, and nuclei and testssl have not.",
-    ),
+    within(fixed).getByText("Only scanners that completed in both scans are compared."),
   ).toBeInTheDocument()
+  expect(within(fixed).queryByText(/nuclei|testssl/)).toBeNull()
 })
 
-test("Fixed since names one scanner that has not completed in both scans", async () => {
-  // testssl was cancelled in this scan.
-  renderFindings({})
-  const fixed = await screen.findByRole("region", { name: "Fixed since the earlier scan" })
-  expect(
-    within(fixed).getByText(
-      "Only scanners that completed in both scans are compared, and testssl has not.",
-    ),
-  ).toBeInTheDocument()
-})
-
-test("Fixed since says which scanners are compared when every one is", async () => {
+test("Fixed since says only scanners that completed in both scans are compared", async () => {
   renderFindings(
     {
       [findingsPath]: json({

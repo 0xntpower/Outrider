@@ -16,10 +16,11 @@ import { cn } from "~/lib/utils"
 // (HRW 2.5), and its turn names its property (HRW 9.2). Focus is the one
 // global outline (HRW 8.1), so the trigger's own focus ring and outline-none
 // are gone, its transition names its properties (HRW 9.2), and text sizes
-// are the type steps (HRW 3.5). The panel neither clips nor takes the
-// measured --accordion-panel-height: no accordion keyframes exist in the
-// token layer, so no height animation runs, and the clip would cut the focus
-// outline of what the panel holds (HRW 8.1).
+// are the type steps (HRW 3.5). No accordion keyframes exist in the token
+// layer, so the panel has no open or close animation: the classes that named
+// them are gone, and it neither clips nor takes the measured
+// --accordion-panel-height, a clip that would cut the focus outline of what
+// the panel holds (HRW 8.1).
 
 type AccordionProps = Omit<ComponentProps<typeof SdkAccordion>, "class" | "children"> & {
   children?: JSX.Element
@@ -77,10 +78,7 @@ type AccordionContentProps = Omit<
 const AccordionContent = (props: AccordionContentProps) => {
   const others = omit(props, "class", "children")
   return (
-    <SdkAccordionPanel
-      class="text-data data-ending-style:animate-accordion-up data-open:animate-accordion-down"
-      {...others}
-    >
+    <SdkAccordionPanel class="text-data" {...others}>
       <div
         class={cn(
           "pt-0 pb-2.5 [&_a]:underline [&_a]:underline-offset-3 [&_a]:hover:text-foreground [&_p:not(:last-child)]:mb-4",
