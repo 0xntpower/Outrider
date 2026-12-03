@@ -69,9 +69,10 @@ func (r staticResolver) LookupNetIP(_ context.Context, _, host string) ([]netip.
 }
 
 // pipeTunnel opens a tunnel to site.example:443 through a new proxy, with
-// both of its ends on net.Pipe. It returns the client's and the upstream's
-// end, and a channel closed once ServeHTTP returns.
-func pipeTunnel(t *testing.T) (client *bufio.Reader, clientConn, upstream net.Conn, served <-chan struct{}) {
+// both of its ends on net.Pipe, after applying opts to the proxy. It returns
+// the client's and the upstream's end, and a channel closed once ServeHTTP
+// returns.
+func pipeTunnel(t *testing.T, opts ...func(*egress.Proxy)) (client *bufio.Reader, clientConn, upstream net.Conn, served <-chan struct{}) {
 	t.Helper()
 	dir := t.TempDir()
 	scope := filepath.Join(dir, "scope.json")
@@ -87,6 +88,9 @@ func pipeTunnel(t *testing.T) (client *bufio.Reader, clientConn, upstream net.Co
 			return upProxy, nil
 		},
 		Logger: slog.New(slog.DiscardHandler),
+	}
+	for _, opt := range opts {
+		opt(p)
 	}
 	clientProxy, clientTest := net.Pipe()
 	req := httptest.NewRequest(http.MethodConnect, "site.example:443", nil)
@@ -183,6 +187,31 @@ func TestTunnelEndsWhenEitherSideCloses(t *testing.T) {
 		}
 		if _, err := upstream.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
 			t.Fatalf("upstream read = %v, want EOF", err)
+		}
+	})
+}
+
+// panicOnWrite is a connection whose writes panic.
+type panicOnWrite struct{ net.Conn }
+
+func (panicOnWrite) Write([]byte) (int, error) { panic("write to upstream") }
+
+func TestTunnelEndsWhenACopyPanics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		log := &lockedBuffer{}
+		client, clientConn, upstream, served := pipeTunnel(t, func(p *egress.Proxy) {
+			dial := p.Dial
+			p.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+				c, err := dial(ctx, network, address)
+				return panicOnWrite{c}, err
+			}
+			p.Logger = slog.New(slog.NewJSONHandler(log, nil))
+		})
+
+		go clientConn.Write([]byte{'a'})
+		wantClosed(t, client, upstream, served)
+		if want := `"level":"ERROR","msg":"tunnel copy panicked"`; !strings.Contains(log.String(), want) {
+			t.Fatalf("log %s does not hold %s", log, want)
 		}
 	})
 }
