@@ -44,9 +44,9 @@ const (
 	errRestarted = "runner restarted"
 	// redacted is what the redactor puts in place of the session.
 	redacted = "[redacted]"
-	// minPiece is the shortest piece of a header's value that the redactor
-	// replaces on its own.
-	minPiece = 4
+	// minSecret is the shortest value, or piece of one, that the redactor
+	// replaces.
+	minSecret = 4
 )
 
 // errStopped is the error of a job that ran when the runner stopped.
@@ -364,19 +364,24 @@ func (r *Runner) command(ctx context.Context, j job.Job, work string) (*exec.Cmd
 // replaces each header's whole value and its secret pieces: the value of each
 // name=value pair of a Cookie, and the credentials after the scheme of an
 // Authorization or Proxy-Authorization header. Each goes as it stands, and URL-
-// and HTML-escaped. Names and schemes stay in clear, and so does a piece under
-// minPiece bytes, which would match too much else. Longer strings go first: at
-// one position the Replacer takes the first that matches, so a string that
-// starts another would leave the other's tail in clear.
+// and HTML-escaped. Names and schemes stay in clear, and so does a value or a
+// piece under minSecret bytes, which would match all over what it is applied
+// to: X-Tenant: 1 would rewrite every 1. Longer strings go first: at one
+// position the Replacer takes the first that matches, so a string that starts
+// another would leave the other's tail in clear.
 //
-// ponytail: exact strings in those three forms only. A value a tool prints in
-// another encoding (JSON's \u escapes, Basic credentials decoded from
-// base64), cut short, split across lines, or in pieces under 4 bytes gets
-// through. That is why tool output is logged at debug level alone.
+// ponytail: exact strings of 4 bytes or more in those three forms only. A
+// shorter value or piece, a value a tool prints in another encoding (JSON's
+// \u escapes, Basic credentials decoded from base64), cut short or split
+// across lines gets through. That is why tool output is logged at debug level
+// alone.
 func redactor(h job.Headers) *strings.Replacer {
 	seen := make(map[string]bool)
 	var secrets []string
 	add := func(s string) {
+		if len(s) < minSecret {
+			return
+		}
 		for _, form := range []string{s, url.QueryEscape(s), url.PathEscape(s), html.EscapeString(s)} {
 			if form != "" && !seen[form] {
 				seen[form] = true
@@ -387,9 +392,7 @@ func redactor(h job.Headers) *strings.Replacer {
 	for _, hd := range h {
 		add(hd.Value)
 		for _, piece := range secretPieces(hd) {
-			if len(piece) >= minPiece {
-				add(piece)
-			}
+			add(piece)
 		}
 	}
 	slices.SortFunc(secrets, func(a, b string) int { return cmp.Compare(len(b), len(a)) })
@@ -424,12 +427,18 @@ func secretPieces(hd job.Header) []string {
 	return nil
 }
 
+// adapterFields names the strings of a finding that its adapter alone sets,
+// never from what a site sent back, so they cannot echo the session and
+// redactFindings leaves them alone. Severity, also the adapter's own, is no
+// string.
+var adapterFields = []string{"Scanner", "RuleID", "Confidence"}
+
 // redactFindings replaces the session in every string of every finding in
-// found, in place.
+// found, in place, but for adapterFields.
 func redactFindings(found []finding.Finding, redact *strings.Replacer) {
 	for i := range found {
 		f := &found[i]
-		for _, s := range []*string{&f.Scanner, &f.RuleID, &f.Host, &f.Title, &f.Confidence, &f.Description, &f.Solution} {
+		for _, s := range []*string{&f.Host, &f.Title, &f.Description, &f.Solution} {
 			*s = redact.Replace(*s)
 		}
 		for k := range f.References {
