@@ -141,10 +141,11 @@ func TestHostAllowlist(t *testing.T) {
 	}
 }
 
-// apiRequest is a request to the API from loopback.
-func apiRequest(method, path, fetchSite, contentType string) *http.Request {
-	req := httptest.NewRequest(method, "/", strings.NewReader("{}"))
-	req.URL.Path = path
+// request is a request for target from loopback. target goes through the
+// parsing a server gives a request line, so an escaped path keeps its RawPath
+// as it would on the wire.
+func request(method, target, fetchSite, contentType string) *http.Request {
+	req := httptest.NewRequest(method, target, strings.NewReader("{}"))
 	req.Host = loopbackHost
 	if fetchSite != "" {
 		req.Header.Set("Sec-Fetch-Site", fetchSite)
@@ -161,16 +162,16 @@ func TestStateChangingRequests(t *testing.T) {
 		sites    = "/api/v1/sites"
 	)
 	type tc struct {
-		method, path, fetchSite, contentType string
-		want                                 int
+		method, target, fetchSite, contentType string
+		want                                   int
 	}
 	h := guard(t, "")
 	check := func(c tc) {
 		t.Helper()
-		name := c.method + " " + c.path + " Sec-Fetch-Site " + c.fetchSite + " Content-Type " + c.contentType
+		name := c.method + " " + c.target + " Sec-Fetch-Site " + c.fetchSite + " Content-Type " + c.contentType
 		t.Run(name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, apiRequest(c.method, c.path, c.fetchSite, c.contentType))
+			h.ServeHTTP(rec, request(c.method, c.target, c.fetchSite, c.contentType))
 			wantAnswer(t, rec, c.want)
 		})
 	}
@@ -213,9 +214,21 @@ func TestStateChangingRequests(t *testing.T) {
 		{"PROPFIND", sites, "cross-site", jsonType, http.StatusForbidden},
 		// Sec-Fetch-Site is checked before Content-Type.
 		{http.MethodPost, sites, "cross-site", "text/plain", http.StatusForbidden},
-		// Only the API is guarded, after the path is cleaned.
-		{http.MethodPost, "/", "cross-site", "text/plain", http.StatusOK},
-		{http.MethodPost, "/apix/v1", "cross-site", "text/plain", http.StatusOK},
+		// Every path is guarded, so the guard and a router can never disagree
+		// on which paths are the API.
+		{http.MethodPost, "/", "cross-site", "text/plain", http.StatusForbidden},
+		{http.MethodPost, "/x", "cross-site", jsonType, http.StatusForbidden},
+		{http.MethodPost, "/apix/v1", "cross-site", "text/plain", http.StatusForbidden},
+		{http.MethodPost, "/x", "", "text/plain", http.StatusUnsupportedMediaType},
+		{http.MethodPost, "/", "same-origin", jsonType, http.StatusOK},
+		{http.MethodPost, "/x", "same-origin", jsonType, http.StatusOK},
+		// An escaped slash keeps .. inside one segment for a router, which
+		// routes these under /api/, while the decoded path cleans to elsewhere.
+		{http.MethodPost, "/api/..%2fx", "cross-site", "text/plain", http.StatusForbidden},
+		{http.MethodPost, "/api/%2e%2e%2fx", "cross-site", "text/plain", http.StatusForbidden},
+		{http.MethodPost, "/api/v1/sites%2f..%2f..%2f../42", "cross-site", "text/plain", http.StatusForbidden},
+		{http.MethodPost, "/api/..%2fx", "", "text/plain", http.StatusUnsupportedMediaType},
+		// Other spellings of API paths.
 		{http.MethodPost, "/api", "cross-site", jsonType, http.StatusForbidden},
 		{http.MethodPost, "/api/", "cross-site", jsonType, http.StatusForbidden},
 		{http.MethodPost, "//api/v1/sites", "cross-site", jsonType, http.StatusForbidden},
@@ -307,7 +320,7 @@ func TestEachRefusalIsLoggedOnceAtDebug(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			buf.Reset()
-			req := apiRequest(http.MethodPost, "/api/v1/sites", tc.fetchSite, tc.contentType)
+			req := request(http.MethodPost, "/api/v1/sites", tc.fetchSite, tc.contentType)
 			req.Host = tc.host
 			req.Header.Set("Cookie", "session="+secret)
 			req.Header.Set("Authorization", "Bearer "+secret)
@@ -343,7 +356,7 @@ func TestEachRefusalIsLoggedOnceAtDebug(t *testing.T) {
 	}
 
 	buf.Reset()
-	h.ServeHTTP(httptest.NewRecorder(), apiRequest(http.MethodPost, "/api/v1/sites", "same-origin", "application/json"))
+	h.ServeHTTP(httptest.NewRecorder(), request(http.MethodPost, "/api/v1/sites", "same-origin", "application/json"))
 	if buf.Len() != 0 {
 		t.Fatalf("a request that passed was logged: %s", buf.String())
 	}

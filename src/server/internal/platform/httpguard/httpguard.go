@@ -5,10 +5,11 @@
 //
 // Two rules do the work. The Host allowlist stops DNS rebinding, where a page
 // points a name it controls at the server and then talks to it as that name.
-// Fetch Metadata and a JSON Content-Type stop cross-site writes to the API: a
-// browser marks a cross-site request in Sec-Fetch-Site, and one too old to
-// send that header must still ask a CORS preflight before it sends JSON to
-// another origin, which the server never grants.
+// Fetch Metadata and a JSON Content-Type stop cross-site writes: a browser
+// marks a cross-site request in Sec-Fetch-Site, and one too old to send that
+// header must still ask a CORS preflight before it sends JSON to another
+// origin, which the server never grants. The write rules hold on every path,
+// so the guard never has to agree with a router on which paths are the API.
 package httpguard
 
 import (
@@ -19,7 +20,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -196,17 +196,17 @@ func parsePort(s string) (string, error) {
 //   - Its Host must be loopback (127.0.0.1, localhost or [::1], on any port
 //     or none) or match an entry of allowed, as ParseHosts describes.
 //     Otherwise 403.
-//   - A write to the API, any method but GET, HEAD and OPTIONS on /api or a
-//     path under it, must not be cross-site by Fetch Metadata: its
-//     Sec-Fetch-Site must be same-origin, none (the owner opened it), or
-//     absent. Otherwise 403.
-//   - A write to the API other than DELETE, which carries no body, must have
-//     a Content-Type of application/json, parameters such as charset aside.
+//   - A write, any method but GET, HEAD and OPTIONS on any path, must not be
+//     cross-site by Fetch Metadata: its Sec-Fetch-Site must be same-origin,
+//     none (the owner opened it), or absent. Otherwise 403.
+//   - A write other than DELETE, which carries no body, must have a
+//     Content-Type of application/json, parameters such as charset aside.
 //     Otherwise 415.
 //
-// The path is cleaned before it is compared with /api, so no spelling of an
-// API path gets past, whatever the handlers behind do with it. A refusal
-// answers with its status text alone, and is logged once at debug level
+// The write rules never look at the path. Only the API takes writes, and a
+// guard that picked out API paths itself could read an escaped path
+// differently from the router behind it. A refusal answers with its status
+// text alone, and is logged once at debug level
 // through the default logger, so a page that sends a flood of refused
 // requests cannot flood the log at the default level. The line holds the
 // method, the path and the reason, and the Host header only when the Host was
@@ -239,7 +239,7 @@ func refusal(allowed Hosts, r *http.Request) (int, string) {
 	if !allowed.admits(r.Host) {
 		return http.StatusForbidden, reasonHost
 	}
-	if !isAPIWrite(r) {
+	if !isWrite(r.Method) {
 		return 0, ""
 	}
 	switch r.Header.Get("Sec-Fetch-Site") {
@@ -253,14 +253,14 @@ func refusal(allowed Hosts, r *http.Request) (int, string) {
 	return 0, ""
 }
 
-// isAPIWrite reports whether r is a write to the API.
-func isAPIWrite(r *http.Request) bool {
-	switch r.Method {
+// isWrite reports whether method may change state: any method but GET, HEAD
+// and OPTIONS, so a method nobody listed counts as one.
+func isWrite(method string) bool {
+	switch method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
 		return false
 	}
-	p := path.Clean("/" + r.URL.Path)
-	return p == "/api" || strings.HasPrefix(p, "/api/")
+	return true
 }
 
 // isJSON reports whether contentType is application/json, with or without
