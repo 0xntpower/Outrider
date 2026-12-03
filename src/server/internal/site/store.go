@@ -21,10 +21,19 @@ var (
 	ErrNotFound = errors.New("no such site")
 	// ErrNameTaken means another site has the name, whatever its case.
 	ErrNameTaken = errors.New("another site has this name")
-	// ErrBusy means the site has a scan queued or running, so it cannot be
-	// deleted.
-	ErrBusy = errors.New("the site has a scan queued or running")
 )
+
+// ErrBusy means the site has a scan queued or running, so it cannot be
+// deleted. Its message names the fix, as the scan API's 409s do.
+const ErrBusy busy = "Cancel this site's queued and running scans and wait for them to end before deleting the site."
+
+// busy is ErrBusy's type: an error whose text is a sentence for the owner,
+// which Go's convention for error strings does not allow.
+type busy string
+
+func (b busy) Error() string {
+	return string(b)
+}
 
 // ActiveScans tells the store whether a site has a scan queued or running.
 // The scan subsystem implements it, and cmd/outrider wires it in.

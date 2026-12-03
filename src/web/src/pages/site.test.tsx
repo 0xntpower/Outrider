@@ -119,7 +119,11 @@ test("deleting a site goes back to the sites list", async () => {
 test("a site with a scan queued or running is kept, and the dialog says why", async () => {
   openSite({
     "DELETE /api/v1/sites/1": json(
-      { error: "the site has a scan queued or running", fields: {} },
+      {
+        error:
+          "Cancel this site's queued and running scans and wait for them to end before deleting the site.",
+        fields: {},
+      },
       409,
     ),
   })
@@ -128,7 +132,9 @@ test("a site with a scan queued or running is kept, and the dialog says why", as
   const dialog = await screen.findByRole("alertdialog", { name: "Delete Example?" })
   await user.click(within(dialog).getByRole("button", { name: "Delete site" }))
   expect(
-    await within(dialog).findByText("the site has a scan queued or running"),
+    await within(dialog).findByText(
+      "Cancel this site's queued and running scans and wait for them to end before deleting the site.",
+    ),
   ).toBeInTheDocument()
   expect(screen.getByRole("alertdialog", { name: "Delete Example?" })).toBeInTheDocument()
   expect(location.pathname).toBe("/sites/1")
