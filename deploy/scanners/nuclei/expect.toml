@@ -1,0 +1,17 @@
+# What nuclei must report on the test target, deploy/testtarget, in its
+# contract test (`make.py scanners test nuclei`). Rule ids are nuclei's
+# template ids, as recorded runs of it through egress reported them. Each
+# comes from one of the target's deliberate weaknesses:
+#
+#   git-config                     /.git/config is served as a file.
+#   nginx-version                  server_tokens on names nginx and its version.
+#   http-missing-security-headers  no security header is set.
+#
+# None of these templates is tagged intrusive, dos or fuzz, so both levels run
+# them.
+
+[safe]
+rules = ["git-config", "nginx-version", "http-missing-security-headers"]
+
+[attack]
+rules = ["git-config", "nginx-version", "http-missing-security-headers"]

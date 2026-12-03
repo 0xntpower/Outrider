@@ -51,6 +51,11 @@ IMAGES: tuple[ImageSpec, ...] = (
     ImageSpec("outrider", "deploy/outrider/Dockerfile", "ghcr.io/0xntpower/outrider"),
     ImageSpec("outrider-egress", "deploy/egress/Dockerfile", "ghcr.io/0xntpower/outrider-egress"),
     ImageSpec(
+        "outrider-nuclei",
+        "deploy/scanners/nuclei/Dockerfile",
+        "ghcr.io/0xntpower/outrider-nuclei",
+    ),
+    ImageSpec(
         "outrider-testssl",
         "deploy/scanners/testssl/Dockerfile",
         "ghcr.io/0xntpower/outrider-testssl",

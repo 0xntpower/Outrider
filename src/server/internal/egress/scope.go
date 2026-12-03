@@ -32,10 +32,12 @@ const (
 	ReasonResolve    = "cannot resolve"
 )
 
-// OOBDomains are the out-of-band interaction servers nuclei uses, the
-// defaults interactsh documents. A scope with AllowOOB admits each of them and
-// every name under it. Task 8 of the scanning plan confirms the list against
-// the pinned nuclei.
+// OOBDomains are the out-of-band interaction servers nuclei uses: the
+// default server list of the interactsh client it is built with
+// (client.DefaultOptions.ServerURL in interactsh 1.3.1, under nuclei 3.11.1).
+// nuclei's -h prints the list as the default of -iserver, which is where a
+// newer nuclei's list shows. A scope with AllowOOB admits each of them and
+// every name under it.
 var OOBDomains = []string{"oast.pro", "oast.live", "oast.site", "oast.online", "oast.fun", "oast.me"}
 
 // maxScopeSize caps a read of the scope file.
