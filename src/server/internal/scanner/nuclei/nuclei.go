@@ -133,7 +133,14 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 		"-p", proxy,
 		"-pi",
 		"-rl", strconv.Itoa(j.Rate.RequestsPerSecond),
+		// -c templates run at once, and -rl bounds only how many requests
+		// start each second. Each template takes one host and one payload at
+		// a time, so no more than -c requests are in flight, which matters
+		// most against a slow site. A template that sets its own threads
+		// keeps them, as no flag overrides that.
 		"-c", strconv.Itoa(j.Rate.Concurrency),
+		"-bs", "1",
+		"-pc", "1",
 		// Each finding as a line of JSON, without the requests and responses
 		// that carry the session.
 		"-j",
