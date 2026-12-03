@@ -33,6 +33,7 @@ import { Findings } from "~/components/ui/findings"
 import { LoadError } from "~/components/ui/load-error"
 import { EmptyState, Fact, Facts, PageHeader, Section } from "~/components/ui/page"
 import { LevelBadge, ScanStatusBadge } from "~/components/ui/status-badge"
+import { TextLink } from "~/components/ui/text-link"
 import { Time } from "~/components/ui/time"
 
 /** One site: its start URLs and scope, its scans, the findings of its latest
@@ -218,14 +219,8 @@ function SiteFindings(props: { scans: Scan[] }) {
       {(scan) => (
         <Findings scan={scan()}>
           <p class="text-muted-foreground">
-            From the{" "}
-            <a
-              href={`/scans/${scan().id}`}
-              class="text-primary underline decoration-primary/40 underline-offset-2 transition-colors hover:decoration-current"
-            >
-              latest completed scan
-            </a>
-            , queued <Time value={scan().queued_at} withTime />.
+            From the <TextLink href={`/scans/${scan().id}`}>latest completed scan</TextLink>, queued{" "}
+            <Time value={scan().queued_at} withTime />.
           </p>
         </Findings>
       )}
@@ -240,12 +235,15 @@ function DeleteSite(props: { site: Site }) {
   const navigate = useNavigate()
   const remove = useMutation(() => ({
     mutationFn: deleteSite,
-    onSuccess: async (_: undefined, id: number) => {
+    onSuccess: (_: undefined, id: number) => {
       // Away first, so the page's own query of the site is not refetched
       // into a 404 on its way out.
       navigate("/")
       queryClient.removeQueries({ queryKey: siteKey(id) })
-      await queryClient.invalidateQueries({ queryKey: sitesKey, exact: true })
+      // Not awaited, as a save's is not. The sites list page reads this list,
+      // so the navigation waits for it to be read again either way, and
+      // Delete site stays busy until then.
+      void queryClient.invalidateQueries({ queryKey: sitesKey, exact: true })
     },
   }))
   return (

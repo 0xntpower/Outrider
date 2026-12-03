@@ -37,12 +37,8 @@ import { FormField } from "~/components/ui/form-field"
 import { LoadError } from "~/components/ui/load-error"
 import { EmptyState, Section } from "~/components/ui/page"
 import { FindingMarkBadge, SeverityBadge } from "~/components/ui/status-badge"
+import { TextLink } from "~/components/ui/text-link"
 import { cn } from "~/lib/utils"
-
-// A link in running text, the reference dashboard's: the primary with its
-// underline showing at rest, faint, and at full strength on hover (HRW 8.5).
-const link =
-  "text-primary underline decoration-primary/40 underline-offset-2 transition-colors hover:decoration-current"
 
 /** Which findings the list shows: all but the dismissed ones, the new ones
  *  among those, or the dismissed ones. */
@@ -233,11 +229,8 @@ function Comparison(props: { view: FindingsView }) {
     >
       {(id) => (
         <p class="text-muted-foreground">
-          Compared with an{" "}
-          <a href={`/scans/${id()}`} class={link}>
-            earlier scan
-          </a>{" "}
-          of the same level, session and hosts.
+          Compared with an <TextLink href={`/scans/${id()}`}>earlier scan</TextLink> of the same
+          level, session and hosts.
         </p>
       )}
     </Show>
@@ -444,9 +437,9 @@ function FindingDetails(props: {
                       when={isWebAddress(reference)}
                       fallback={<span class="font-mono">{reference}</span>}
                     >
-                      <a href={reference} target="_blank" rel="noreferrer" class={link}>
+                      <TextLink href={reference} target="_blank" rel="noreferrer">
                         {reference}
-                      </a>
+                      </TextLink>
                     </Show>
                   </li>
                 )}
