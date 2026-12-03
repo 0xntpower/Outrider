@@ -162,7 +162,8 @@ def _configure_images(p: argparse.ArgumentParser) -> None:
 
 
 def _cmd_smoke(root: Path, args: argparse.Namespace) -> int:
-    """Start compose.yaml's set from the local images and check it is healthy."""
+    """Start compose.yaml's set from the local images, check it is healthy, and
+    run a Safe scan of the test target through it."""
     output.header("Outrider Smoke")
     version: str = args.version
     return 0 if smoke.run_smoke(root, version, smoke.TIMEOUT_S) else 1
@@ -286,7 +287,7 @@ GROUPS: tuple[tuple[str, tuple[CommandSpec, ...]], ...] = (
             CommandSpec(
                 name="smoke",
                 display="smoke --version <v>",
-                summary="Start compose.yaml's set from the <v> images and check its health",
+                summary="Start compose.yaml's set from the <v> images and scan the test target",
                 configure=_configure_smoke,
                 handler=_cmd_smoke,
                 docker=True,

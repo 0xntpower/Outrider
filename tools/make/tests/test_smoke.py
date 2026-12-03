@@ -1,11 +1,32 @@
 import itertools
+import json
 
 import pytest
 
-from tools.make import smoke, teststack
+from tools.make import container, smoke, teststack
 
 SUBNETS = teststack.Subnets(default="10.236.3.0/24", scan="10.236.4.0/24", outbound="10.236.5.0/24")
 LABEL = '    labels:\n      outrider-ci-run: "42-1"\n'
+SCANNERS = ("nuclei", "testssl", "zap")
+# GET /api/v1/scans/{id} on a running scan, as the server answers it.
+RUNNING = {
+    "id": 7,
+    "site_id": 1,
+    "level": "safe",
+    "has_session": False,
+    "urls": ["https://testtarget/"],
+    "hosts": ["testtarget"],
+    "status": "running",
+    "queued_at": "2026-12-03T10:00:00Z",
+    "started_at": "2026-12-03T10:00:01Z",
+    "runs": [
+        {"scanner": "nuclei", "state": "running", "phase": "templates 40%", "version": "3.4.0"},
+        {"scanner": "testssl", "state": "completed", "version": "3.2.1"},
+        {"scanner": "zap", "state": "pending"},
+    ],
+    "refusals": [],
+    "coverage_warning": False,
+}
 
 
 def smoke_doc(services: list[str], *, ci_run: str = "", cgroup: str = "") -> str:
@@ -66,6 +87,19 @@ def test_smoke_override_leaves_the_ci_run_and_cgroup_out_when_unset() -> None:
     assert doc.endswith(f"\nvolumes:\n  scope: {{}}\n  {smoke.DATA_VOLUME}: {{}}\n")
 
 
+def test_smoke_override_runs_testtarget_and_allows_its_subnet() -> None:
+    # Smoke's scan goes from the scanners through egress to the test target,
+    # and its API client reaches the server by the name the server answers.
+    doc = smoke_doc(["outrider", "outrider-egress"])
+    target = entry(doc, teststack.TESTTARGET)
+    assert f"    image: {teststack.TESTTARGET_IMAGE}\n" in target
+    assert "      outbound:\n        aliases:\n          - testtarget\n" in target
+    egress = entry(doc, teststack.EGRESS)
+    assert f'      OUTRIDER_EGRESS_TEST_ALLOW_CIDR: "{SUBNETS.outbound}"\n' in egress
+    server = entry(doc, teststack.SERVER)
+    assert f'      OUTRIDER_HOSTS: "{teststack.SERVER_ADDRESS}"\n' in server
+
+
 def test_parse_health_reads_version() -> None:
     assert smoke.parse_health('{"status":"ok","version":"0.1.0"}') == "0.1.0"
 
@@ -82,3 +116,137 @@ def test_parse_health_rejects_bad_status() -> None:
 def test_parse_health_rejects_a_body_without_a_version(body: str) -> None:
     with pytest.raises(ValueError, match=r"^/healthz "):
         smoke.parse_health(body)
+
+
+def test_api_client_posts_json_to_the_server_on_the_default_network(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(container.CI_RUN_VAR, "42-1")
+    monkeypatch.setenv(container.CGROUP_PARENT_VAR, "/ci")
+    body = '{"level": "safe"}'
+    argv = smoke.api_argv("outrider-smoke-ab12", "nginx:test", "/api/v1/sites/1/scans", body)
+    assert argv[argv.index("--network") + 1] == "outrider-smoke-ab12_default"
+    assert "--label=outrider-ci-run=42-1" in argv
+    assert "--cgroup-parent=/ci" in argv
+    # The server takes a write only with a JSON Content-Type.
+    assert argv[argv.index("--header") + 1] == "Content-Type: application/json"
+    assert argv[argv.index("--post-data") + 1] == body
+    assert argv[-1] == f"http://{teststack.SERVER_ADDRESS}/api/v1/sites/1/scans"
+
+
+def test_api_client_gets_without_a_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(container.CI_RUN_VAR, raising=False)
+    monkeypatch.delenv(container.CGROUP_PARENT_VAR, raising=False)
+    argv = smoke.api_argv("outrider-smoke-ab12", "nginx:test", "/api/v1/scans/7")
+    assert "--post-data" not in argv
+    assert not [arg for arg in argv if arg.startswith(("--label", "--cgroup-parent"))]
+    assert argv[-1] == f"http://{teststack.SERVER_ADDRESS}/api/v1/scans/7"
+
+
+def test_scan_status_parsing() -> None:
+    scan = smoke.parse_scan(json.dumps(RUNNING))
+    assert scan.id == RUNNING["id"]
+    assert scan.status == "running"
+    assert scan.error == ""
+    assert not scan.ended
+    assert scan.runs == (
+        smoke.ScanRun(scanner="nuclei", state="running", phase="templates 40%", error=""),
+        smoke.ScanRun(scanner="testssl", state="completed", phase="", error=""),
+        smoke.ScanRun(scanner="zap", state="pending", phase="", error=""),
+    )
+    assert not smoke.parse_scan(json.dumps({**RUNNING, "status": "queued"})).ended
+    for status in ("completed", "failed", "cancelled"):
+        assert smoke.parse_scan(json.dumps({**RUNNING, "status": status})).ended, status
+
+    failed = smoke.parse_scan(
+        json.dumps(
+            {
+                **RUNNING,
+                "status": "failed",
+                "error": "the scope cannot be written",
+                "runs": [{"scanner": "zap", "state": "failed", "error": "zap exited with 3"}],
+            }
+        )
+    )
+    assert failed.ended
+    assert failed.error == "the scope cannot be written"
+    assert failed.runs == (
+        smoke.ScanRun(scanner="zap", state="failed", phase="", error="zap exited with 3"),
+    )
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        "",
+        "[]",
+        '{"status": "running", "runs": []}',
+        '{"id": true, "status": "running", "runs": []}',
+        '{"id": 7, "runs": []}',
+        '{"id": 7, "status": "running"}',
+        '{"id": 7, "status": "running", "runs": [{"state": "running"}]}',
+        '{"id": 7, "status": "running", "runs": [{"scanner": "zap", "state": 1}]}',
+        '{"id": 7, "status": "running", "runs": [{"scanner": "zap", "state": "x", "phase": 2}]}',
+    ],
+)
+def test_parse_scan_rejects_a_document_that_is_not_a_scan(doc: str) -> None:
+    with pytest.raises(ValueError, match="scan"):
+        smoke.parse_scan(doc)
+
+
+def test_parse_id_reads_the_id_of_what_the_api_created() -> None:
+    site = {"id": 3, "name": "testtarget", "urls": ["https://testtarget/"]}
+    assert smoke.parse_id(json.dumps(site), "the site") == site["id"]
+
+
+@pytest.mark.parametrize("doc", ["", "[]", "{}", '{"id": "3"}', '{"id": 0}', '{"id": true}'])
+def test_parse_id_rejects_a_document_without_an_id(doc: str) -> None:
+    with pytest.raises(ValueError, match="the site"):
+        smoke.parse_id(doc, "the site")
+
+
+def test_scan_must_have_findings_from_every_scanner() -> None:
+    runs = [{"scanner": name, "state": "completed"} for name in SCANNERS]
+    scan = smoke.parse_scan(json.dumps({**RUNNING, "status": "completed", "runs": runs}))
+    view = {
+        "has_baseline": False,
+        "findings": [
+            {"id": 1, "scanner": "nuclei", "rule_id": "git-config", "dismissed": False},
+            {"id": 2, "scanner": "zap", "rule_id": "10021", "dismissed": False},
+            {"id": 3, "scanner": "nuclei", "rule_id": "nginx-version", "dismissed": False},
+        ],
+        "fixed": [],
+        "dismissed_count": 0,
+    }
+    counts = smoke.count_findings(json.dumps(view))
+    assert counts == {"nuclei": 2, "zap": 1}
+    assert smoke.scan_problems(scan, counts, SCANNERS) == ["no finding from testssl"]
+    assert smoke.scan_problems(scan, {**counts, "testssl": 6}, SCANNERS) == []
+
+
+def test_scan_problems_name_a_scan_or_run_that_did_not_complete() -> None:
+    doc = {
+        **RUNNING,
+        "status": "failed",
+        "error": "the scope cannot be written",
+        "runs": [
+            {"scanner": "nuclei", "state": "completed"},
+            {"scanner": "testssl", "state": "timed_out", "error": "stopped at its deadline"},
+            {"scanner": "zap", "state": "cancelled"},
+        ],
+    }
+    counts: dict[str, int] = dict.fromkeys(SCANNERS, 1)
+    assert smoke.scan_problems(smoke.parse_scan(json.dumps(doc)), counts, SCANNERS) == [
+        "the scan ended failed: the scope cannot be written",
+        "testssl ended timed_out: stopped at its deadline",
+        "zap ended cancelled",
+    ]
+
+
+@pytest.mark.parametrize(
+    "doc",
+    ["", "[]", "{}", '{"findings": null}', '{"findings": [1]}', '{"findings": [{"rule_id": "x"}]}'],
+)
+def test_count_findings_rejects_a_document_that_is_not_findings(doc: str) -> None:
+    with pytest.raises(ValueError, match="findings"):
+        smoke.count_findings(doc)
