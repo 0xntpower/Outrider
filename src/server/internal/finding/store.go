@@ -95,7 +95,9 @@ func NewStore(db *sql.DB) *Store {
 // already keeps the row stored first, and the new one is dropped. So a retry
 // after a crash succeeds, and the scan's findings may be saved one scanner at
 // a time, since a fingerprint includes its scanner and two scanners' findings
-// never share one.
+// never share one. One scanner's findings go in one call, since a later call
+// that repeats a fingerprint loses its locations, count and partial mark to
+// the row stored first.
 func (s *Store) Save(ctx context.Context, scanID int64, fs []Finding) error {
 	if len(fs) == 0 {
 		return nil

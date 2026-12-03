@@ -34,6 +34,7 @@ import (
 	"outrider/internal/platform/httpguard"
 	"outrider/internal/platform/httpserve"
 	"outrider/internal/platform/logging"
+	"outrider/internal/scan"
 	"outrider/internal/site"
 	"outrider/internal/webui"
 )
@@ -186,17 +187,8 @@ func newServer(logger *slog.Logger, hosts httpguard.Hosts, sites *site.Store, fi
 	}
 }
 
-// newSites is the site store on database.
+// newSites is the site store on database, which asks the scan store whether
+// a site has a scan queued or running before it deletes the site.
 func newSites(database *sql.DB) *site.Store {
-	return site.NewStore(database, noActiveScans{})
-}
-
-// noActiveScans tells the site store that no site has a scan queued or
-// running, which holds while nothing queues a scan. Task 15 replaces it with
-// the scan store's HasActive.
-type noActiveScans struct{}
-
-// HasActive answers false for every site.
-func (noActiveScans) HasActive(context.Context, int64) (bool, error) {
-	return false, nil
+	return site.NewStore(database, scan.NewStore(database))
 }

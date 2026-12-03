@@ -1,0 +1,547 @@
+package scan
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"io/fs"
+	"log/slog"
+	"net/url"
+	"slices"
+	"strconv"
+	"time"
+
+	"outrider/internal/egress"
+	"outrider/internal/scanner/job"
+)
+
+// The errors the worker gives a run it ends itself, and a scan it fails.
+const (
+	reasonNoScanner     = "Outrider does not have this scanner"
+	reasonNoLimits      = "Outrider has no deadline or rate for this scanner at this level"
+	reasonClear         = "Outrider could not clear the scanner's job directory"
+	reasonSubmit        = "Outrider could not hand the job to the scanner"
+	reasonFindings      = "Outrider could not read the scanner's findings"
+	reasonScope         = "Outrider could not publish the scan's scope to egress"
+	reasonNoneCompleted = "no scanner completed its run"
+)
+
+var (
+	// errVanished means the scan was deleted with its site while it ran
+	// (R36). It is no failure of the worker's: the scan's jobs stop and the
+	// worker moves on.
+	errVanished = errors.New("the scan was deleted while it ran")
+	// errStopping means the worker's context ended while the scan ran.
+	errStopping = errors.New("the worker is stopping")
+)
+
+// failure ends the scan at once, failed with reason, the owner's account of
+// what went wrong. err is the cause, for the log.
+type failure struct {
+	reason string
+	err    error
+}
+
+func (f *failure) Error() string {
+	return f.reason + ": " + f.err.Error()
+}
+
+func (f *failure) Unwrap() error {
+	return f.err
+}
+
+// runStates maps the state a runner ends a job in to the run's.
+var runStates = map[job.State]RunState{
+	job.Completed: RunCompleted,
+	job.Failed:    RunFailed,
+	job.Cancelled: RunCancelled,
+	job.TimedOut:  RunTimedOut,
+}
+
+// running is the scan the worker runs, and its jobs.
+type running struct {
+	scan  Scan
+	tasks []*task
+	// cancelled is set once the owner asked to stop the scan.
+	cancelled bool
+}
+
+// task is one scanner's job in the running scan, as the worker follows it.
+// It holds no session: the job does, in its directory.
+type task struct {
+	// scanner is nil for a run that failed before its job was handed over.
+	scanner Scanner
+	// run is the run as the worker last recorded it.
+	run      Run
+	jobID    string
+	deadline time.Time
+	// last is the job's status as the worker last read it, and changed when
+	// the worker saw it change, or handed over the job.
+	last       job.Status
+	changed    time.Time
+	cancelSent bool
+}
+
+// open reports whether the task's run has yet to end.
+func (t *task) open() bool {
+	return !t.run.State.terminal()
+}
+
+// Run is the worker. Until ctx ends it runs the queued scans, one at a time
+// and oldest first, each to its end, and acts on the owner's cancels. It
+// returns nil once ctx ends. A scan running then is abandoned: its scope and
+// job directories are cleared, which stops its jobs, and the store keeps it
+// running for Recover to fail at the next start.
+func (s *Service) Run(ctx context.Context) error {
+	tick := time.NewTicker(s.cfg.Poll)
+	defer tick.Stop()
+	for ctx.Err() == nil {
+		// Scan ids start at 1, so no scan is current here.
+		s.settleCancels(ctx, 0)
+		if s.runNext(ctx) {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+		case <-s.wake:
+		case <-tick.C:
+		}
+	}
+	return nil
+}
+
+// settleCancels acts on the owner's cancels. It reports whether current, the
+// scan the worker runs, is among them, for the worker to stop its jobs. Every
+// other scan named is queued, since only the worker starts scans, and it ends
+// here, cancelled, with no job written.
+func (s *Service) settleCancels(ctx context.Context, current int64) (stopCurrent bool) {
+	for _, id := range s.takeCancels() {
+		if id == current {
+			stopCurrent = true
+			continue
+		}
+		if !s.endQueued(ctx, id, Cancelled, "") {
+			s.requestCancel(id)
+		}
+	}
+	return stopCurrent
+}
+
+// endQueued ends a scan that never ran, with no job written, and forgets its
+// session. It reports false when the store failed, for the worker to try
+// again later. A scan that ended or vanished meanwhile needs nothing more.
+func (s *Service) endQueued(ctx context.Context, id int64, st Status, errText string) bool {
+	err := s.store.Finish(ctx, id, st, errText)
+	switch {
+	case errors.Is(err, ErrNotFound), errors.Is(err, ErrConflict):
+		slog.InfoContext(ctx, "the scan has ended or gone already", "scan_id", id, "error", err)
+	case err != nil:
+		slog.ErrorContext(ctx, "cannot end a queued scan", "scan_id", id, "status", st.String(), "error", err)
+		return false
+	default:
+		slog.InfoContext(ctx, "scan ended before it ran", "scan_id", id, "status", st.String(), "error", errText)
+	}
+	s.forget(id)
+	return true
+}
+
+// runNext runs the oldest queued scan to its end. It reports false when it
+// ran none: nothing is queued, the scan's session is still on its way from
+// Start, or the store failed and the next poll tries again.
+func (s *Service) runNext(ctx context.Context) bool {
+	sc, ok, err := s.store.NextQueued(ctx)
+	if err != nil {
+		slog.ErrorContext(ctx, "cannot read the scan queue", "error", err)
+		return false
+	}
+	if !ok {
+		return false
+	}
+	var headers job.Headers
+	if sc.HasSession {
+		h, found, wait := s.sessionOf(sc.ID)
+		switch {
+		case wait:
+			return false
+		case !found:
+			return s.endQueued(ctx, sc.ID, Failed, sessionLost)
+		}
+		headers = h
+	}
+	return s.run(ctx, sc, headers)
+}
+
+// run runs sc, the oldest queued scan, with its session headers, to its end.
+// It reports false when the store could not mark it running, for the next
+// poll to try again.
+func (s *Service) run(ctx context.Context, sc Scan, headers job.Headers) bool {
+	switch err := s.store.MarkRunning(ctx, sc.ID); {
+	case errors.Is(err, ErrNotFound):
+		s.forget(sc.ID)
+		slog.WarnContext(ctx, "the scan was deleted before it ran", "scan_id", sc.ID)
+		return true
+	case err != nil:
+		slog.ErrorContext(ctx, "cannot mark the scan running", "scan_id", sc.ID, "error", err)
+		return false
+	}
+	r := &running{scan: sc}
+	err := s.begin(ctx, r, headers)
+	// The jobs hold the session now, and the service lets go of it.
+	s.forget(sc.ID)
+	if err == nil {
+		err = s.supervise(ctx, r)
+	}
+	s.end(ctx, r, err)
+	return true
+}
+
+// begin publishes the scan's scope, then hands each scanner its job. A run
+// whose job cannot be handed over fails at once, and the scan goes on with
+// the others.
+func (s *Service) begin(ctx context.Context, r *running, headers job.Headers) error {
+	scope := scopeOf(r.scan)
+	if err := s.scope.Publish(scope); err != nil {
+		return &failure{reason: reasonScope, err: err}
+	}
+	slog.InfoContext(ctx, "scan started", "scan_id", r.scan.ID, "level", r.scan.Level.String(), "hosts", scope.Hosts,
+		"ports", scope.Ports, "https_only", scope.HTTPSOnly, "allow_oob", scope.AllowOOB)
+	r.tasks = make([]*task, 0, len(r.scan.Runs))
+	for i := range r.scan.Runs {
+		t := s.submit(ctx, r.scan, r.scan.Runs[i].Scanner, headers)
+		r.tasks = append(r.tasks, t)
+		if err := s.record(ctx, r.scan.ID, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// scopeOf is what egress admits for sc (R5): its hosts, on 80, 443 and every
+// port a start URL names. A scan with a session runs over HTTPS only, so its
+// scope is HTTPS only and never admits 80, even where an https URL names it:
+// a tunnel to port 80 could carry the session in clear text. An attack scan
+// admits nuclei's out-of-band servers too.
+func scopeOf(sc Scan) egress.Scope {
+	ports := []int{80, 443}
+	for _, raw := range sc.URLs {
+		// A start URL in site.ParseURL's form always parses.
+		u, err := url.Parse(raw)
+		if err != nil || u.Port() == "" {
+			continue
+		}
+		if port, err := strconv.Atoi(u.Port()); err == nil {
+			ports = append(ports, port)
+		}
+	}
+	if sc.HasSession {
+		ports = slices.DeleteFunc(ports, func(p int) bool { return p == 80 })
+	}
+	slices.Sort(ports)
+	return egress.Scope{
+		ScanID:    sc.ID,
+		Hosts:     sc.Hosts,
+		Ports:     slices.Compact(ports),
+		AllowOOB:  sc.Level == job.Attack,
+		HTTPSOnly: sc.HasSession,
+	}
+}
+
+// submit hands the scanner its job of sc, with the session in headers. It
+// clears the directory first, so no file of an earlier job passes for this
+// one's (R14). The deadline is the scanner's per start URL times the scan's
+// start URLs, from now (R41). The task it returns is running, or failed with
+// the reason the job was not handed over.
+func (s *Service) submit(ctx context.Context, sc Scan, name string, headers job.Headers) *task {
+	failed := func(reason string, err error) *task {
+		slog.WarnContext(ctx, "cannot hand the scanner its job", "scan_id", sc.ID, "scanner", name, "reason", reason,
+			"error", err)
+		return &task{run: Run{Scanner: name, State: RunFailed, Error: reason}}
+	}
+	i := slices.IndexFunc(s.dirs, func(d dir) bool { return d.name == name })
+	if i < 0 {
+		return failed(reasonNoScanner, nil)
+	}
+	scanner := s.dirs[i].scanner
+	lim := LimitsFor(name, sc.Level)
+	if lim.Deadline <= 0 || lim.Rate.RequestsPerSecond <= 0 || lim.Rate.Concurrency <= 0 {
+		return failed(reasonNoLimits, nil)
+	}
+	if err := scanner.Clear(); err != nil {
+		return failed(reasonClear, err)
+	}
+	now := time.Now()
+	j := job.Job{
+		ID:       strconv.FormatInt(sc.ID, 10) + "-" + name,
+		ScanID:   sc.ID,
+		Scanner:  name,
+		Level:    sc.Level,
+		URLs:     sc.URLs,
+		Headers:  headers,
+		Proxy:    s.cfg.Proxy,
+		Deadline: now.Add(lim.Deadline * time.Duration(len(sc.URLs))),
+		Rate:     lim.Rate,
+	}
+	if err := scanner.Submit(j); err != nil {
+		return failed(reasonSubmit, err)
+	}
+	slog.InfoContext(ctx, "job submitted", "scan_id", sc.ID, "scanner", name, "job_id", j.ID, "deadline", j.Deadline)
+	return &task{
+		scanner: scanner, run: Run{Scanner: name, State: RunRunning}, jobID: j.ID, deadline: j.Deadline, changed: now,
+	}
+}
+
+// supervise follows the scan's jobs every Poll until each run has ended. When
+// the owner cancels the scan, each open job gets its cancel file, and the
+// worker waits for the scanners to hand back what they found. It returns
+// errStopping once ctx ends, errVanished when the scan was deleted, and a
+// *failure that ends the scan at once.
+func (s *Service) supervise(ctx context.Context, r *running) error {
+	tick := time.NewTicker(s.cfg.Poll)
+	defer tick.Stop()
+	for slices.ContainsFunc(r.tasks, (*task).open) {
+		select {
+		case <-ctx.Done():
+			return errStopping
+		case <-s.wake:
+		case <-tick.C:
+		}
+		if s.settleCancels(ctx, r.scan.ID) && !r.cancelled {
+			r.cancelled = true
+			slog.InfoContext(ctx, "cancelling the scan's jobs", "scan_id", r.scan.ID)
+		}
+		now := time.Now()
+		for _, t := range r.tasks {
+			if !t.open() {
+				continue
+			}
+			if r.cancelled {
+				s.cancelJob(ctx, r.scan.ID, t)
+			}
+			if err := s.check(ctx, r.scan.ID, t, now); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// cancelJob writes the cancel file of a job the owner's cancel has not yet
+// reached. A write that fails is tried again at the next poll.
+func (s *Service) cancelJob(ctx context.Context, id int64, t *task) {
+	if t.cancelSent {
+		return
+	}
+	if err := t.scanner.Cancel(); err != nil {
+		slog.WarnContext(ctx, "cannot write the job's cancel file", "scan_id", id, "scanner", t.run.Scanner, "error", err)
+		return
+	}
+	t.cancelSent = true
+}
+
+// check reads the job's status. A status of the job's own that the worker has
+// not seen shows the job alive: its progress goes to the store, and a final
+// one ends the run (R14). A job whose status has not changed for Stall, or
+// that has not ended Grace past its deadline, is stopped.
+func (s *Service) check(ctx context.Context, id int64, t *task, now time.Time) error {
+	st, ok, err := t.scanner.Status()
+	switch {
+	case err != nil:
+		slog.WarnContext(ctx, "cannot read the scanner's status", "scan_id", id, "scanner", t.run.Scanner, "error", err)
+	case ok && st.JobID == t.jobID && changed(st, t.last):
+		t.last, t.changed = st, now
+		if st.State.Terminal() {
+			return s.settle(ctx, id, t, st)
+		}
+		if err := s.progress(ctx, id, t, st); err != nil {
+			return err
+		}
+	}
+	switch {
+	case !now.Before(t.deadline.Add(s.cfg.Grace)):
+		return s.stop(ctx, id, t, RunTimedOut,
+			"the scanner did not end its job by the deadline, so Outrider stopped it "+s.cfg.Grace.String()+" later")
+	case now.Sub(t.changed) >= s.cfg.Stall:
+		return s.stop(ctx, id, t, RunFailed,
+			"the scanner stopped reporting for "+s.cfg.Stall.String()+", so Outrider stopped its job")
+	}
+	return nil
+}
+
+// changed reports whether st differs from last, the job's status as the
+// worker read it before. A runner stamps each status it writes, so a live
+// runner's status changes every heartbeat.
+func changed(st, last job.Status) bool {
+	return !st.UpdatedAt.Equal(last.UpdatedAt) || st.State != last.State || st.Phase != last.Phase ||
+		st.Version != last.Version || st.Error != last.Error
+}
+
+// progress records a running job's phase and version when either changed. A
+// status without a version keeps the one recorded.
+func (s *Service) progress(ctx context.Context, id int64, t *task, st job.Status) error {
+	version := cmp.Or(st.Version, t.run.Version)
+	if st.Phase == t.run.Phase && version == t.run.Version {
+		return nil
+	}
+	t.run.Phase, t.run.Version = st.Phase, version
+	return s.record(ctx, id, t)
+}
+
+// settle ends the run the scanner ended, as the scanner reported it, and
+// stores the run's findings in one Save (R38), the partial findings of a run
+// that did not complete too. A completed run whose findings cannot be read
+// fails. A Save that fails ends the scan, and the scan's end tells a failure
+// from a scan that vanished.
+func (s *Service) settle(ctx context.Context, id int64, t *task, st job.Status) error {
+	t.run.State = runStates[st.State]
+	t.run.Phase, t.run.Version, t.run.Error = st.Phase, cmp.Or(st.Version, t.run.Version), st.Error
+	found, err := t.scanner.Findings()
+	switch {
+	case err == nil:
+		if err := s.findings.Save(ctx, id, found); err != nil {
+			return &failure{reason: "Outrider could not store the findings of " + t.run.Scanner, err: err}
+		}
+	case t.run.State == RunCompleted:
+		slog.WarnContext(ctx, "cannot read the findings of a completed run", "scan_id", id, "scanner", t.run.Scanner,
+			"error", err)
+		t.run.State, t.run.Error = RunFailed, reasonFindings
+	case !errors.Is(err, fs.ErrNotExist):
+		// A run that did not complete may have left none, which is no error.
+		slog.WarnContext(ctx, "cannot read the findings of a run", "scan_id", id, "scanner", t.run.Scanner, "error", err)
+	}
+	slog.InfoContext(ctx, "run ended", "scan_id", id, "scanner", t.run.Scanner, "state", t.run.State.String(),
+		"findings", len(found), "error", t.run.Error)
+	return s.record(ctx, id, t)
+}
+
+// stop ends a job its scanner did not end: it writes the job's cancel file
+// and records the run in state with reason. The scan's end clears the job
+// directory, which stops a runner that ignores the cancel.
+func (s *Service) stop(ctx context.Context, id int64, t *task, state RunState, reason string) error {
+	slog.WarnContext(ctx, "stopping a job", "scan_id", id, "scanner", t.run.Scanner, "state", state.String(),
+		"reason", reason)
+	if err := t.scanner.Cancel(); err != nil {
+		slog.WarnContext(ctx, "cannot write the job's cancel file", "scan_id", id, "scanner", t.run.Scanner, "error", err)
+	}
+	t.run.State, t.run.Error = state, reason
+	return s.record(ctx, id, t)
+}
+
+// record writes the run to the store as the worker knows it. A scan deleted
+// meanwhile is errVanished. Any other failure is logged and passed over,
+// since Finish ends every run the store still holds open.
+func (s *Service) record(ctx context.Context, id int64, t *task) error {
+	err := s.store.UpdateRun(ctx, id, t.run)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		return errVanished
+	case err != nil:
+		slog.WarnContext(ctx, "cannot record the run", "scan_id", id, "scanner", t.run.Scanner,
+			"state", t.run.State.String(), "error", err)
+	}
+	return nil
+}
+
+// end ends the scan, whatever stopped it, cause being nil when every run
+// ended. In order: the refusals egress logged are saved while the scope still
+// names the scan (R11), the scope is cleared, so egress refuses everything,
+// every job directory is cleared, which also stops a job still open, and the
+// scan's end is recorded. A scan that vanished (R36) gets the cleanup and no
+// record. When ctx has ended, the cleanup is all, and the store keeps the scan
+// running for Recover.
+func (s *Service) end(ctx context.Context, r *running, cause error) {
+	id := r.scan.ID
+	vanished, stopping := errors.Is(cause, errVanished), errors.Is(cause, errStopping)
+	if !vanished && !stopping {
+		vanished = s.saveRefusals(ctx, id)
+	}
+	if err := s.scope.Clear(); err != nil {
+		slog.ErrorContext(ctx, "cannot clear the scope", "scan_id", id, "error", err)
+	}
+	for _, d := range s.dirs {
+		if err := d.scanner.Clear(); err != nil {
+			slog.ErrorContext(ctx, "cannot clear the job directory", "scan_id", id, "scanner", d.name, "error", err)
+		}
+	}
+	switch {
+	case stopping:
+		slog.WarnContext(ctx, "the worker stopped mid-scan, Recover fails the scan at the next start", "scan_id", id)
+	case vanished:
+		slog.WarnContext(ctx, "the scan was deleted while it ran", "scan_id", id)
+	default:
+		s.finish(ctx, r, cause)
+	}
+}
+
+// saveRefusals stores what egress refused during the scan, and reports
+// whether the scan has vanished. A failure to read or store them is logged,
+// and the scan ends without them.
+func (s *Service) saveRefusals(ctx context.Context, id int64) (vanished bool) {
+	logged, err := s.scope.Refusals(id)
+	if err != nil {
+		slog.ErrorContext(ctx, "cannot read the scan's refusals", "scan_id", id, "error", err)
+		return false
+	}
+	refused := make([]Refused, 0, len(logged))
+	for _, l := range logged {
+		refused = append(refused, Refused{Host: l.Host, Port: l.Port, Reason: l.Reason})
+	}
+	err = s.store.SaveRefusals(ctx, id, refused)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		return true
+	case err != nil:
+		slog.ErrorContext(ctx, "cannot store the scan's refusals", "scan_id", id, "error", err)
+	}
+	return false
+}
+
+// finish records the scan's end as outcome gives it. A store that fails is
+// tried again every Poll, since the next scan must not start while this one
+// still reads as running. Once ctx ends, Recover fails the scan at the next
+// start.
+func (s *Service) finish(ctx context.Context, r *running, cause error) {
+	id := r.scan.ID
+	st, errText := r.outcome(cause)
+	tick := time.NewTicker(s.cfg.Poll)
+	defer tick.Stop()
+	for {
+		err := s.store.Finish(ctx, id, st, errText)
+		switch {
+		case err == nil && cause != nil:
+			slog.ErrorContext(ctx, "scan failed", "scan_id", id, "reason", errText, "error", cause)
+			return
+		case err == nil:
+			slog.InfoContext(ctx, "scan ended", "scan_id", id, "status", st.String(), "error", errText)
+			return
+		case errors.Is(err, ErrNotFound):
+			slog.WarnContext(ctx, "the scan was deleted while it ran", "scan_id", id)
+			return
+		case errors.Is(err, ErrConflict):
+			slog.ErrorContext(ctx, "the scan had ended already", "scan_id", id, "status", st.String(), "error", err)
+			return
+		}
+		slog.ErrorContext(ctx, "cannot record the scan's end, trying again", "scan_id", id, "status", st.String(),
+			"error", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+// outcome is how the scan ends: failed with the reason of a failure that
+// stopped it, cancelled when the owner cancelled it, completed when a scanner
+// completed its run, and failed when none did.
+func (r *running) outcome(cause error) (Status, string) {
+	if f, ok := errors.AsType[*failure](cause); ok {
+		return Failed, f.reason
+	}
+	switch {
+	case r.cancelled:
+		return Cancelled, ""
+	case slices.ContainsFunc(r.tasks, func(t *task) bool { return t.run.State == RunCompleted }):
+		return Completed, ""
+	}
+	return Failed, reasonNoneCompleted
+}
