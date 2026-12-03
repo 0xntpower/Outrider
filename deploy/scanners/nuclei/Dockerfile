@@ -51,6 +51,17 @@ ADD --checksum=sha256:${TEMPLATES_SHA256} \
     /templates.tar.gz
 RUN mkdir /templates \
  && tar -xzf /templates.tar.gz -C /templates --strip-components=1 --no-same-owner --no-same-permissions
+# nuclei's config directory, read-only in the image like the templates. It
+# holds the release's own .nuclei-ignore, which leaves out the templates
+# upstream marks as prone to false positives, and the two files nuclei would
+# otherwise write there on every start and fail to: the templates config,
+# naming /templates and the release, and an empty reporting config, which
+# nuclei reads only with -rc.
+RUN mkdir /config \
+ && cp /templates/.nuclei-ignore /config/ \
+ && printf '{"nuclei-templates-directory":"/templates","nuclei-templates-version":"%s"}\n' "${TEMPLATES_VERSION}" \
+      > /config/.templates-config.json \
+ && touch /config/reporting-config.yaml
 
 FROM ${SCANNER_IMAGE}
 ARG OUTRIDER_VERSION
@@ -77,12 +88,14 @@ COPY --from=runner /out/outrider-runner /outrider-runner
 # the runner runs as.
 COPY --from=runner --chown=65532:65532 /out/mounts/ /
 COPY --from=templates /templates /templates
-# nuclei writes its config and cache under HOME on every start, so HOME is
-# /tmp, which compose mounts as a tmpfs. NUCLEI_TEMPLATES_DIR makes /templates
-# nuclei's own templates directory, which its include directives are confined
-# to.
+COPY --from=templates /config /etc/nuclei
+# NUCLEI_CONFIG_DIR is the baked config. nuclei still writes its flag config,
+# cache and cloud directory under HOME on every start, so HOME is /tmp, which
+# compose mounts as a tmpfs. NUCLEI_TEMPLATES_DIR makes /templates nuclei's
+# own templates directory, which its include directives are confined to.
 ENV OUTRIDER_SCANNER=nuclei \
     HOME=/tmp \
+    NUCLEI_CONFIG_DIR=/etc/nuclei \
     NUCLEI_TEMPLATES_DIR=/templates
 # Outrider's user, not the image's root. nuclei and the templates are
 # world-readable, and nuclei writes only under HOME and to the job's work

@@ -150,10 +150,10 @@ func TestCommandWithoutSessionSendsNoHeader(t *testing.T) {
 	}
 }
 
-// nuclei cuts a -H value at its first #, keeps one header of each name and
-// reads quotes in -rd as its own. A session it would change fails the job
-// rather than run with a session other than the owner's, and the error never
-// quotes a value.
+// The runner reads job.json without checking its session, so Command checks
+// it with job.ValidateHeaders, which refuses what nuclei would change: a # in a
+// value, which it cuts at, quotes in a name, which -rd reads as its own, and a
+// repeated name, of which it sends one. The error never quotes a value.
 func TestCommandRefusesASessionNucleiWouldChange(t *testing.T) {
 	for name, h := range map[string]job.Headers{
 		"# in a value":      {{Name: "Cookie", Value: "a=1#s3cr3t"}},
@@ -173,6 +173,26 @@ func TestCommandRefusesASessionNucleiWouldChange(t *testing.T) {
 				t.Fatalf("the error %q quotes the session", err)
 			}
 		})
+	}
+}
+
+// nuclei's -rd stops redacting a value at ', ", & or a line break, and
+// sonic escapes <, > and & in each finding nuclei prints, so a session value
+// holding any of them would reach the runner's log in part. With
+// DISABLE_STDOUT nuclei prints no finding, only its statistics and log lines,
+// and its findings go to the results file alone.
+func TestCommandKeepsFindingsOffItsOutput(t *testing.T) {
+	j := testJob(job.Attack, "https://site.example/")
+	j.Headers = job.Headers{{Name: "Cookie", Value: "a='s3cr3t-one'&b=s3cr3t-two"}}
+	cmd, err := nuclei.New().Command(t.Context(), j, t.TempDir())
+	if err != nil {
+		t.Fatalf("Command: %v", err)
+	}
+	if !slices.Contains(cmd.Env, "DISABLE_STDOUT=true") {
+		t.Errorf("env %q lets nuclei print its findings", cmd.Env)
+	}
+	if got := valuesOf(cmd.Args, "-H"); !slices.Equal(got, []string{"Cookie: a='s3cr3t-one'&b=s3cr3t-two"}) {
+		t.Errorf("-H %q, want the value whole", got)
 	}
 }
 
@@ -218,7 +238,7 @@ func TestProgressFromStats(t *testing.T) {
 		// A statistics line as nuclei 3.11.1 prints it with -sj.
 		`{"duration":"0:03:40","errors":"1368","hosts":"1","matched":"0","percent":"34","requests":"6293","rps":"28","startedAt":"2026-12-03T03:25:28.817279575Z","templates":"10424","total":"18287"}`: "34% of 18287 requests",
 		`{"percent":"100","total":"0"}`: "100% of 0 requests",
-		// A finding nuclei also prints on stdout.
+		// A finding, as nuclei prints it when DISABLE_STDOUT is not set.
 		`{"template-id":"git-config","info":{"name":"Git Configuration - Detect","severity":"medium"},"matched-at":"https://testtarget/.git/config"}`: "",
 		`{"percent":"x","total":"18287"}`:                "",
 		`{"percent":"34"`:                                "",
@@ -337,21 +357,33 @@ func TestFindingsFromFixture(t *testing.T) {
 	if !reflect.DeepEqual(counts, want) {
 		t.Errorf("severities %v, want %v", counts, want)
 	}
-	var missing []string
-	for i := range found {
-		if found[i].RuleID == "http-missing-security-headers" {
-			missing = append(missing, found[i].Locations[0].Evidence)
-		}
-	}
-	slices.Sort(missing)
-	if wantMissing := []string{
+	// A result that names its matcher is a rule of its own, so each missing
+	// header is a finding of its own, and is titled so.
+	rules := byRule(found)
+	for _, header := range []string{
 		"content-security-policy", "cross-origin-embedder-policy", "cross-origin-opener-policy",
 		"cross-origin-resource-policy", "permissions-policy", "referrer-policy", "strict-transport-security",
 		"x-content-type-options", "x-frame-options", "x-permitted-cross-domain-policies",
-	}; !slices.Equal(missing, wantMissing) {
-		t.Errorf("missing headers %q, want %q", missing, wantMissing)
+	} {
+		rule := "http-missing-security-headers:" + header
+		if got, ok := rules[rule]; !ok || got.Title != "HTTP Missing Security Headers: "+header {
+			t.Errorf("rule %s = %+v, want one titled for its header", rule, got)
+		}
 	}
-	got, ok := byRule(found)["git-config"]
+	for rule, title := range map[string]string{
+		"tech-detect:nginx":       "Wappalyzer Technology Detection: nginx",
+		"waf-detect:nginxgeneric": "WAF Detection: nginxgeneric",
+		"nginx-version":           "Nginx version detect",
+		"form-detection":          "Form Detection",
+	} {
+		if got := rules[rule]; got.Title != title {
+			t.Errorf("rule %s has the title %q, want %q", rule, got.Title, title)
+		}
+	}
+	if len(rules) != len(found) {
+		t.Errorf("%d findings share %d rules, want one rule each", len(found), len(rules))
+	}
+	got, ok := rules["git-config"]
 	if !ok {
 		t.Fatal("no finding of rule git-config, the exposed .git/config")
 	}
@@ -523,15 +555,16 @@ func TestFindingsTakeTheTemplatesText(t *testing.T) {
 	}
 	want := finding.Finding{
 		Scanner:     "nuclei",
-		RuleID:      "exposed-panel",
+		RuleID:      "exposed-panel:login-form",
 		Host:        "site.example",
-		Title:       "Exposed panel",
+		Title:       "Exposed panel: login-form",
 		Severity:    finding.Low,
 		Description: "A panel is exposed.",
 		Solution:    "Restrict access to the panel.",
 		References:  []string{"https://example.com/advisory", "https://example.com/docs"},
-		// The matcher that fired is what the template saw there.
-		Locations: []finding.Location{{URL: "https://Site.Example.:8443/admin/login", Evidence: "login-form"}},
+		// The matcher that fired names the rule and the title, as nuclei
+		// names its results.
+		Locations: []finding.Location{{URL: "https://Site.Example.:8443/admin/login"}},
 	}
 	if !reflect.DeepEqual(found[0], want) {
 		t.Fatalf("finding %+v, want %+v", found[0], want)
