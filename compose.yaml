@@ -152,6 +152,49 @@ services:
     labels:
       net.unraid.docker.icon: https://raw.githubusercontent.com/0xntpower/Outrider/main/assets/outrider-512.png
 
+  # ZAP, which crawls the URLs a scan names and checks what it finds, and in
+  # an attack scan attacks them too. The runner idles until the server drops a
+  # job into its job volume, and ZAP reaches the site only through egress.
+  outrider-zap:
+    image: ghcr.io/0xntpower/outrider-zap:${OUTRIDER_VERSION:-latest}
+    container_name: outrider-zap
+    restart: unless-stopped
+    networks:
+      - scan
+    volumes:
+      - "job-zap:/job"
+    read_only: true
+    # The JVM's temporary files. ZAP's own home is made for each job in the
+    # job's work directory, which goes with the job.
+    tmpfs:
+      - /tmp
+    # The runner kills the tool's process group, and nothing else reaps the
+    # children that outlive their parents.
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    # Attack runs through the test target, six pages, peaked near 1 GiB under
+    # a 2g and a 4g limit alike. The image gives the JVM's heap half the
+    # limit, so this leaves ZAP 2 GiB of heap for sites with many more pages,
+    # and a ZAP that runs out of it exits rather than carries on.
+    mem_limit: 4g
+    memswap_limit: -1
+    # Above the runner's 30 s grace for the tool plus its 2 min findings
+    # read, so a stop still writes the job's findings.
+    stop_grace_period: 3m
+    healthcheck:
+      test: ["CMD", "/outrider-runner", "healthcheck"]
+      interval: 30s
+      # Above the runner's 20 s bound on the tool's check.
+      timeout: 30s
+      retries: 3
+      start_period: 30s
+    logging: *logging
+    labels:
+      net.unraid.docker.icon: https://raw.githubusercontent.com/0xntpower/Outrider/main/assets/outrider-512.png
+
 networks:
   # The scanners and egress. No route out: a scanner reaches a site only
   # through egress.
@@ -169,3 +212,5 @@ volumes:
   job-nuclei: {}
   # testssl.sh's job directory, which the server writes jobs into.
   job-testssl: {}
+  # ZAP's job directory, which the server writes jobs into.
+  job-zap: {}

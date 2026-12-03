@@ -60,6 +60,11 @@ IMAGES: tuple[ImageSpec, ...] = (
         "deploy/scanners/testssl/Dockerfile",
         "ghcr.io/0xntpower/outrider-testssl",
     ),
+    ImageSpec(
+        "outrider-zap",
+        "deploy/scanners/zap/Dockerfile",
+        "ghcr.io/0xntpower/outrider-zap",
+    ),
 )
 
 # amd64 only for now. The base images are pinned by index digest, so arm64

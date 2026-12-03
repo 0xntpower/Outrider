@@ -143,17 +143,22 @@ type result struct {
 	findings  []finding.Finding
 }
 
-// Run asks the tool for its version, settles any job an earlier runner left,
+// Run settles any job an earlier runner left, asks the tool for its version,
 // then polls Dir every Poll and runs each job it finds, until ctx ends. A job
 // that runs when ctx ends is stopped and fails with "runner stopped". Run
 // returns the version query's error, or nil once ctx ends.
+//
+// The settling comes first: the container reports healthy before a slow tool
+// answers for its version, as ZAP takes about 20 s to, and a job the server
+// hands over meanwhile is a new one. A job settled that way has no version in
+// its status.
 func (r *Runner) Run(ctx context.Context) error {
+	r.poll(ctx, true)
 	version, err := r.toolVersion(ctx)
 	if err != nil {
 		return err
 	}
 	r.version = version
-	r.poll(ctx, true)
 	r.Logger.InfoContext(ctx, "runner started", "tool_version", version, "job_dir", r.Dir.Path())
 	tick := time.NewTicker(r.Poll)
 	defer tick.Stop()
@@ -255,8 +260,14 @@ func (r *Runner) abandon(ctx context.Context, logger *slog.Logger) {
 	logger.WarnContext(ctx, "job abandoned by the server")
 }
 
-// execute runs the tool for j and collects its findings.
+// execute runs the tool for j and collects its findings. A session that
+// job.ValidateHeaders refuses fails the job before the tool starts, since
+// every adapter passes the session to its tool as it stands. The server writes
+// job.json without that check.
 func (r *Runner) execute(ctx context.Context, logger *slog.Logger, j job.Job) result {
+	if err := job.ValidateHeaders(j.Headers); err != nil {
+		return result{state: job.Failed, err: fmt.Errorf("the session: %w", err)}
+	}
 	r.writeRunning(ctx, logger, j, "")
 	work, err := r.Dir.Work()
 	if err != nil {
