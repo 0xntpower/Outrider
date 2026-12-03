@@ -1,0 +1,135 @@
+import { render, screen, waitFor, within } from "@solidjs/testing-library"
+import userEvent from "@testing-library/user-event"
+import { expect, test } from "vitest"
+import { App } from "~/App"
+import { type Handler, json, noContent, pending, stubApi } from "~/test/api"
+
+const example = {
+  id: 1,
+  name: "Example",
+  urls: ["https://example.com/", "https://www.example.com/login"],
+  hosts: ["example.com", "www.example.com"],
+  created_at: "2026-12-01T10:00:00Z",
+}
+
+const running = {
+  id: 9,
+  site_id: 1,
+  level: "attack",
+  has_session: true,
+  urls: example.urls,
+  hosts: example.hosts,
+  status: "running",
+  queued_at: "2026-12-02T09:00:00Z",
+  started_at: "2026-12-02T09:00:05Z",
+  runs: [{ scanner: "zap", state: "running", phase: "spidering" }],
+}
+
+const completed = {
+  ...running,
+  id: 8,
+  level: "safe",
+  has_session: false,
+  status: "completed",
+  queued_at: "2026-12-01T09:00:00Z",
+  finished_at: "2026-12-01T09:30:00Z",
+  runs: [{ scanner: "zap", state: "completed" }],
+}
+
+function openSite(routes: Record<string, Handler>) {
+  const requests = stubApi({
+    "GET /api/v1/sites/1": json(example),
+    "GET /api/v1/sites/1/scans": json([running, completed]),
+    ...routes,
+  })
+  history.pushState(null, "", "/sites/1")
+  render(() => <App />)
+  return requests
+}
+
+test("the site page shows the site and its scans with their status", async () => {
+  openSite({})
+  expect(await screen.findByRole("heading", { level: 1, name: "Example" })).toBeInTheDocument()
+  expect(screen.getByText("https://www.example.com/login")).toBeInTheDocument()
+  const attack = await screen.findByRole("row", { name: /Attack/ })
+  expect(within(attack).getByText("Running")).toBeInTheDocument()
+  const safe = screen.getByRole("row", { name: /Safe/ })
+  expect(within(safe).getByText("Completed")).toBeInTheDocument()
+  expect(screen.getByRole("link", { name: "Edit site" })).toHaveAttribute("href", "/sites/1/edit")
+})
+
+test("the site page says when the site has no scans", async () => {
+  openSite({ "GET /api/v1/sites/1/scans": json([]) })
+  expect(await screen.findByText("No scans of this site yet.")).toBeInTheDocument()
+})
+
+test("the site page shows a skeleton while its scans load", async () => {
+  openSite({ "GET /api/v1/sites/1/scans": pending })
+  expect(await screen.findByRole("status", { name: "Loading scans" })).toBeInTheDocument()
+})
+
+test("a site that does not exist says so", async () => {
+  openSite({ "GET /api/v1/sites/1": json({ error: "no such site", fields: {} }, 404) })
+  const alert = await screen.findByRole("alert")
+  expect(within(alert).getByText("Site could not be loaded")).toBeInTheDocument()
+  expect(within(alert).getByText("no such site")).toBeInTheDocument()
+})
+
+test("deleting a site asks first, and Cancel keeps it", async () => {
+  const requests = openSite({})
+  const user = userEvent.setup()
+  const trigger = await screen.findByRole("button", { name: "Delete site" })
+  await user.click(trigger)
+  const dialog = await screen.findByRole("alertdialog", { name: "Delete Example?" })
+  const cancel = within(dialog).getByRole("button", { name: "Cancel" })
+  await waitFor(() => expect(cancel).toHaveFocus())
+  await user.click(cancel)
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+  expect(trigger).toHaveFocus()
+  expect(requests.filter((r) => r.method === "DELETE")).toEqual([])
+})
+
+test("Escape closes the delete confirmation and gives focus back", async () => {
+  openSite({})
+  const user = userEvent.setup()
+  const trigger = await screen.findByRole("button", { name: "Delete site" })
+  await user.click(trigger)
+  await screen.findByRole("alertdialog", { name: "Delete Example?" })
+  await user.keyboard("{Escape}")
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+  expect(trigger).toHaveFocus()
+})
+
+test("deleting a site goes back to the sites list", async () => {
+  const requests = openSite({
+    "DELETE /api/v1/sites/1": noContent,
+    "GET /api/v1/sites": json([]),
+  })
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole("button", { name: "Delete site" }))
+  const dialog = await screen.findByRole("alertdialog", { name: "Delete Example?" })
+  await user.click(within(dialog).getByRole("button", { name: "Delete site" }))
+  expect(await screen.findByRole("heading", { level: 1, name: "Sites" })).toBeInTheDocument()
+  expect(location.pathname).toBe("/")
+  expect(requests.filter((r) => r.method === "DELETE").map((r) => r.path)).toEqual([
+    "/api/v1/sites/1",
+  ])
+})
+
+test("a site with a scan queued or running is kept, and the dialog says why", async () => {
+  openSite({
+    "DELETE /api/v1/sites/1": json(
+      { error: "the site has a scan queued or running", fields: {} },
+      409,
+    ),
+  })
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole("button", { name: "Delete site" }))
+  const dialog = await screen.findByRole("alertdialog", { name: "Delete Example?" })
+  await user.click(within(dialog).getByRole("button", { name: "Delete site" }))
+  expect(
+    await within(dialog).findByText("the site has a scan queued or running"),
+  ).toBeInTheDocument()
+  expect(screen.getByRole("alertdialog", { name: "Delete Example?" })).toBeInTheDocument()
+  expect(location.pathname).toBe("/sites/1")
+})

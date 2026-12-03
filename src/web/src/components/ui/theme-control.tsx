@@ -14,17 +14,19 @@ export function ThemeControl() {
       }}
       class="inline-flex w-auto gap-0.5 rounded-md border bg-muted p-0.5"
     >
+      {/* Below sm the labels are for screen readers only, so the header fits
+          the name, the version and this control on one line. */}
       <RadioGroupSegment value="system">
         <Monitor aria-hidden="true" />
-        System
+        <span class="max-sm:sr-only">System</span>
       </RadioGroupSegment>
       <RadioGroupSegment value="light">
         <Sun aria-hidden="true" />
-        Light
+        <span class="max-sm:sr-only">Light</span>
       </RadioGroupSegment>
       <RadioGroupSegment value="dark">
         <Moon aria-hidden="true" />
-        Dark
+        <span class="max-sm:sr-only">Dark</span>
       </RadioGroupSegment>
     </RadioGroup>
   )

@@ -1,0 +1,61 @@
+import { render, screen, within } from "@solidjs/testing-library"
+import userEvent from "@testing-library/user-event"
+import { expect, test, vi } from "vitest"
+import { App } from "~/App"
+import { json, pending, stubApi } from "~/test/api"
+
+const example = {
+  id: 1,
+  name: "Example",
+  urls: ["https://example.com/", "https://www.example.com/login"],
+  hosts: ["example.com", "www.example.com"],
+  created_at: "2026-12-01T10:00:00Z",
+}
+
+const shop = {
+  id: 2,
+  name: "Shop",
+  urls: ["https://shop.example.org/"],
+  hosts: ["shop.example.org"],
+  created_at: "2026-12-02T10:00:00Z",
+}
+
+test("the sites list shows a skeleton while it loads", async () => {
+  stubApi({ "GET /api/v1/sites": pending })
+  render(() => <App />)
+  expect(await screen.findByRole("status", { name: "Loading sites" })).toBeInTheDocument()
+  expect(screen.queryByRole("table")).not.toBeInTheDocument()
+})
+
+test("an empty sites list says how to add a site", async () => {
+  stubApi({ "GET /api/v1/sites": json([]) })
+  render(() => <App />)
+  expect(await screen.findByText("No sites saved. Add a site to scan it.")).toBeInTheDocument()
+  expect(screen.getByRole("link", { name: "Add site" })).toHaveAttribute("href", "/sites/new")
+  expect(screen.queryByRole("table")).not.toBeInTheDocument()
+})
+
+test("a failed sites list says what failed and retries on request", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  stubApi({ "GET /api/v1/sites": json({ error: "internal error", fields: {} }, 500) })
+  render(() => <App />)
+  // Past the query's own retries of a server error, which back off for
+  // about seven seconds.
+  await vi.advanceTimersByTimeAsync(10_000)
+  const alert = await screen.findByRole("alert")
+  expect(within(alert).getByText("Sites could not be loaded")).toBeInTheDocument()
+  expect(within(alert).getByText("internal error")).toBeInTheDocument()
+  stubApi({ "GET /api/v1/sites": json([example]) })
+  await userEvent.click(screen.getByRole("button", { name: "Retry" }))
+  expect(await screen.findByRole("link", { name: "Example" })).toBeInTheDocument()
+})
+
+test("the sites list shows each site with its hosts and links to it", async () => {
+  stubApi({ "GET /api/v1/sites": json([example, shop]) })
+  render(() => <App />)
+  expect(await screen.findByRole("link", { name: "Example" })).toHaveAttribute("href", "/sites/1")
+  expect(screen.getByRole("link", { name: "Shop" })).toHaveAttribute("href", "/sites/2")
+  const row = screen.getByRole("row", { name: /Example/ })
+  expect(within(row).getByText("example.com, www.example.com")).toBeInTheDocument()
+  expect(screen.getByRole("link", { name: "Add site" })).toHaveAttribute("href", "/sites/new")
+})

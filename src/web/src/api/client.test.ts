@@ -1,0 +1,115 @@
+import { expect, test, vi } from "vitest"
+import { json, noContent, sentBody, stubApi } from "~/test/api"
+import { ApiError, apiFetch } from "./client"
+
+const isNumber = (value: unknown): value is number => typeof value === "number"
+const isNothing = (value: unknown): value is undefined => value === undefined
+
+function headersOf(init: RequestInit | undefined): Headers {
+  return new Headers(init?.headers)
+}
+
+test("apiFetch answers the guarded JSON body", async () => {
+  stubApi({ "GET /api/v1/answer": json(42) })
+  await expect(apiFetch("/api/v1/answer", isNumber)).resolves.toBe(42)
+})
+
+test("apiFetch sends a JSON body as JSON", async () => {
+  const requests = stubApi({ "POST /api/v1/things": json(1, 201) })
+  await apiFetch("/api/v1/things", isNumber, { method: "POST", body: JSON.stringify({ a: 1 }) })
+  expect(headersOf(requests[0]?.init).get("Content-Type")).toBe("application/json")
+  expect(sentBody(requests[0])).toEqual({ a: 1 })
+})
+
+test("apiFetch marks every write as JSON, a bodiless one included", async () => {
+  // The server's request guard refuses a write without the JSON type.
+  const requests = stubApi({
+    "POST /api/v1/scans/1/cancel": noContent,
+    "DELETE /api/v1/sites/1": noContent,
+  })
+  await apiFetch("/api/v1/scans/1/cancel", isNothing, { method: "POST" })
+  await apiFetch("/api/v1/sites/1", isNothing, { method: "DELETE" })
+  for (const request of requests) {
+    expect(headersOf(request.init).get("Content-Type")).toBe("application/json")
+  }
+})
+
+test("apiFetch sends a read without a Content-Type or credentials mode", async () => {
+  const requests = stubApi({ "GET /api/v1/answer": json(42) })
+  await apiFetch("/api/v1/answer", isNumber)
+  expect(headersOf(requests[0]?.init).has("Content-Type")).toBe(false)
+  expect(requests[0]?.init?.credentials).toBeUndefined()
+  expect(requests[0]?.init?.mode).toBeUndefined()
+})
+
+test("apiFetch answers a 204 as undefined", async () => {
+  stubApi({ "DELETE /api/v1/sites/1": noContent })
+  await expect(
+    apiFetch("/api/v1/sites/1", isNothing, { method: "DELETE" }),
+  ).resolves.toBeUndefined()
+})
+
+test("apiFetch gives up after 10 s", async () => {
+  const fetch = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+    throw new DOMException("The operation timed out.", "TimeoutError")
+  })
+  vi.stubGlobal("fetch", fetch)
+  const timeout = vi.spyOn(AbortSignal, "timeout")
+  await expect(apiFetch("/api/v1/answer", isNumber)).rejects.toThrow(
+    "Outrider did not answer within 10 s. Check that it is running, then retry.",
+  )
+  expect(timeout).toHaveBeenCalledWith(10_000)
+  expect(fetch.mock.calls[0]?.[1]?.signal).toBe(timeout.mock.results[0]?.value)
+})
+
+test("apiFetch says when the server cannot be reached", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => {
+      throw new TypeError("Failed to fetch")
+    }),
+  )
+  await expect(apiFetch("/api/v1/answer", isNumber)).rejects.toThrow(
+    "Outrider could not be reached. Check that it is running, then retry.",
+  )
+})
+
+test("apiFetch builds an ApiError from the error body", async () => {
+  stubApi({
+    "POST /api/v1/sites": json(
+      { error: "the site is not valid", fields: { name: "the name is empty" } },
+      400,
+    ),
+  })
+  const error = await apiFetch("/api/v1/sites", isNumber, { method: "POST", body: "{}" }).catch(
+    (e: unknown) => e,
+  )
+  expect(error).toBeInstanceOf(ApiError)
+  expect(error).toMatchObject({
+    status: 400,
+    message: "the site is not valid",
+    fields: { name: "the name is empty" },
+  })
+})
+
+test("apiFetch names the status of an error answer that is not the API's", async () => {
+  // The request guard answers a refusal with its status text, not JSON.
+  stubApi({ "GET /api/v1/answer": () => new Response("Forbidden", { status: 403 }) })
+  const error = await apiFetch("/api/v1/answer", isNumber).catch((e: unknown) => e)
+  expect(error).toBeInstanceOf(ApiError)
+  expect(error).toMatchObject({ status: 403, message: "Outrider answered 403.", fields: {} })
+})
+
+test("apiFetch refuses an answer of the wrong shape", async () => {
+  stubApi({ "GET /api/v1/answer": json("forty-two") })
+  await expect(apiFetch("/api/v1/answer", isNumber)).rejects.toThrow(
+    "Outrider's answer to /api/v1/answer has an unexpected shape.",
+  )
+})
+
+test("apiFetch refuses an answer that is not JSON", async () => {
+  stubApi({ "GET /api/v1/answer": () => new Response("<html>", { status: 200 }) })
+  await expect(apiFetch("/api/v1/answer", isNumber)).rejects.toThrow(
+    "Outrider's answer to /api/v1/answer is not JSON.",
+  )
+})
