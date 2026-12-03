@@ -167,19 +167,16 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 }
 
 // targetLines returns the job's URLs as nuclei's -l reads them, one per line.
-// Each must be an http or https URL with a host.
+// Each must pass job.ParseStartURL.
 func targetLines(urls []string) (string, error) {
 	if len(urls) == 0 {
 		return "", errors.New("the job names no URL")
 	}
 	var b strings.Builder
 	for _, raw := range urls {
-		u, err := url.Parse(raw)
+		u, err := job.ParseStartURL(raw)
 		if err != nil {
-			return "", fmt.Errorf("start URL: %w", err)
-		}
-		if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-			return "", fmt.Errorf("start URL %q is not an http or https URL with a host", raw)
+			return "", err
 		}
 		b.WriteString(u.String())
 		b.WriteByte('\n')

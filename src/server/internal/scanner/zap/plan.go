@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -207,7 +206,7 @@ func split(level job.Level, left time.Duration) (timing, error) {
 
 // contextURLs returns the job's URLs as the plan's context takes them, and
 // their distinct hosts, in lowercase and in the order they first appear. Each
-// must be an http or https URL with a host. ZAP adds each context URL to the
+// must pass job.ParseStartURL. ZAP adds each context URL to the
 // context as the URL followed by .*, so each gets a path, without which it
 // would take in every host its own is a prefix of, and loses a port its
 // scheme implies, which ZAP's own URLs never show.
@@ -218,14 +217,11 @@ func contextURLs(raw []string) (urls, hosts []string, err error) {
 	urls = make([]string, 0, len(raw))
 	seen := make(map[string]bool, len(raw))
 	for _, r := range raw {
-		u, err := url.Parse(r)
+		u, err := job.ParseStartURL(r)
 		if err != nil {
-			return nil, nil, fmt.Errorf("start URL: %w", err)
+			return nil, nil, err
 		}
 		host := u.Hostname()
-		if (u.Scheme != "http" && u.Scheme != "https") || host == "" {
-			return nil, nil, fmt.Errorf("start URL %q is not an http or https URL with a host", r)
-		}
 		if u.Port() == defaultPorts[u.Scheme] {
 			u.Host = bracketed(host)
 		}

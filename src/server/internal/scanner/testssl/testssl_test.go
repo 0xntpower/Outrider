@@ -119,21 +119,12 @@ func TestCommandOneRunPerTLSHost(t *testing.T) {
 	}
 }
 
+// job.ParseStartURL's tests hold every start URL it refuses. The host that
+// would read as an option here shows its error gets through.
 func TestCommandRefusesABadStartURL(t *testing.T) {
-	// Each target becomes a word of testssl.sh's command line, so a host
-	// that is neither a DNS name nor an IP address could pass it an option.
-	for _, u := range []string{
-		"https://-ol/",
-		"https://a$b.example/",
-		"https://a_b.example/",
-		"https://[fe80::1%25eth0]/",
-		"https://site.example:0/",
-		"https://site.example:65536/",
-		"https://%zz/",
-	} {
-		if _, err := testssl.New().Command(t.Context(), testJob(u), t.TempDir()); err == nil {
-			t.Errorf("Command accepted the start URL %q", u)
-		}
+	const u = "https://-ol/"
+	if _, err := testssl.New().Command(t.Context(), testJob(u), t.TempDir()); err == nil {
+		t.Errorf("Command accepted the start URL %q", u)
 	}
 }
 
