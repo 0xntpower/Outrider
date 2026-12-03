@@ -45,6 +45,7 @@ import { BackLink } from "~/components/ui/back-link"
 import { Button } from "~/components/ui/button"
 import { Findings } from "~/components/ui/findings"
 import { LoadError } from "~/components/ui/load-error"
+import { Fact, Facts, PageHeader, Section } from "~/components/ui/page"
 import { RunStateBadge, ScanStatusBadge } from "~/components/ui/status-badge"
 import { Time } from "~/components/ui/time"
 
@@ -69,15 +70,15 @@ export function ScanPage() {
       <Match when={scan.isPending}>
         <div role="status" aria-label="Loading the scan" class="flex flex-col gap-6">
           <Skeleton class="h-5 w-24" />
-          <Skeleton class="h-8 w-48" />
-          <Card class="gap-3 px-4">
+          <Skeleton class="h-6 w-48" />
+          <Card class="gap-3 px-6">
             <Skeleton class="h-5 w-2/3" />
             <Skeleton class="h-5 w-1/2" />
           </Card>
-          <Card class="gap-4 px-4">
+          <Card class="gap-4 px-6">
             <Repeat count={3}>
               {() => (
-                <div class="flex gap-4">
+                <div class="flex gap-6">
                   <Skeleton class="h-5 w-20" />
                   <Skeleton class="h-5 w-20" />
                   <Skeleton class="h-5 flex-1" />
@@ -120,29 +121,29 @@ function ScanBody(props: { scan: ScanView }) {
   }))
   return (
     <>
-      <div class="flex flex-wrap items-start justify-between gap-4">
-        <div class="flex flex-wrap items-center gap-3">
-          <h1 class="text-display font-semibold">{levelNames[props.scan.level]} scan</h1>
-          <ScanStatusBadge status={props.scan.status} />
-        </div>
-        <div class="flex flex-wrap gap-2">
-          <a href={exportPath(props.scan.id)} class={buttonVariants({ variant: "outline" })}>
-            <Download aria-hidden="true" />
-            Export report
-          </a>
-          <CancelScan
-            scan={props.scan}
-            cancel={cancel}
-            open={cancelOpen()}
-            onOpenChange={(open) => {
-              setCancelOpen(open)
-              // A refusal shown at the last open is about that press.
-              if (open) cancel.reset()
-            }}
-            afterCancel={`#${noticeId}`}
-          />
-        </div>
-      </div>
+      <PageHeader
+        title={`${levelNames[props.scan.level]} scan`}
+        status={<ScanStatusBadge status={props.scan.status} />}
+        actions={
+          <>
+            <a href={exportPath(props.scan.id)} class={buttonVariants({ variant: "secondary" })}>
+              <Download aria-hidden="true" />
+              Export report
+            </a>
+            <CancelScan
+              scan={props.scan}
+              cancel={cancel}
+              open={cancelOpen()}
+              onOpenChange={(open) => {
+                setCancelOpen(open)
+                // A refusal shown at the last open is about that press.
+                if (open) cancel.reset()
+              }}
+              afterCancel={`#${noticeId}`}
+            />
+          </>
+        }
+      />
       <Show when={cancel.isSuccess && !scanEnded(props.scan.status)}>
         {/* Focus comes here from the cancel's dialog, whose trigger is gone. */}
         <Alert id={noticeId} tabindex={-1}>
@@ -212,42 +213,27 @@ function ScanFacts(props: { scan: ScanView }) {
   return (
     <Card>
       <CardContent>
-        <dl class="grid grid-cols-2 gap-x-8 gap-y-4 md:grid-cols-4">
-          <div class="col-span-2 flex min-w-0 flex-col gap-1 md:col-span-4">
-            <dt class="text-mini text-muted-foreground">Start URLs</dt>
-            <dd>
-              <ul class="flex flex-col gap-0.5 font-mono text-data">
-                <For each={props.scan.urls}>{(url) => <li class="wrap-break-word">{url}</li>}</For>
-              </ul>
-            </dd>
-          </div>
-          <div class="flex flex-col gap-1">
-            <dt class="text-mini text-muted-foreground">Session</dt>
-            <dd class="text-data">{props.scan.has_session ? "Yes" : "No"}</dd>
-          </div>
-          <div class="flex flex-col gap-1">
-            <dt class="text-mini text-muted-foreground">Queued</dt>
-            <dd class="text-data">
-              <Time value={props.scan.queued_at} withTime />
-            </dd>
-          </div>
-          <div class="flex flex-col gap-1">
-            <dt class="text-mini text-muted-foreground">Started</dt>
-            <dd class="text-data">
-              <Show when={props.scan.started_at} fallback={ended() ? "Did not start" : "Not yet"}>
-                {(at) => <Time value={at()} withTime />}
-              </Show>
-            </dd>
-          </div>
-          <div class="flex flex-col gap-1">
-            <dt class="text-mini text-muted-foreground">Finished</dt>
-            <dd class="text-data">
-              <Show when={props.scan.finished_at} fallback="Not yet">
-                {(at) => <Time value={at()} withTime />}
-              </Show>
-            </dd>
-          </div>
-        </dl>
+        <Facts>
+          <Fact label="Start URLs">
+            <ul class="flex flex-col gap-0.5 font-mono text-data">
+              <For each={props.scan.urls}>{(url) => <li class="wrap-break-word">{url}</li>}</For>
+            </ul>
+          </Fact>
+          <Fact label="Session">{props.scan.has_session ? "Yes" : "No"}</Fact>
+          <Fact label="Queued" class="tabular-nums">
+            <Time value={props.scan.queued_at} withTime />
+          </Fact>
+          <Fact label="Started" class="tabular-nums">
+            <Show when={props.scan.started_at} fallback={ended() ? "Did not start" : "Not yet"}>
+              {(at) => <Time value={at()} withTime />}
+            </Show>
+          </Fact>
+          <Fact label="Finished" class="tabular-nums">
+            <Show when={props.scan.finished_at} fallback="Not yet">
+              {(at) => <Time value={at()} withTime />}
+            </Show>
+          </Fact>
+        </Facts>
       </CardContent>
     </Card>
   )
@@ -257,9 +243,9 @@ function ScanFacts(props: { scan: ScanView }) {
  *  reports them, and why it failed or what it kept when it stopped early. */
 function Runs(props: { scan: ScanView }) {
   return (
-    <section class="flex flex-col gap-3">
-      <h2 class="text-title font-semibold">Scanners</h2>
-      <Card class="px-2 py-1">
+    <Section title="Scanners">
+      {/* A sheet under the heading from md, and below md a card per run. */}
+      <div class="md:border-t">
         <Table>
           <TableHeader>
             <TableRow>
@@ -275,18 +261,18 @@ function Runs(props: { scan: ScanView }) {
             <For each={props.scan.runs} keyed={(run) => run.scanner}>
               {(run) => (
                 <TableRow class="max-md:grid-cols-2">
-                  <TableCell data-label="Scanner" class="font-mono font-medium whitespace-nowrap">
+                  <TableCell data-label="Scanner" class="font-medium whitespace-nowrap">
                     {run().scanner}
                   </TableCell>
                   <TableCell data-label="State" class="whitespace-nowrap">
                     <RunStateBadge state={run().state} />
                   </TableCell>
-                  <TableCell data-label="Phase" class="min-w-32 wrap-anywhere max-md:empty:hidden">
+                  <TableCell data-label="Phase" class="min-w-24 wrap-anywhere max-md:empty:hidden">
                     <RunPhase run={run()} hasSession={props.scan.has_session} />
                   </TableCell>
                   <TableCell
                     data-label="Version"
-                    class="font-mono whitespace-nowrap max-md:empty:hidden"
+                    class="font-mono whitespace-nowrap tabular-nums max-md:empty:hidden"
                   >
                     {run().version}
                   </TableCell>
@@ -301,8 +287,8 @@ function Runs(props: { scan: ScanView }) {
             </For>
           </TableBody>
         </Table>
-      </Card>
-    </section>
+      </div>
+    </Section>
   )
 }
 
@@ -424,8 +410,7 @@ function byHost(refused: Refusal[]): HostRefusals[] {
 function Refusals(props: { refusals: Refusal[] }) {
   const groups = createMemo(() => byHost(props.refusals))
   return (
-    <section class="flex flex-col gap-3">
-      <h2 class="text-title font-semibold">Refused destinations</h2>
+    <Section title="Refused destinations">
       <Alert variant="warn">
         <AlertTitle>Coverage cut short</AlertTitle>
         <AlertDescription>
@@ -434,7 +419,8 @@ function Refusals(props: { refusals: Refusal[] }) {
           site.
         </AlertDescription>
       </Alert>
-      <Card class="px-2 py-1">
+      {/* A sheet under the heading from md, and below md a card per host. */}
+      <div class="md:border-t">
         <Table>
           <TableHeader>
             <TableRow>
@@ -454,7 +440,7 @@ function Refusals(props: { refusals: Refusal[] }) {
                   <TableCell data-label="Refused">
                     <ul class="flex flex-col gap-0.5">
                       <For each={group().refused} keyed={(r) => `${r.port} ${r.reason}`}>
-                        {(r) => <li>{`Port ${r().port}, ${r().reason}`}</li>}
+                        {(r) => <li class="tabular-nums">{`Port ${r().port}, ${r().reason}`}</li>}
                       </For>
                     </ul>
                   </TableCell>
@@ -463,7 +449,7 @@ function Refusals(props: { refusals: Refusal[] }) {
             </For>
           </TableBody>
         </Table>
-      </Card>
-    </section>
+      </div>
+    </Section>
   )
 }

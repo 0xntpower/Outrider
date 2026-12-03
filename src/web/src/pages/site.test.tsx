@@ -148,7 +148,11 @@ test("a site that does not exist says so", async () => {
   expect(within(alert).getByText("Site could not be loaded")).toBeInTheDocument()
   // What was not found is the message, and the page's own link is the way back.
   expect(within(alert).getByText("no such site")).toBeInTheDocument()
-  expect(screen.getByRole("link", { name: "Sites" })).toHaveAttribute("href", "/")
+  // The page's own way back, beside the rail's Sites entry.
+  expect(within(screen.getByRole("main")).getByRole("link", { name: "Sites" })).toHaveAttribute(
+    "href",
+    "/",
+  )
 })
 
 test("a failed refetch keeps the site, its scans and an open delete dialog", async () => {

@@ -1,32 +1,32 @@
 import { Monitor, Moon, Sun } from "@lucide/solid"
 import { RadioGroup, RadioGroupSegment } from "~/components/primitives/radio-group"
-import { isTheme, readTheme, setTheme } from "~/theme"
+import { isTheme, type Theme } from "~/theme"
 
-/** The System, Light and Dark choice, one radio group in the chrome that
- *  remembers the choice for this browser (HRW 4.3, 6.5). */
-export function ThemeControl() {
+/** The System, Light and Dark choice, one radio group in the chrome showing
+ *  theme and reporting a new choice to onChange, which stores and applies it
+ *  (HRW 4.3, 6.5). The chrome holds the choice, so a control in the rail and
+ *  one in the drawer never disagree. */
+export function ThemeControl(props: { theme: Theme; onChange: (theme: Theme) => void }) {
   return (
     <RadioGroup
       aria-label="Theme"
-      defaultValue={readTheme()}
+      value={props.theme}
       onValueChange={(theme) => {
-        if (isTheme(theme)) setTheme(theme)
+        if (isTheme(theme)) props.onChange(theme)
       }}
-      class="inline-flex w-auto gap-0.5 rounded-md border bg-muted p-0.5"
+      class="grid w-full grid-cols-3 gap-0.5 rounded-lg border bg-background/40 p-0.5"
     >
-      {/* Below sm the labels are for screen readers only, so the header fits
-          the name, the version and this control on one line. */}
-      <RadioGroupSegment value="system">
+      <RadioGroupSegment value="system" class="gap-1 px-1.5">
         <Monitor aria-hidden="true" />
-        <span class="max-sm:sr-only">System</span>
+        System
       </RadioGroupSegment>
-      <RadioGroupSegment value="light">
+      <RadioGroupSegment value="light" class="gap-1 px-1.5">
         <Sun aria-hidden="true" />
-        <span class="max-sm:sr-only">Light</span>
+        Light
       </RadioGroupSegment>
-      <RadioGroupSegment value="dark">
+      <RadioGroupSegment value="dark" class="gap-1 px-1.5">
         <Moon aria-hidden="true" />
-        <span class="max-sm:sr-only">Dark</span>
+        Dark
       </RadioGroupSegment>
     </RadioGroup>
   )

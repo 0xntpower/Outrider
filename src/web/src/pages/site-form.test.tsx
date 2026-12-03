@@ -24,6 +24,7 @@ test("a new site sends one URL per line, trimmed, and opens the site", async () 
   const requests = stubApi({
     "POST /api/v1/sites": json(created, 201),
     "GET /api/v1/sites/3": json(created),
+    "GET /api/v1/sites": json([created]),
     "GET /api/v1/sites/3/scans": json([]),
   })
   openNewSite()
@@ -202,7 +203,11 @@ test("an edit page for a site that does not exist offers the way back", async ()
   expect(within(alert).getByText("Site could not be loaded")).toBeInTheDocument()
   // What was not found is the message, and the page's own link is the way back.
   expect(within(alert).getByText("no such site")).toBeInTheDocument()
-  expect(screen.getByRole("link", { name: "Sites" })).toHaveAttribute("href", "/")
+  // The page's own way back, beside the rail's Sites entry.
+  expect(within(screen.getByRole("main")).getByRole("link", { name: "Sites" })).toHaveAttribute(
+    "href",
+    "/",
+  )
 })
 
 test("Cancel on a new site goes back to the sites list", async () => {

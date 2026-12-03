@@ -189,9 +189,14 @@ test("findings are listed by severity, most severe first, each with its severity
 test("a finding shows its host and scanner, and how many places it was seen", async () => {
   renderFindings({})
   const finding = await findingButton("Cross Site Scripting")
-  expect(within(finding).getByText("example.com · zap · 142 locations")).toBeInTheDocument()
+  // Each a fact of its own, not one string joined by middle dots.
+  expect(within(finding).getByText("example.com")).toBeInTheDocument()
+  expect(within(finding).getByText("zap")).toBeInTheDocument()
+  expect(within(finding).getByText("142 locations")).toBeInTheDocument()
   const git = await findingButton("Exposed Git configuration")
-  expect(within(git).getByText("example.com · nuclei · 1 location")).toBeInTheDocument()
+  expect(within(git).getByText("example.com")).toBeInTheDocument()
+  expect(within(git).getByText("nuclei")).toBeInTheDocument()
+  expect(within(git).getByText("1 location")).toBeInTheDocument()
 })
 
 test("a new finding is marked New, a partial one Partial, and an unknown one Unknown", async () => {
@@ -444,7 +449,9 @@ test("the comparison line links the earlier scan, and a Fixed since section list
   const fixed = screen.getByRole("region", { name: "Fixed since the earlier scan" })
   expect(within(fixed).getByText("Cookie without HttpOnly")).toBeInTheDocument()
   expect(within(fixed).getByText("Low")).toBeInTheDocument()
-  expect(within(fixed).getByText("example.com · zap · 1 location")).toBeInTheDocument()
+  expect(within(fixed).getByText("example.com")).toBeInTheDocument()
+  expect(within(fixed).getByText("zap")).toBeInTheDocument()
+  expect(within(fixed).getByText("1 location")).toBeInTheDocument()
 })
 
 test("a Fixed since section with nothing fixed says so", async () => {

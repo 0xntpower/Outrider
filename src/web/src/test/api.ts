@@ -23,12 +23,17 @@ export const accepted: Handler = () => new Response(null, { status: 202 })
 
 /**
  * Stubs fetch with a fake API whose routes are keyed "METHOD /path". The
- * health check stays unanswered unless a test routes it. A request no route
- * names fails, so a test never passes on a request it did not expect.
- * Returns the requests in the order they were made.
+ * health check and the sites list, which the shell's rail reads on every
+ * page, stay unanswered unless a test routes them. A request no route names
+ * fails, so a test never passes on a request it did not expect. Returns the
+ * requests in the order they were made.
  */
 export function stubApi(routes: Record<string, Handler>): SentRequest[] {
-  const all: Record<string, Handler> = { "GET /healthz": pending, ...routes }
+  const all: Record<string, Handler> = {
+    "GET /healthz": pending,
+    "GET /api/v1/sites": pending,
+    ...routes,
+  }
   const requests: SentRequest[] = []
   vi.stubGlobal(
     "fetch",

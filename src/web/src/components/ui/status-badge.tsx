@@ -1,13 +1,15 @@
-import type { RunState, ScanStatus, Severity } from "~/api/types"
+import { levelNames } from "~/api/scans"
+import type { Level, RunState, ScanStatus, Severity } from "~/api/types"
 import { Badge, type BadgeProps } from "~/components/primitives/badge"
 
 type Tone = NonNullable<BadgeProps["variant"]>
 
-// The one place a scan's status, a scanner run's state, a finding's severity
-// and its marks map to a badge tone (HRW 6.3).
+// The one place a scan's status and level, a scanner run's state, a finding's
+// severity and its marks map to a chip tone (HRW 6.3). Something in motion
+// that the owner started is info, the primary's blue.
 const scanStatuses: Record<ScanStatus, { label: string; tone: Tone }> = {
   queued: { label: "Queued", tone: "muted" },
-  running: { label: "Running", tone: "warn" },
+  running: { label: "Running", tone: "info" },
   completed: { label: "Completed", tone: "ok" },
   failed: { label: "Failed", tone: "bad" },
   cancelled: { label: "Cancelled", tone: "muted" },
@@ -17,19 +19,20 @@ const scanStatuses: Record<ScanStatus, { label: string; tone: Tone }> = {
 // site on its own, and the scan may miss what it would have found.
 const runStates: Record<RunState, { label: string; tone: Tone }> = {
   pending: { label: "Pending", tone: "muted" },
-  running: { label: "Running", tone: "warn" },
+  running: { label: "Running", tone: "info" },
   completed: { label: "Completed", tone: "ok" },
   failed: { label: "Failed", tone: "bad" },
   cancelled: { label: "Cancelled", tone: "muted" },
   timed_out: { label: "Timed out", tone: "bad" },
 }
 
-// Four tones for five severities: critical and high are both bad, and low and
-// info both muted, so the label tells each pair apart.
+// The reference report's severity bands: critical convicts and is bad, high
+// flags and is warn, and medium, low and info inform and are muted, so the
+// word tells those three apart.
 const severities: Record<Severity, { label: string; tone: Tone }> = {
   critical: { label: "Critical", tone: "bad" },
-  high: { label: "High", tone: "bad" },
-  medium: { label: "Medium", tone: "warn" },
+  high: { label: "High", tone: "warn" },
+  medium: { label: "Medium", tone: "muted" },
   low: { label: "Low", tone: "muted" },
   info: { label: "Info", tone: "muted" },
 }
@@ -39,23 +42,30 @@ const severities: Record<Severity, { label: string; tone: Tone }> = {
  *  complete in one of the two scans. */
 export type FindingMark = "new" | "partial" | "unknown"
 
+// New is warn, a state the owner has to act on. Partial and unknown are
+// facts about the comparison.
 const marks: Record<FindingMark, { label: string; tone: Tone }> = {
   new: { label: "New", tone: "warn" },
   partial: { label: "Partial", tone: "muted" },
   unknown: { label: "Unknown", tone: "muted" },
 }
 
-/** A scan's status as a badge in its tone. */
+/** A scan's status as a chip in its tone. */
 export function ScanStatusBadge(props: { status: ScanStatus }) {
   return <Badge variant={scanStatuses[props.status].tone}>{scanStatuses[props.status].label}</Badge>
 }
 
-/** A scanner run's state as a badge in its tone. */
+/** A scan's level as a chip. Both levels are facts, so both are muted. */
+export function LevelBadge(props: { level: Level }) {
+  return <Badge variant="muted">{levelNames[props.level]}</Badge>
+}
+
+/** A scanner run's state as a chip in its tone. */
 export function RunStateBadge(props: { state: RunState }) {
   return <Badge variant={runStates[props.state].tone}>{runStates[props.state].label}</Badge>
 }
 
-/** A finding's severity as a badge in its tone, a fixed width so the titles
+/** A finding's severity as a chip in its tone, a fixed width so the titles
  *  beside a column of them line up. */
 export function SeverityBadge(props: { severity: Severity }) {
   return (
@@ -65,7 +75,7 @@ export function SeverityBadge(props: { severity: Severity }) {
   )
 }
 
-/** One of a finding's marks as a badge in its tone. */
+/** One of a finding's marks as a chip in its tone. */
 export function FindingMarkBadge(props: { mark: FindingMark }) {
   return <Badge variant={marks[props.mark].tone}>{marks[props.mark].label}</Badge>
 }

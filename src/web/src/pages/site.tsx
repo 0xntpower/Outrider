@@ -1,8 +1,8 @@
 import { Pencil, Radar, Trash2 } from "@lucide/solid"
 import { useNavigate, useParams } from "@solidjs/router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/solid-query"
-import { createUniqueId, For, Match, Repeat, Show, Switch } from "solid-js"
-import { levelNames, listSiteScans, scanEnded } from "~/api/scans"
+import { For, Match, Repeat, Show, Switch } from "solid-js"
+import { listSiteScans, scanEnded } from "~/api/scans"
 import { deleteSite, getSite, siteKey, siteScansKey, sitesKey } from "~/api/sites"
 import type { Scan, Site } from "~/api/types"
 import { Alert, AlertDescription, AlertTitle } from "~/components/primitives/alert"
@@ -31,7 +31,8 @@ import { BackLink } from "~/components/ui/back-link"
 import { Button } from "~/components/ui/button"
 import { Findings } from "~/components/ui/findings"
 import { LoadError } from "~/components/ui/load-error"
-import { ScanStatusBadge } from "~/components/ui/status-badge"
+import { EmptyState, Fact, Facts, PageHeader, Section } from "~/components/ui/page"
+import { LevelBadge, ScanStatusBadge } from "~/components/ui/status-badge"
 import { Time } from "~/components/ui/time"
 
 /** One site: its start URLs and scope, its scans, the findings of its latest
@@ -49,8 +50,8 @@ export function SitePage() {
       <Switch>
         <Match when={site.isPending}>
           <div role="status" aria-label="Loading the site" class="flex flex-col gap-6">
-            <Skeleton class="h-8 w-48" />
-            <Card class="gap-3 px-4">
+            <Skeleton class="h-6 w-48" />
+            <Card class="gap-3 px-6">
               <Skeleton class="h-5 w-2/3" />
               <Skeleton class="h-5 w-1/2" />
             </Card>
@@ -62,23 +63,25 @@ export function SitePage() {
         {/* A failed background refetch keeps the site the query holds, and
             with it the page and an open delete dialog. */}
         <Match when={site.isSuccess || site.isRefetchError}>
-          <div class="flex flex-wrap items-start justify-between gap-4">
-            <h1 class="min-w-0 text-display font-semibold wrap-break-word">{site.data.name}</h1>
-            <div class="flex flex-wrap gap-2">
-              <a href={`/sites/${site.data.id}/scans/new`} class={buttonVariants()}>
-                <Radar aria-hidden="true" />
-                Start a scan
-              </a>
-              <a
-                href={`/sites/${site.data.id}/edit`}
-                class={buttonVariants({ variant: "outline" })}
-              >
-                <Pencil aria-hidden="true" />
-                Edit site
-              </a>
-              <DeleteSite site={site.data} />
-            </div>
-          </div>
+          <PageHeader
+            title={site.data.name}
+            actions={
+              <>
+                <a href={`/sites/${site.data.id}/scans/new`} class={buttonVariants()}>
+                  <Radar aria-hidden="true" />
+                  Start a scan
+                </a>
+                <a
+                  href={`/sites/${site.data.id}/edit`}
+                  class={buttonVariants({ variant: "secondary" })}
+                >
+                  <Pencil aria-hidden="true" />
+                  Edit site
+                </a>
+                <DeleteSite site={site.data} />
+              </>
+            }
+          />
           <SiteDetails site={site.data} />
           <SiteScans siteId={site.data.id} />
         </Match>
@@ -91,26 +94,19 @@ function SiteDetails(props: { site: Site }) {
   return (
     <Card>
       <CardContent>
-        <dl class="grid gap-x-8 gap-y-4 md:grid-cols-3">
-          <div class="flex min-w-0 flex-col gap-1 md:col-span-3">
-            <dt class="text-mini text-muted-foreground">Start URLs</dt>
-            <dd>
-              <ul class="flex flex-col gap-0.5 font-mono text-data">
-                <For each={props.site.urls}>{(url) => <li class="wrap-break-word">{url}</li>}</For>
-              </ul>
-            </dd>
-          </div>
-          <div class="flex min-w-0 flex-col gap-1 md:col-span-2">
-            <dt class="text-mini text-muted-foreground">Hosts in scope</dt>
-            <dd class="font-mono text-data wrap-break-word">{props.site.hosts.join(", ")}</dd>
-          </div>
-          <div class="flex flex-col gap-1">
-            <dt class="text-mini text-muted-foreground">Added</dt>
-            <dd class="text-data">
-              <Time value={props.site.created_at} withTime />
-            </dd>
-          </div>
-        </dl>
+        <Facts>
+          <Fact label="Start URLs">
+            <ul class="flex flex-col gap-0.5 font-mono text-data">
+              <For each={props.site.urls}>{(url) => <li class="wrap-break-word">{url}</li>}</For>
+            </ul>
+          </Fact>
+          <Fact label="Hosts in scope" class="font-mono text-data wrap-break-word">
+            {props.site.hosts.join(", ")}
+          </Fact>
+          <Fact label="Added" class="tabular-nums">
+            <Time value={props.site.created_at} withTime />
+          </Fact>
+        </Facts>
       </CardContent>
     </Card>
   )
@@ -128,8 +124,7 @@ function SiteScans(props: { siteId: number }) {
   }))
   return (
     <>
-      <section class="flex flex-col gap-3">
-        <h2 class="text-title font-semibold">Scans</h2>
+      <Section title="Scans">
         {/* A failed poll keeps the scans the query holds, whose statuses may
             then be out of date. */}
         <Show when={scans.isRefetchError}>
@@ -137,10 +132,10 @@ function SiteScans(props: { siteId: number }) {
         </Show>
         <Switch>
           <Match when={scans.isPending}>
-            <Card role="status" aria-label="Loading scans" class="gap-4 px-4">
+            <Card role="status" aria-label="Loading scans" class="gap-4 px-6">
               <Repeat count={2}>
                 {() => (
-                  <div class="flex gap-4">
+                  <div class="flex gap-6">
                     <Skeleton class="h-5 w-36" />
                     <Skeleton class="h-5 flex-1" />
                     <Skeleton class="h-5 w-20" />
@@ -154,14 +149,11 @@ function SiteScans(props: { siteId: number }) {
           </Match>
           {/* A failed background refetch keeps the scans the query holds. */}
           <Match when={(scans.isSuccess || scans.isRefetchError) && scans.data.length === 0}>
-            <Card class="px-4">
-              <p class="text-muted-foreground">
-                No scans of this site yet. Start a scan to check it.
-              </p>
-            </Card>
+            <EmptyState>No scans of this site yet. Start a scan to check it.</EmptyState>
           </Match>
+          {/* A sheet under the heading from md, and below md a card per scan. */}
           <Match when={scans.isSuccess || scans.isRefetchError}>
-            <Card class="px-2 py-1">
+            <div class="md:border-t">
               <Table>
                 <TableHeader>
                   <TableRow>
@@ -175,16 +167,16 @@ function SiteScans(props: { siteId: number }) {
                   <For each={scans.data} keyed={(scan) => scan.id}>
                     {(scan) => (
                       <TableRow class="max-md:grid-cols-2">
-                        <TableCell data-label="Queued" class="whitespace-nowrap">
+                        <TableCell data-label="Queued" class="whitespace-nowrap tabular-nums">
                           <a
                             href={`/scans/${scan().id}`}
-                            class="font-medium underline-offset-4 hover:underline"
+                            class="font-medium text-foreground underline-offset-4 hover:underline"
                           >
                             <Time value={scan().queued_at} withTime />
                           </a>
                         </TableCell>
                         <TableCell data-label="Level" class="whitespace-nowrap">
-                          {levelNames[scan().level]}
+                          <LevelBadge level={scan().level} />
                         </TableCell>
                         <TableCell data-label="Session" class="whitespace-nowrap">
                           {scan().has_session ? "Yes" : "No"}
@@ -197,10 +189,10 @@ function SiteScans(props: { siteId: number }) {
                   </For>
                 </TableBody>
               </Table>
-            </Card>
+            </div>
           </Match>
         </Switch>
-      </section>
+      </Section>
       <Show when={scans.isSuccess || scans.isRefetchError}>
         <SiteFindings scans={scans.data} />
       </Show>
@@ -211,22 +203,16 @@ function SiteScans(props: { siteId: number }) {
 /** The findings of the latest completed scan in scans, the site's scans
  *  newest first, or where they will show while no scan has completed. */
 function SiteFindings(props: { scans: Scan[] }) {
-  const headingId = createUniqueId()
   const latest = () => props.scans.find((scan) => scan.status === "completed")
   return (
     <Show
       when={latest()}
       fallback={
-        <section aria-labelledby={headingId} class="flex flex-col gap-3">
-          <h2 id={headingId} class="text-title font-semibold">
-            Findings
-          </h2>
-          <Card class="px-4">
-            <p class="text-muted-foreground">
-              No scan of this site has completed yet. Its findings show here once one does.
-            </p>
-          </Card>
-        </section>
+        <Section title="Findings">
+          <EmptyState>
+            No scan of this site has completed yet. Its findings show here once one does.
+          </EmptyState>
+        </Section>
       }
     >
       {(scan) => (
@@ -235,7 +221,7 @@ function SiteFindings(props: { scans: Scan[] }) {
             From the{" "}
             <a
               href={`/scans/${scan().id}`}
-              class="underline underline-offset-4 hover:text-foreground"
+              class="text-primary underline decoration-primary/40 underline-offset-2 transition-colors hover:decoration-current"
             >
               latest completed scan
             </a>

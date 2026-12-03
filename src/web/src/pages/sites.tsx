@@ -14,6 +14,7 @@ import {
   TableRow,
 } from "~/components/primitives/table"
 import { LoadError } from "~/components/ui/load-error"
+import { EmptyState, PageHeader } from "~/components/ui/page"
 import { Time } from "~/components/ui/time"
 
 /** The start page: every saved site, and the way to add one. */
@@ -21,25 +22,22 @@ export function SitesList() {
   const sites = useQuery(() => ({ queryKey: sitesKey, queryFn: listSites }))
   return (
     <>
-      <div class="flex flex-wrap items-end justify-between gap-4">
-        <div class="flex flex-col gap-1">
-          <h1 class="text-display font-semibold">Sites</h1>
-          <p class="max-w-prose text-muted-foreground">
-            A site is a name and the URLs a scan starts from. Scans reach only the hosts of those
-            URLs.
-          </p>
-        </div>
-        <a href="/sites/new" class={buttonVariants()}>
-          <Plus aria-hidden="true" />
-          Add site
-        </a>
-      </div>
+      <PageHeader
+        title="Sites"
+        description="A site is a name and the URLs a scan starts from. Scans reach only the hosts of those URLs."
+        actions={
+          <a href="/sites/new" class={buttonVariants()}>
+            <Plus aria-hidden="true" />
+            Add site
+          </a>
+        }
+      />
       <Switch>
         <Match when={sites.isPending}>
-          <Card role="status" aria-label="Loading sites" class="gap-4 px-4">
+          <Card role="status" aria-label="Loading sites" class="gap-4 px-6">
             <Repeat count={3}>
               {() => (
-                <div class="flex gap-4">
+                <div class="flex gap-6">
                   <Skeleton class="h-5 w-32" />
                   <Skeleton class="h-5 flex-1" />
                   <Skeleton class="h-5 w-24" />
@@ -53,12 +51,11 @@ export function SitesList() {
         </Match>
         {/* A failed background refetch keeps the sites the query holds. */}
         <Match when={(sites.isSuccess || sites.isRefetchError) && sites.data.length === 0}>
-          <Card class="px-4">
-            <p class="text-muted-foreground">No sites saved. Add a site to scan it.</p>
-          </Card>
+          <EmptyState>No sites saved. Add a site to scan it.</EmptyState>
         </Match>
+        {/* A table on a card from md, and below md a card per site. */}
         <Match when={sites.isSuccess || sites.isRefetchError}>
-          <Card class="px-2 py-1">
+          <Card class="gap-0 py-0 max-md:contents">
             <Table>
               <TableHeader>
                 <TableRow>
@@ -71,13 +68,13 @@ export function SitesList() {
                 <For each={sites.data} keyed={(site) => site.id}>
                   {(site) => (
                     <TableRow>
-                      {/* wrap-anywhere, not wrap-break-word: the stacked row is a grid whose
-                          column grows to its min-content, and only anywhere
-                          lets a host or name without a break point lower it. */}
+                      {/* wrap-anywhere, not wrap-break-word: a column grows to
+                          its min-content, and only anywhere lets a host or
+                          name without a break point lower it. */}
                       <TableCell data-label="Name" class="min-w-40 wrap-anywhere">
                         <a
                           href={`/sites/${site().id}`}
-                          class="font-medium underline-offset-4 hover:underline"
+                          class="font-medium text-foreground underline-offset-4 hover:underline"
                         >
                           {site().name}
                         </a>
@@ -88,7 +85,10 @@ export function SitesList() {
                       >
                         {site().hosts.join(", ")}
                       </TableCell>
-                      <TableCell data-label="Added" class="whitespace-nowrap text-muted-foreground">
+                      <TableCell
+                        data-label="Added"
+                        class="whitespace-nowrap text-muted-foreground tabular-nums"
+                      >
                         <Time value={site().created_at} />
                       </TableCell>
                     </TableRow>
