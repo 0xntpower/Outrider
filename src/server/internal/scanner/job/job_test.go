@@ -199,3 +199,39 @@ func TestValidateHeadersRejectsInjection(t *testing.T) {
 		})
 	}
 }
+
+// Proxy is the egress address every scanner sends through, which each passes
+// to its tool in a shape of its own, so it must be http://host:port and
+// nothing more. A comma in the host would split it into a list for nuclei.
+func TestProxyAddress(t *testing.T) {
+	for proxy, want := range map[string][2]string{
+		"http://outrider-egress:3128":  {"outrider-egress", "3128"},
+		"http://outrider-egress:3128/": {"outrider-egress", "3128"},
+		"http://10.233.0.2:3128":       {"10.233.0.2", "3128"},
+		"http://[fd00::2]:3128":        {"fd00::2", "3128"},
+	} {
+		host, port, err := job.Job{Proxy: proxy}.ProxyAddress()
+		if err != nil || host != want[0] || port != want[1] {
+			t.Errorf("ProxyAddress of %q = %q, %q, %v, want %q", proxy, host, port, err, want)
+		}
+	}
+	for _, proxy := range []string{
+		"",
+		"outrider-egress:3128",
+		"http://outrider-egress",
+		"https://outrider-egress:3128",
+		"socks5://outrider-egress:1080",
+		"http://:3128",
+		"http://a,b:3128",
+		"http://outrider egress:3128",
+		"http://user:pass@outrider-egress:3128",
+		"http://outrider-egress:3128/path",
+		"http://outrider-egress:3128?x=1",
+		"http://outrider-egress:3128#x",
+		"http://outrider-egress:http",
+	} {
+		if host, port, err := (job.Job{Proxy: proxy}).ProxyAddress(); err == nil {
+			t.Errorf("ProxyAddress accepted %q as %q, %q", proxy, host, port)
+		}
+	}
+}

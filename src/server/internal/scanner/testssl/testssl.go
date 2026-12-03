@@ -98,7 +98,7 @@ func New() Adapter {
 // URL gets a command that only prints why there is nothing to test, so it
 // completes with no findings.
 func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, error) {
-	proxy, err := proxyAddress(j.Proxy)
+	proxyHost, proxyPort, err := j.ProxyAddress()
 	if err != nil {
 		return nil, err
 	}
@@ -113,10 +113,12 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 	if err := os.WriteFile(list, []byte(strings.Join(targets, "\n")+"\n"), 0o600); err != nil {
 		return nil, fmt.Errorf("write the targets: %w", err)
 	}
-	cmd := exec.Command(tool, //nolint:noctx // the runner owns the process and stops it itself, ctx bounds only this preparation
+	// The proxy comes from job.Job.ProxyAddress, a DNS name or an IP address
+	// and a port, and each argument stands alone with no shell between.
+	cmd := exec.Command(tool, //nolint:gosec,noctx // gosec G204: see above. noctx: the runner owns the process and stops it itself, ctx bounds only this preparation
 		"--quiet",
 		"--color", "0",
-		"--proxy", proxy,
+		"--proxy", net.JoinHostPort(proxyHost, proxyPort),
 		// The scan network resolves no names. Egress resolves the targets',
 		// and testssl.sh skips its PTR and CAA lookups.
 		"--ip", "proxy",
@@ -129,19 +131,6 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 	)
 	cmd.Dir = work
 	return cmd, nil
-}
-
-// proxyAddress returns the host:port of proxy, an http URL, as testssl.sh's
-// --proxy takes it.
-func proxyAddress(proxy string) (string, error) {
-	u, err := url.Parse(proxy)
-	if err != nil {
-		return "", fmt.Errorf("the proxy: %w", err)
-	}
-	if u.Scheme != "http" || u.Hostname() == "" || u.Port() == "" {
-		return "", fmt.Errorf("the proxy %q is not http://host:port", proxy)
-	}
-	return u.Host, nil
 }
 
 // tlsTargets returns host:port for each distinct host and port among the

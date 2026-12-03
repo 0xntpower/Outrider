@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -102,7 +103,7 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 	if !ok {
 		return nil, fmt.Errorf("the job's level %v is not one nuclei runs", j.Level)
 	}
-	proxy, err := proxyURL(j.Proxy)
+	proxyHost, proxyPort, err := j.ProxyAddress()
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +126,7 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 		"-pt", "http",
 		"-etags", tags,
 		// Every request goes through egress, interactsh's included.
-		"-p", proxy,
+		"-p", "http://" + net.JoinHostPort(proxyHost, proxyPort),
 		"-pi",
 		"-rl", strconv.Itoa(j.Rate.RequestsPerSecond),
 		// -c templates run at once, and -rl bounds only how many requests
@@ -163,19 +164,6 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 	// go to stderr as before.
 	cmd.Env = append(os.Environ(), "DISABLE_STDOUT=true")
 	return cmd, nil
-}
-
-// proxyURL returns proxy, which must be http://host:port, as nuclei's -p
-// takes it.
-func proxyURL(proxy string) (string, error) {
-	u, err := url.Parse(proxy)
-	if err != nil {
-		return "", fmt.Errorf("the proxy: %w", err)
-	}
-	if u.Scheme != "http" || u.Hostname() == "" || u.Port() == "" || strings.Contains(u.Host, ",") {
-		return "", fmt.Errorf("the proxy %q is not http://host:port", proxy)
-	}
-	return "http://" + u.Host, nil
 }
 
 // targetLines returns the job's URLs as nuclei's -l reads them, one per line.

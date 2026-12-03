@@ -15,6 +15,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -276,6 +278,38 @@ type Job struct {
 	Proxy    string    `json:"proxy"`
 	Deadline time.Time `json:"deadline"`
 	Rate     Rate      `json:"rate"`
+}
+
+// ProxyAddress returns the host and port of Proxy, which must be
+// http://host:port and nothing more, with a host that is a DNS name or an IP
+// address. Each scanner hands them to its tool in a shape of its own, and a
+// host of any other characters could change that shape: nuclei, for one,
+// reads a comma as a list.
+func (j Job) ProxyAddress() (host, port string, err error) {
+	u, err := url.Parse(j.Proxy)
+	if err != nil {
+		return "", "", fmt.Errorf("the proxy: %w", err)
+	}
+	host, port = u.Hostname(), u.Port()
+	if u.Scheme != "http" || !proxyHost(host) || port == "" || u.User != nil ||
+		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return "", "", fmt.Errorf("the proxy %q is not http://host:port", j.Proxy)
+	}
+	return host, port, nil
+}
+
+// proxyHost reports whether host is a DNS name or an IP address without a
+// zone.
+func proxyHost(host string) bool {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Zone() == ""
+	}
+	for _, r := range host {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '-' && r != '.' {
+			return false
+		}
+	}
+	return host != ""
 }
 
 // LogValue logs every field with the headers reduced to their names. slog's

@@ -11,8 +11,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/exec"
 	"slices"
@@ -40,6 +42,11 @@ const (
 	outputDrain = 5 * time.Second
 	// errRestarted is the error of a job an earlier runner left unfinished.
 	errRestarted = "runner restarted"
+	// redacted is what the redactor puts in place of the session.
+	redacted = "[redacted]"
+	// minPiece is the shortest piece of a header's value that the redactor
+	// replaces on its own.
+	minPiece = 4
 )
 
 // errStopped is the error of a job that ran when the runner stopped.
@@ -238,7 +245,8 @@ func (r *Runner) discard(ctx context.Context, err error) {
 func (r *Runner) runJob(ctx context.Context, j job.Job) {
 	logger := r.Logger.With("job_id", j.ID)
 	logger.InfoContext(ctx, "job started", "job", j)
-	res := r.execute(ctx, logger, j)
+	redact := redactor(j.Headers)
+	res := r.execute(ctx, logger, j, redact)
 	// The server may abandon the job after the tool exited, while its
 	// output drains and its findings are read. finish would then write into
 	// the next job's directory and remove the next job's job.json, so the
@@ -247,7 +255,7 @@ func (r *Runner) runJob(ctx context.Context, j job.Job) {
 		r.abandon(ctx, logger)
 		return
 	}
-	r.finish(ctx, logger, j, res)
+	r.finish(ctx, logger, j, res, redact)
 }
 
 // abandon leaves a job the server abandoned. The directory belongs to the
@@ -264,7 +272,7 @@ func (r *Runner) abandon(ctx context.Context, logger *slog.Logger) {
 // job.ValidateHeaders refuses fails the job before the tool starts, since
 // every adapter passes the session to its tool as it stands. The server writes
 // job.json without that check.
-func (r *Runner) execute(ctx context.Context, logger *slog.Logger, j job.Job) result {
+func (r *Runner) execute(ctx context.Context, logger *slog.Logger, j job.Job, redact *strings.Replacer) result {
 	if err := job.ValidateHeaders(j.Headers); err != nil {
 		return result{state: job.Failed, err: fmt.Errorf("the session: %w", err)}
 	}
@@ -273,7 +281,7 @@ func (r *Runner) execute(ctx context.Context, logger *slog.Logger, j job.Job) re
 	if err != nil {
 		return result{state: job.Failed, err: fmt.Errorf("create the work directory: %w", err)}
 	}
-	t, err := r.start(ctx, logger, j, work)
+	t, err := r.start(ctx, logger, j, work, redact)
 	if err != nil {
 		return result{state: job.Failed, err: err}
 	}
@@ -304,7 +312,7 @@ type tool struct {
 // start starts the tool for j in a process group of its own, with stdout and
 // stderr on one pipe whose lines go to the debug log and through Progress.
 // Each line's session values are redacted first.
-func (r *Runner) start(ctx context.Context, logger *slog.Logger, j job.Job, work string) (*tool, error) {
+func (r *Runner) start(ctx context.Context, logger *slog.Logger, j job.Job, work string, redact *strings.Replacer) (*tool, error) {
 	cmd, err := r.command(ctx, j, work)
 	if err != nil {
 		return nil, fmt.Errorf("prepare the tool: %w", err)
@@ -325,7 +333,6 @@ func (r *Runner) start(ctx context.Context, logger *slog.Logger, j job.Job, work
 		return nil, errors.Join(fmt.Errorf("start the tool: %w", startErr), pr.Close())
 	}
 	t := &tool{cmd: cmd, out: pr}
-	redact := redactor(j.Headers)
 	t.output = safego.Go(func() error {
 		return readLines(pr, func(line string) {
 			logger.DebugContext(ctx, "tool output", "line", redact.Replace(line))
@@ -350,27 +357,91 @@ func (r *Runner) command(ctx context.Context, j job.Job, work string) (*exec.Cmd
 	return r.Adapter.Command(ctx, j, work)
 }
 
-// redactor replaces each session value with [redacted]. A tool may echo the
-// headers it sends, in its output and in the errors its run ends with.
-// Longer values go first: at one position the Replacer takes the first value
-// that matches, so a value that starts another would leave the other's tail
-// in clear.
+// redactor replaces the session with [redacted] in all the runner passes on
+// from a tool: the lines of its output, the error its run ends with and every
+// string of its findings, which quote what the site sent back and so can echo
+// the session. A tool may echo a header whole or in part, so the redactor
+// replaces each header's whole value and its secret pieces: the value of each
+// name=value pair of a Cookie, and the credentials after the scheme of an
+// Authorization or Proxy-Authorization header. Each goes as it stands, and URL-
+// and HTML-escaped. Names and schemes stay in clear, and so does a piece under
+// minPiece bytes, which would match too much else. Longer strings go first: at
+// one position the Replacer takes the first that matches, so a string that
+// starts another would leave the other's tail in clear.
 //
-// ponytail: exact values only, so a value the tool prints encoded or in part
-// gets through. That is why tool output is logged at debug level alone.
+// ponytail: exact strings in those three forms only. A value a tool prints in
+// another encoding (JSON's \u escapes, Basic credentials decoded from
+// base64), cut short, split across lines, or in pieces under 4 bytes gets
+// through. That is why tool output is logged at debug level alone.
 func redactor(h job.Headers) *strings.Replacer {
-	values := make([]string, 0, len(h))
-	for _, hd := range h {
-		if hd.Value != "" {
-			values = append(values, hd.Value)
+	seen := make(map[string]bool)
+	var secrets []string
+	add := func(s string) {
+		for _, form := range []string{s, url.QueryEscape(s), url.PathEscape(s), html.EscapeString(s)} {
+			if form != "" && !seen[form] {
+				seen[form] = true
+				secrets = append(secrets, form)
+			}
 		}
 	}
-	slices.SortFunc(values, func(a, b string) int { return cmp.Compare(len(b), len(a)) })
-	pairs := make([]string, 0, 2*len(values))
-	for _, v := range values {
-		pairs = append(pairs, v, "[redacted]")
+	for _, hd := range h {
+		add(hd.Value)
+		for _, piece := range secretPieces(hd) {
+			if len(piece) >= minPiece {
+				add(piece)
+			}
+		}
+	}
+	slices.SortFunc(secrets, func(a, b string) int { return cmp.Compare(len(b), len(a)) })
+	pairs := make([]string, 0, 2*len(secrets))
+	for _, s := range secrets {
+		pairs = append(pairs, s, redacted)
 	}
 	return strings.NewReplacer(pairs...)
+}
+
+// secretPieces returns the parts of hd's value that a tool may echo on their
+// own: a Cookie's value of each name=value pair, without its quotes, or an
+// Authorization or Proxy-Authorization header's credentials after its scheme.
+func secretPieces(hd job.Header) []string {
+	switch strings.ToLower(hd.Name) {
+	case "cookie":
+		pairs := strings.Split(hd.Value, ";")
+		pieces := make([]string, 0, len(pairs))
+		for _, pair := range pairs {
+			_, value, ok := strings.Cut(pair, "=")
+			if !ok {
+				value = pair
+			}
+			pieces = append(pieces, strings.Trim(strings.TrimSpace(value), `"`))
+		}
+		return pieces
+	case "authorization", "proxy-authorization":
+		if _, credentials, ok := strings.Cut(strings.TrimSpace(hd.Value), " "); ok {
+			return []string{strings.TrimSpace(credentials)}
+		}
+	}
+	return nil
+}
+
+// redactFindings replaces the session in every string of every finding in
+// found, in place.
+func redactFindings(found []finding.Finding, redact *strings.Replacer) {
+	for i := range found {
+		f := &found[i]
+		for _, s := range []*string{&f.Scanner, &f.RuleID, &f.Host, &f.Title, &f.Confidence, &f.Description, &f.Solution} {
+			*s = redact.Replace(*s)
+		}
+		for k := range f.References {
+			f.References[k] = redact.Replace(f.References[k])
+		}
+		for k := range f.Locations {
+			l := &f.Locations[k]
+			for _, s := range []*string{&l.URL, &l.Method, &l.Param, &l.Evidence} {
+				*s = redact.Replace(*s)
+			}
+		}
+	}
 }
 
 // supervise waits for the tool to exit. Meanwhile it rewrites status.json
@@ -551,21 +622,23 @@ func (r *Runner) collect(ctx context.Context, j job.Job, work string, res *resul
 }
 
 // finish ends j in its fixed order: findings.json, then the final status,
-// then job.json and work/ go, and the session with them.
-func (r *Runner) finish(ctx context.Context, logger *slog.Logger, j job.Job, res result) {
+// then job.json and work/ go, and the session with them. The findings and the
+// status reach the server's database, so redact takes the session out of
+// both.
+func (r *Runner) finish(ctx context.Context, logger *slog.Logger, j job.Job, res result, redact *strings.Replacer) {
 	findings := res.findings
 	if findings == nil {
 		findings = []finding.Finding{}
 	}
+	redactFindings(findings, redact)
 	if err := r.Dir.WriteFindings(findings); err != nil {
 		res.state = job.Failed
 		res.err = errors.Join(res.err, fmt.Errorf("write findings.json: %w", err))
 	}
 	s := job.Status{JobID: j.ID, State: res.state, Phase: res.phase}
 	if res.err != nil {
-		// An adapter's error can quote the tool's output, and status.json
-		// reaches the server's database.
-		s.Error = redactor(j.Headers).Replace(res.err.Error())
+		// An adapter's error can quote the tool's output.
+		s.Error = redact.Replace(res.err.Error())
 	}
 	r.writeFinal(ctx, logger, s)
 	r.cleanup(ctx, logger)
