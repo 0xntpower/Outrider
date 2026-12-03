@@ -2,9 +2,7 @@ package finding
 
 import (
 	"errors"
-	"log/slog"
 	"net/http"
-	"strconv"
 
 	"outrider/internal/platform/httpjson"
 )
@@ -40,7 +38,7 @@ func Routes(mux *http.ServeMux, s *Store) {
 }
 
 func (h handler) dismiss(w http.ResponseWriter, r *http.Request) {
-	siteID, ok := pathID(r)
+	siteID, ok := httpjson.PathID(r)
 	if !ok {
 		writeError(w, r, ErrSiteNotFound)
 		return
@@ -58,7 +56,7 @@ func (h handler) dismiss(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handler) undismiss(w http.ResponseWriter, r *http.Request) {
-	siteID, ok := pathID(r)
+	siteID, ok := httpjson.PathID(r)
 	if !ok {
 		writeError(w, r, ErrSiteNotFound)
 		return
@@ -68,13 +66,6 @@ func (h handler) undismiss(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-// pathID reads the {id} of r's path. ok is false when it is not a positive
-// integer, which no site has as its id.
-func pathID(r *http.Request) (int64, bool) {
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	return id, err == nil && id > 0
 }
 
 // writeError answers err, an error of the store, with its status and
@@ -89,6 +80,5 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 		httpjson.Error(ctx, w, http.StatusNotFound, ErrSiteNotFound.Error(), nil)
 		return
 	}
-	slog.ErrorContext(ctx, "dismissal request failed", "method", r.Method, "path", r.URL.Path, "error", err)
-	httpjson.Error(ctx, w, http.StatusInternalServerError, "internal error", nil)
+	httpjson.InternalError(w, r, err)
 }

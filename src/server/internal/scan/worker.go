@@ -507,11 +507,7 @@ func (s *Service) saveRefusals(ctx context.Context, id int64) (vanished bool) {
 		slog.ErrorContext(ctx, "cannot read the scan's refusals", "scan_id", id, "error", err)
 		return false
 	}
-	refused := make([]Refused, 0, len(logged))
-	for _, l := range logged {
-		refused = append(refused, Refused{Host: l.Host, Port: l.Port, Reason: l.Reason})
-	}
-	err = s.store.SaveRefusals(ctx, id, refused)
+	err = s.store.SaveRefusals(ctx, id, refusedOf(logged))
 	switch {
 	case errors.Is(err, ErrNotFound):
 		return true

@@ -1,0 +1,232 @@
+package scan_test
+
+import (
+	"net/http"
+	"reflect"
+	"strings"
+	"testing"
+	"testing/synctest"
+
+	"outrider/internal/egress"
+	"outrider/internal/finding"
+	"outrider/internal/scan"
+	"outrider/internal/scanner/job"
+	"outrider/internal/scanner/nuclei"
+	"outrider/internal/scanner/testssl"
+	"outrider/internal/scanner/zap"
+	"outrider/internal/site"
+)
+
+// The views' JSON as a client reads it, declared here rather than taken from
+// package scan, so a renamed field fails these tests.
+type (
+	refusedJSON struct {
+		Host   string `json:"host"`
+		Port   int    `json:"port"`
+		Reason string `json:"reason"`
+	}
+	viewJSON struct {
+		ID              int64         `json:"id"`
+		Status          string        `json:"status"`
+		Refusals        []refusedJSON `json:"refusals"`
+		CoverageWarning bool          `json:"coverage_warning"`
+	}
+	markedJSON struct {
+		ID              int64  `json:"id"`
+		Fingerprint     string `json:"fingerprint"`
+		Scanner         string `json:"scanner"`
+		RuleID          string `json:"rule_id"`
+		New             bool   `json:"new"`
+		Unknown         bool   `json:"unknown"`
+		Dismissed       bool   `json:"dismissed"`
+		DismissalReason string `json:"dismissal_reason"`
+	}
+	findingsJSON struct {
+		HasBaseline    bool             `json:"has_baseline"`
+		BaselineScanID int64            `json:"baseline_scan_id"`
+		Findings       []markedJSON     `json:"findings"`
+		Fixed          []finding.Stored `json:"fixed"`
+		DismissedCount int              `json:"dismissed_count"`
+	}
+)
+
+func (a api) view(id int64) viewJSON {
+	a.t.Helper()
+	rec := a.do(http.MethodGet, scanPath(id), "")
+	for _, key := range []string{`"refusals":`, `"coverage_warning":`} {
+		if !strings.Contains(rec.Body.String(), key) {
+			a.t.Fatalf("scan view %s has no %s", rec.Body.String(), key)
+		}
+	}
+	return decode[viewJSON](a.t, rec, http.StatusOK)
+}
+
+func TestScanViewWarnsWhenEgressRefused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		a := f.api()
+		shop := f.site("Shop", "https://example.com/")
+		sc := f.start(shop.ID, job.Safe, false, nil)
+
+		if v := a.view(sc.ID); v.Status != "running" || v.Refusals == nil || len(v.Refusals) != 0 || v.CoverageWarning {
+			t.Fatalf("a running scan egress refused nothing for = %+v, want no refusals and no warning", v)
+		}
+
+		// The start URL redirects to a host the owner did not name, and egress
+		// refuses it while the scan runs. Egress logs a refusal once per scan
+		// until it restarts, so the log can repeat one. Another scan's refusal
+		// is not this one's.
+		f.scope.refuse(
+			egress.Refusal{ScanID: sc.ID, Host: "www.example.com", Port: 443, Reason: "host not in scope"},
+			egress.Refusal{ScanID: sc.ID, Host: "cdn.example.net", Port: 443, Reason: "host not in scope"},
+			egress.Refusal{ScanID: sc.ID, Host: "www.example.com", Port: 80, Reason: "host not in scope"},
+			egress.Refusal{ScanID: sc.ID, Host: "www.example.com", Port: 443, Reason: "host not in scope"},
+			egress.Refusal{ScanID: sc.ID + 1, Host: "other.example", Port: 443, Reason: "host not in scope"},
+		)
+		want := []refusedJSON{
+			{Host: "cdn.example.net", Port: 443, Reason: "host not in scope"},
+			{Host: "www.example.com", Port: 80, Reason: "host not in scope"},
+			{Host: "www.example.com", Port: 443, Reason: "host not in scope"},
+		}
+		if v := a.view(sc.ID); !v.CoverageWarning || !reflect.DeepEqual(v.Refusals, want) {
+			t.Fatalf("while running, the view = %+v, want the warning and refusals %+v", v, want)
+		}
+
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+		// Once the scan has ended its refusals are the stored ones, so what
+		// egress's log holds later changes nothing.
+		f.scope.refuse(egress.Refusal{ScanID: sc.ID, Host: "late.example", Port: 443, Reason: "host not in scope"})
+		v := a.view(sc.ID)
+		if v.Status != "completed" || !v.CoverageWarning || !reflect.DeepEqual(v.Refusals, want) {
+			t.Fatalf("once ended, the view = %+v, want completed with the warning and refusals %+v", v, want)
+		}
+	})
+}
+
+// ran is a completed scan of the site, stored as the worker would leave it:
+// each scanner's run ended in runs' state, and found saved as its findings.
+func ran(t *testing.T, f *fixture, st site.Site, runs map[string]scan.RunState, found ...finding.Finding) scan.Scan {
+	t.Helper()
+	sc := running(t, f, st, found...)
+	for _, n := range names {
+		updateRun(t, f.store, sc.ID, scan.Run{Scanner: n, State: runs[n]})
+	}
+	finish(t, f.store, sc.ID, scan.Completed, "")
+	return get(t, f.store, sc.ID)
+}
+
+// running is a running scan of the site whose scanners have handed back
+// found and still run.
+func running(t *testing.T, f *fixture, st site.Site, found ...finding.Finding) scan.Scan {
+	t.Helper()
+	sc, err := f.store.Enqueue(t.Context(), st.ID, job.Safe, false, st.URLs, st.Hosts, names)
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	markRunning(t, f.store, sc.ID)
+	for _, n := range names {
+		updateRun(t, f.store, sc.ID, scan.Run{Scanner: n, State: scan.RunRunning})
+	}
+	if err := f.findings.Save(t.Context(), sc.ID, found); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	return sc
+}
+
+func (a api) findings(id int64) findingsJSON {
+	a.t.Helper()
+	return decode[findingsJSON](a.t, a.do(http.MethodGet, scanPath(id)+"/findings", ""), http.StatusOK)
+}
+
+// byRule maps each finding to its rule id.
+func byRule(t *testing.T, fs []markedJSON) map[string]markedJSON {
+	t.Helper()
+	out := make(map[string]markedJSON, len(fs))
+	for _, m := range fs {
+		if m.ID < 1 || len(m.Fingerprint) != 64 {
+			t.Fatalf("finding %+v has no id or fingerprint", m)
+		}
+		out[m.RuleID] = m
+	}
+	return out
+}
+
+func TestFindingsViewMarksNewFixedUnknownDismissed(t *testing.T) {
+	f := newFixture(t)
+	a := f.api()
+	shop := f.site("Shop", "https://shop.example/")
+	at := "https://shop.example/"
+	kept := fnd(zap.Name, "10038", "shop.example", at)
+	gone := fnd(zap.Name, "10020", "shop.example", at)
+	weak := fnd(testssl.Name, "BEAST", "shop.example", at)
+	added := fnd(zap.Name, "10202", "shop.example", at)
+	exposed := fnd(nuclei.Name, "git-config", "shop.example", at)
+	cipher := fnd(testssl.Name, "LUCKY13", "shop.example", at)
+
+	// The baseline: testssl failed, so neither its findings then nor now say
+	// what changed.
+	base := ran(t, f, shop, map[string]scan.RunState{
+		zap.Name: scan.RunCompleted, nuclei.Name: scan.RunCompleted, testssl.Name: scan.RunFailed,
+	}, kept, gone, weak)
+	if got := a.findings(base.ID); got.HasBaseline || got.BaselineScanID != 0 || got.DismissedCount != 0 ||
+		len(got.Findings) != 3 || got.Fixed == nil || len(got.Fixed) != 0 {
+		t.Fatalf("the first scan's findings view = %+v, want no baseline and nothing marked", got)
+	}
+	if raw := a.do(http.MethodGet, scanPath(base.ID)+"/findings", "").Body.String(); strings.Contains(raw, "baseline_scan_id") {
+		t.Fatalf("a view without a baseline names one: %s", raw)
+	}
+
+	current := ran(t, f, shop, map[string]scan.RunState{
+		zap.Name: scan.RunCompleted, nuclei.Name: scan.RunCompleted, testssl.Name: scan.RunCompleted,
+	}, kept, added, exposed, cipher)
+	if err := f.findings.Dismiss(t.Context(), shop.ID, exposed.Fingerprint(), "served on purpose"); err != nil {
+		t.Fatalf("Dismiss: %v", err)
+	}
+	// A dismissal of a finding the scan does not have is not counted.
+	if err := f.findings.Dismiss(t.Context(), shop.ID, gone.Fingerprint(), ""); err != nil {
+		t.Fatalf("Dismiss: %v", err)
+	}
+
+	got := a.findings(current.ID)
+	if !got.HasBaseline || got.BaselineScanID != base.ID || got.DismissedCount != 1 {
+		t.Fatalf("findings view = %+v, want baseline %d and 1 dismissed", got, base.ID)
+	}
+	marks := byRule(t, got.Findings)
+	want := map[string]markedJSON{
+		"10038":      {},
+		"10202":      {New: true},
+		"git-config": {New: true, Dismissed: true, DismissalReason: "served on purpose"},
+		"LUCKY13":    {Unknown: true},
+	}
+	if len(marks) != len(want) {
+		t.Fatalf("findings = %+v, want rules %v", got.Findings, want)
+	}
+	for rule, w := range want {
+		m := marks[rule]
+		if m.New != w.New || m.Unknown != w.Unknown || m.Dismissed != w.Dismissed || m.DismissalReason != w.DismissalReason {
+			t.Errorf("rule %s = %+v, want new %v, unknown %v, dismissed %v with reason %q",
+				rule, m, w.New, w.Unknown, w.Dismissed, w.DismissalReason)
+		}
+	}
+	// Fixed: zap's 10020 is gone and zap completed both times. testssl's
+	// BEAST is gone too, but testssl failed in the baseline.
+	if len(got.Fixed) != 1 || got.Fixed[0].RuleID != "10020" || got.Fixed[0].ID < 1 ||
+		got.Fixed[0].Fingerprint != gone.Fingerprint() {
+		t.Fatalf("fixed = %+v, want zap's 10020 alone, with its id and fingerprint", got.Fixed)
+	}
+
+	// A scan still running compares with the latest completed one, but none
+	// of its scanners has completed, so it can tell neither new nor fixed.
+	live := running(t, f, shop, kept, added)
+	got = a.findings(live.ID)
+	if !got.HasBaseline || got.BaselineScanID != current.ID || len(got.Fixed) != 0 {
+		t.Fatalf("a running scan's findings view = %+v, want baseline %d and nothing fixed", got, current.ID)
+	}
+	for _, m := range got.Findings {
+		if !m.Unknown || m.New {
+			t.Errorf("a running scan's finding %+v is not unknown", m)
+		}
+	}
+}

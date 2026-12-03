@@ -2,6 +2,7 @@ package httpjson_test
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -108,6 +109,46 @@ func TestErrorBody(t *testing.T) {
 	httpjson.Error(t.Context(), rec, http.StatusNotFound, "no such site", nil)
 	if got, want := strings.TrimSpace(rec.Body.String()), `{"error":"no such site","fields":{}}`; got != want {
 		t.Fatalf("body = %s, want %s", got, want)
+	}
+}
+
+func TestPathID(t *testing.T) {
+	cases := []struct {
+		id     string
+		want   int64
+		wantOK bool
+	}{
+		{"1", 1, true},
+		{"9223372036854775807", 9223372036854775807, true},
+		{"0", 0, false},
+		{"-1", 0, false},
+		// strconv reads a leading plus, as the routes always have.
+		{"+1", 1, true},
+		{"1.5", 0, false},
+		{"shop", 0, false},
+		{"99999999999999999999", 0, false},
+		{"", 0, false},
+	}
+	for _, tc := range cases {
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/scans/x", nil)
+		r.SetPathValue("id", tc.id)
+		got, ok := httpjson.PathID(r)
+		if ok != tc.wantOK || (ok && got != tc.want) {
+			t.Errorf("PathID(%q) = %d, %v, want %d, %v", tc.id, got, ok, tc.want, tc.wantOK)
+		}
+	}
+}
+
+func TestInternalErrorNamesNothingOfTheCause(t *testing.T) {
+	rec := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/scans/1", nil)
+	httpjson.InternalError(rec, r, errors.New("sql: database is closed"))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	assertError(t, rec, "internal error", map[string]string{})
+	if strings.Contains(rec.Body.String(), "sql") {
+		t.Fatalf("500 body %s carries the cause", rec.Body.String())
 	}
 }
 

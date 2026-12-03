@@ -1,7 +1,7 @@
 // Package httpjson is the JSON side of the API's handlers: reading a
-// request's body and writing an answer or an error. Every error answer has
-// the one shape {"error": msg, "fields": {...}}, so a client reads all of
-// them alike.
+// request's body and its path id, and writing an answer or an error. Every
+// error answer has the one shape {"error": msg, "fields": {...}}, so a client
+// reads all of them alike.
 //
 // The functions hold no state and are safe for concurrent use.
 package httpjson
@@ -14,6 +14,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 )
 
 // maxBody caps the request body Decode reads.
@@ -96,4 +97,22 @@ func Error(ctx context.Context, w http.ResponseWriter, status int, msg string, f
 		fields = map[string]string{}
 	}
 	Write(ctx, w, status, errorBody{Error: msg, Fields: fields})
+}
+
+// InternalError answers r, whose handler failed for a reason of the server's
+// own, with a 500 that names nothing of err, and logs err with r's method and
+// path at error level. It is the answer to every error a handler has no
+// status of its own for.
+func InternalError(w http.ResponseWriter, r *http.Request, err error) {
+	ctx := r.Context()
+	slog.ErrorContext(ctx, "API request failed", "method", r.Method, "path", r.URL.Path, "error", err)
+	Error(ctx, w, http.StatusInternalServerError, "internal error", nil)
+}
+
+// PathID reads the {id} wildcard of r's path as a record's id. ok is false
+// when it is not a positive integer, which no record has as its id, since
+// SQLite numbers rows from 1.
+func PathID(r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	return id, err == nil && id > 0
 }

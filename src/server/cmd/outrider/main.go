@@ -1,16 +1,26 @@
 // Command outrider is the Outrider server.
 //
 // With no arguments it opens the SQLite database at OUTRIDER_DB (default
-// /data/outrider.db) and brings its schema up to date, then serves the
-// dashboard and /healthz on OUTRIDER_LISTEN (default :8730) until SIGINT or
-// SIGTERM, drains in-flight requests and closes the database. The JSON API
-// lives under /api/v1 (see site.Routes and finding.Routes). It answers only
+// /data/outrider.db) and brings its schema up to date, then settles the scans
+// a restart interrupted (scan.Service.Recover). It serves the dashboard and
+// /healthz on OUTRIDER_LISTEN (default :8730), and runs the scan worker,
+// until SIGINT or SIGTERM. Then it drains in-flight requests, waits for the
+// worker to stop and closes the database. The JSON API lives under /api/v1
+// (see site.Routes, finding.Routes and scan.Routes). It answers only
 // requests whose Host is loopback or an entry of OUTRIDER_HOSTS, a
 // comma-separated list of host or host:port, and refuses cross-site writes
 // (see httpguard).
 // OUTRIDER_LOG_LEVEL (debug, info, warn or error, default info) sets the level
 // of its JSON log on stderr. `outrider healthcheck` probes that server and
 // exits 0 when it answers.
+//
+// The worker hands each scanner its jobs in OUTRIDER_JOBS_DIR/<scanner>
+// (default /jobs), publishes the running scan's scope to OUTRIDER_SCOPE_FILE
+// (default /scope/scope.json), reads what egress refused from
+// OUTRIDER_EGRESS_LOG_DIR (default /egress-log), and has the scanners send
+// their requests through OUTRIDER_EGRESS_PROXY (default
+// http://outrider-egress:3128). A job or scope directory that does not exist
+// fails the start.
 package main
 
 import (
@@ -24,17 +34,25 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
+	"outrider/internal/egress"
 	"outrider/internal/finding"
 	"outrider/internal/health"
 	"outrider/internal/platform/buildinfo"
 	"outrider/internal/platform/db"
 	"outrider/internal/platform/httpguard"
+	"outrider/internal/platform/httpjson"
 	"outrider/internal/platform/httpserve"
 	"outrider/internal/platform/logging"
+	"outrider/internal/platform/safego"
 	"outrider/internal/scan"
+	"outrider/internal/scanner/job"
+	"outrider/internal/scanner/nuclei"
+	"outrider/internal/scanner/testssl"
+	"outrider/internal/scanner/zap"
 	"outrider/internal/site"
 	"outrider/internal/webui"
 )
@@ -45,6 +63,21 @@ const (
 	dbEnv         = "OUTRIDER_DB"
 	defaultDB     = "/data/outrider.db"
 	hostsEnv      = "OUTRIDER_HOSTS"
+
+	jobsDirEnv          = "OUTRIDER_JOBS_DIR"
+	defaultJobsDir      = "/jobs"
+	scopeFileEnv        = "OUTRIDER_SCOPE_FILE"
+	defaultScopeFile    = "/scope/scope.json"
+	egressLogDirEnv     = "OUTRIDER_EGRESS_LOG_DIR"
+	defaultEgressLogDir = "/egress-log"
+	egressProxyEnv      = "OUTRIDER_EGRESS_PROXY"
+	defaultEgressProxy  = "http://outrider-egress:3128"
+
+	// The scan worker's settings, which scan.Config explains. Stall and
+	// Grace outlast the longest a well-behaved runner stays silent.
+	workerPoll  = time.Second
+	workerStall = 4 * time.Minute
+	workerGrace = 4 * time.Minute
 
 	readHeaderTimeout = 10 * time.Second
 	readTimeout       = 30 * time.Second
@@ -74,6 +107,11 @@ func run(args []string) int {
 	}
 }
 
+// scanners are the bundled scanners. Each has its job directory under
+// OUTRIDER_JOBS_DIR by its adapter's name, the name its runner and its
+// findings carry.
+var scanners = []string{nuclei.Name, testssl.Name, zap.Name}
+
 // config is the server's environment, validated.
 type config struct {
 	listen   string
@@ -81,12 +119,27 @@ type config struct {
 	dbPath   string
 	// hosts are the Host values the server answers besides loopback.
 	hosts httpguard.Hosts
+	// jobsDir holds a job directory per scanner, named by the scanner.
+	jobsDir string
+	// scopeFile is where the running scan's scope goes for egress.
+	scopeFile string
+	// egressLogDir holds egress's log of the destinations it refused.
+	egressLogDir string
+	// egressProxy is the address the scanners send their requests through.
+	egressProxy string
 }
 
 // loadConfig reads the server's environment through getenv. The error names
 // every bad variable at once.
 func loadConfig(getenv func(string) string) (config, error) {
-	cfg := config{listen: listenAddr(getenv), dbPath: cmp.Or(getenv(dbEnv), defaultDB)}
+	cfg := config{
+		listen:       listenAddr(getenv),
+		dbPath:       cmp.Or(getenv(dbEnv), defaultDB),
+		jobsDir:      cmp.Or(getenv(jobsDirEnv), defaultJobsDir),
+		scopeFile:    cmp.Or(getenv(scopeFileEnv), defaultScopeFile),
+		egressLogDir: cmp.Or(getenv(egressLogDirEnv), defaultEgressLogDir),
+		egressProxy:  cmp.Or(getenv(egressProxyEnv), defaultEgressProxy),
+	}
 	var errs []error
 	if _, err := httpserve.ListenPort(listenEnv, cfg.listen); err != nil {
 		errs = append(errs, err)
@@ -101,6 +154,10 @@ func loadConfig(getenv func(string) string) (config, error) {
 		errs = append(errs, fmt.Errorf("%s: %w", hostsEnv, err))
 	}
 	cfg.hosts = hosts
+	// Every scanner hands the proxy to its tool, so a bad one fails every job.
+	if _, _, err := (job.Job{Proxy: cfg.egressProxy}).ProxyAddress(); err != nil {
+		errs = append(errs, fmt.Errorf("%s: %w", egressProxyEnv, err))
+	}
 	return cfg, errors.Join(errs...)
 }
 
@@ -112,9 +169,10 @@ func listenAddr(getenv func(string) string) string {
 	return defaultListen
 }
 
-// runServer loads the config, opens the database, listens, and serves until
-// ctx is cancelled. It closes the database after the drain and returns the
-// exit code.
+// runServer loads the config, opens the database, recovers the scans a
+// restart interrupted, listens, and serves and runs the scan worker until ctx
+// is cancelled. It closes the database after the drain and the worker's stop,
+// and returns the exit code.
 func runServer(ctx context.Context, getenv func(string) string) (code int) {
 	cfg, err := loadConfig(getenv)
 	if err != nil {
@@ -136,6 +194,17 @@ func runServer(ctx context.Context, getenv func(string) string) (code int) {
 			code = 1
 		}
 	}()
+	srv, scans, err := newServer(logger, cfg, database)
+	if err != nil {
+		logger.ErrorContext(ctx, "cannot set up the server", "error", err)
+		return 1
+	}
+	// Before the server answers, so no scan queued now is taken for one a
+	// restart interrupted.
+	if err := scans.Recover(ctx); err != nil {
+		logger.ErrorContext(ctx, "cannot recover the scans a restart interrupted", "error", err)
+		return 1
+	}
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.listen)
 	if err != nil {
 		logger.ErrorContext(ctx, "cannot listen", "listen", cfg.listen, "error", err)
@@ -149,9 +218,35 @@ func runServer(ctx context.Context, getenv func(string) string) (code int) {
 		"log_level", cfg.logLevel.String(),
 		"database", cfg.dbPath,
 		"hosts", cfg.hosts.String(),
+		"jobs_dir", cfg.jobsDir,
+		"scope_file", cfg.scopeFile,
+		"egress_log_dir", cfg.egressLogDir,
+		"egress_proxy", cfg.egressProxy,
 	)
-	srv := newServer(logger, cfg.hosts, newSites(database), finding.NewStore(database))
-	return httpserve.Serve(ctx, logger, srv, ln, shutdownTimeout)
+	return serve(ctx, logger, srv, ln, scans)
+}
+
+// serve runs the scan worker and srv on ln until ctx is cancelled, or until
+// either stops on its own, which stops the other. It returns once the server
+// has drained and the worker has stopped: 0 when both stopped cleanly, and 1
+// otherwise.
+func serve(ctx context.Context, logger *slog.Logger, srv *http.Server, ln net.Listener, scans *scan.Service) int {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	worker := safego.Go(func() error {
+		// Run returns only once ctx ends, so a worker that stops sooner has
+		// panicked. The server stops with it, and the restart that follows
+		// recovers the scans, rather than queuing scans nothing runs.
+		defer stop()
+		return scans.Run(ctx)
+	})
+	code := httpserve.Serve(ctx, logger, srv, ln, shutdownTimeout)
+	stop()
+	if err := <-worker; err != nil {
+		logger.ErrorContext(ctx, "the scan worker failed", "error", err)
+		return 1
+	}
+	return code
 }
 
 // openDB opens the database at path and brings its schema up to date.
@@ -166,17 +261,37 @@ func openDB(ctx context.Context, path string) (*sql.DB, error) {
 	return database, nil
 }
 
-// newServer is the HTTP server with every route mounted, /healthz, the site
-// API from sites, the dismissal API from findings and the UI for everything
-// else, behind the guard that admits the Host values in hosts.
-func newServer(logger *slog.Logger, hosts httpguard.Hosts, sites *site.Store, findings *finding.Store) *http.Server {
+// newServer is the HTTP server on database with every route mounted:
+// /healthz, the site, dismissal and scan APIs, a JSON 404 for any other GET
+// under /api/, and the UI for every other GET, behind the guard that admits
+// cfg's Host values. It returns the scan service its routes drive, whose
+// Recover and Run the caller owns.
+//
+// Each route takes only its methods, and the UI only GET and HEAD, so a
+// request with a method no route takes gets the mux's 405, never a page.
+func newServer(logger *slog.Logger, cfg config, database *sql.DB) (*http.Server, *scan.Service, error) {
+	scanStore := scan.NewStore(database)
+	sites := site.NewStore(database, scanStore)
+	findings := finding.NewStore(database)
+	dirs := make(map[string]scan.Scanner, len(scanners))
+	for _, name := range scanners {
+		dirs[name] = job.NewDir(filepath.Join(cfg.jobsDir, name))
+	}
+	scans, err := scan.NewService(scanStore, sites, findings, dirs,
+		egress.ScopeFile{Path: cfg.scopeFile, LogDir: cfg.egressLogDir},
+		scan.Config{Proxy: cfg.egressProxy, Poll: workerPoll, Stall: workerStall, Grace: workerGrace})
+	if err != nil {
+		return nil, nil, fmt.Errorf("set up the scan service: %w", err)
+	}
 	mux := http.NewServeMux()
-	mux.Handle("/healthz", health.Handler(buildinfo.Version))
+	mux.Handle("GET /healthz", health.Handler(buildinfo.Version))
 	site.Routes(mux, sites)
 	finding.Routes(mux, findings)
-	mux.Handle("/", webui.Handler())
+	scan.Routes(mux, scans)
+	mux.HandleFunc("GET /api/", noSuchRoute)
+	mux.Handle("GET /", webui.Handler())
 	return &http.Server{
-		Handler:           httpguard.Middleware(hosts, mux),
+		Handler:           httpguard.Middleware(cfg.hosts, mux),
 		ReadHeaderTimeout: readHeaderTimeout,
 		ReadTimeout:       readTimeout,
 		WriteTimeout:      writeTimeout,
@@ -184,11 +299,12 @@ func newServer(logger *slog.Logger, hosts httpguard.Hosts, sites *site.Store, fi
 		// The server's own errors (a handler panic, a bad TLS handshake) join
 		// the JSON log instead of going to stderr as plain text.
 		ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
-	}
+	}, scans, nil
 }
 
-// newSites is the site store on database, which asks the scan store whether
-// a site has a scan queued or running before it deletes the site.
-func newSites(database *sql.DB) *site.Store {
-	return site.NewStore(database, scan.NewStore(database))
+// noSuchRoute answers a GET under /api/ that no API route takes. A GET is
+// all it answers: an any-method pattern for /api/ would conflict with the
+// UI's GET-only one, so another method on such a path gets the mux's 405.
+func noSuchRoute(w http.ResponseWriter, r *http.Request) {
+	httpjson.Error(r.Context(), w, http.StatusNotFound, "no such API route", nil)
 }
