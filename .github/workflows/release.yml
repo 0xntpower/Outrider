@@ -113,6 +113,7 @@ jobs:
         run: |
           version="$(cat VERSION)"
           docker push "ghcr.io/0xntpower/outrider:$version"
+          docker push "ghcr.io/0xntpower/outrider-egress:$version"
 
       # latest moves in the registry alone, once every version is pushed.
       # Nothing tags latest on this daemon, so the live install here changes
@@ -125,6 +126,7 @@ jobs:
         run: |
           version="$(cat VERSION)"
           docker buildx imagetools create --prefer-index=false --tag "ghcr.io/0xntpower/outrider:latest" "ghcr.io/0xntpower/outrider:$version"
+          docker buildx imagetools create --prefer-index=false --tag "ghcr.io/0xntpower/outrider-egress:latest" "ghcr.io/0xntpower/outrider-egress:$version"
 
       - name: Log out of GHCR
         if: always()
@@ -176,3 +178,4 @@ jobs:
           }
           version="$(cat VERSION)"
           untag "ghcr.io/0xntpower/outrider:$version"
+          untag "ghcr.io/0xntpower/outrider-egress:$version"
