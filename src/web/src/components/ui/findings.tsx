@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/solid-query"
+import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/solid-query"
 import {
   createEffect,
   createMemo,
@@ -52,6 +52,17 @@ type Change = { kind: "dismissed" | "restored"; fingerprint: string }
 /** Whether a run in state has ended, so its findings are stored. */
 const runEnded = (state: RunState) => state !== "pending" && state !== "running"
 
+/** A list of names as the copy writes one: "a", "a and b", "a, b and c". */
+const names = new Intl.ListFormat("en-GB", { type: "conjunction" })
+
+/** The scan's last findings the cache holds, from before its latest run
+ *  ended, never another scan's. */
+function earlierFindings(queryClient: QueryClient, scanId: number): FindingsView | undefined {
+  return queryClient
+    .getQueriesData<FindingsView>({ queryKey: [...findingsKeys, scanId] })
+    .findLast(([, data]) => data !== undefined)?.[1]
+}
+
 /**
  * A scan's findings: the comparison with its baseline, a filter for all, new
  * and dismissed, each finding opening to its details and its dismissal, and
@@ -67,20 +78,19 @@ export function Findings(props: ParentProps<{ scan: Scan }>) {
   const ended = () => props.scan.runs.filter((run) => runEnded(run.state)).length
   const queryClient = useQueryClient()
   const findings = useQuery(() => {
-    // Read here, where the options track it: the query calls placeholderData
+    // Read here, where the options track it: the query calls initialData
     // later, outside any tracking scope.
     const scanId = props.scan.id
     return {
       queryKey: findingsKey(scanId, ended()),
       queryFn: ({ queryKey }) => getFindings(queryKey[1]),
-      // While a run's findings are read, the list keeps this scan's last
-      // findings, and with them its open rows, never another scan's. They
-      // come from the cache, since the query hands placeholderData no
-      // previous query once its key has moved.
-      placeholderData: () =>
-        queryClient
-          .getQueriesData<FindingsView>({ queryKey: [...findingsKeys, scanId] })
-          .findLast(([, data]) => data !== undefined)?.[1],
+      // When a run's end moves the key, the new query starts from this scan's
+      // last findings, stale at once, so it reads the new ones at once. The
+      // list keeps its open rows meanwhile, and a read that fails leaves the
+      // list under the refresh warning like any failed refetch. Placeholder
+      // data would not: a query that fails with no data of its own is a load
+      // error, and solid-query throws from its data.
+      initialData: () => earlierFindings(queryClient, scanId),
     }
   })
   const loaded = () => findings.isSuccess || findings.isRefetchError
@@ -107,7 +117,7 @@ export function Findings(props: ParentProps<{ scan: Scan }>) {
           <Match when={findings.isLoadingError}>
             <LoadError title="Findings could not be loaded" query={findings} />
           </Match>
-          {/* A failed background refetch keeps the findings the query holds,
+          {/* A failed background read keeps the findings the query holds,
               which may then be out of date. */}
           <Match when={loaded()}>
             <Show when={findings.isRefetchError}>
@@ -118,7 +128,7 @@ export function Findings(props: ParentProps<{ scan: Scan }>) {
         </Switch>
       </section>
       <Show when={loaded() && findings.data.has_baseline}>
-        <Fixed findings={findings.data.fixed} />
+        <Fixed view={findings.data} scan={props.scan} />
       </Show>
     </>
   )
@@ -182,7 +192,9 @@ function FindingsList(props: { view: FindingsView; scan: Scan }) {
           </Card>
         }
       >
-        <Card class="gap-0 px-2 py-1">
+        {/* overflow-visible: the card's clip would cut the focus outline of a
+            row or of what an open row holds (HRW 8.1). */}
+        <Card class="gap-0 overflow-visible px-2 py-1">
           <Accordion multiple>
             <For each={shown()} keyed={(finding) => finding.id}>
               {(finding) => (
@@ -639,28 +651,51 @@ function Dismissal(props: {
   )
 }
 
-/** The baseline's findings this scan no longer has, from scanners that
- *  completed in both scans. */
-function Fixed(props: { findings: Finding[] }) {
+/** The scanners known not to have completed in both the scan and its
+ *  baseline: those whose run in the scan has not completed, and those of a
+ *  finding marked unknown. A scanner that completed in this scan but not in
+ *  the baseline, and found nothing now, cannot be told from the view, so the
+ *  copy names these without saying the rest were compared. */
+function notCompared(scan: Scan, view: FindingsView): string[] {
+  const scanners = new Set(
+    scan.runs.filter((run) => run.state !== "completed").map((run) => run.scanner),
+  )
+  for (const finding of view.findings) {
+    if (finding.unknown) scanners.add(finding.scanner)
+  }
+  return [...scanners].sort()
+}
+
+/** The baseline's findings this scan no longer has. The server lists only
+ *  those of scanners that completed in both scans, which the section says,
+ *  naming the scanners it knows did not. */
+function Fixed(props: { view: FindingsView; scan: Scan }) {
   const headingId = createUniqueId()
+  const scope = () => {
+    const missing = notCompared(props.scan, props.view)
+    const compared = "Only scanners that completed in both scans are compared"
+    if (missing.length === 0) return `${compared}.`
+    return `${compared}, and ${names.format(missing)} ${missing.length === 1 ? "has" : "have"} not.`
+  }
   return (
     <section aria-labelledby={headingId} class="flex flex-col gap-3">
       <h2 id={headingId} class="text-title font-semibold">
         Fixed since the earlier scan
       </h2>
+      <p class="text-muted-foreground">{scope()}</p>
       <Show
-        when={props.findings.length > 0}
+        when={props.view.fixed.length > 0}
         fallback={
           <Card class="px-4">
             <p class="text-muted-foreground">
-              No finding of the earlier scan is fixed in this one.
+              No finding of the scanners compared is fixed in this scan.
             </p>
           </Card>
         }
       >
         <Card class="gap-0 px-2 py-1">
           <ul>
-            <For each={props.findings} keyed={(finding) => finding.id}>
+            <For each={props.view.fixed} keyed={(finding) => finding.id}>
               {(finding) => (
                 <li class="flex px-2 py-2.5 not-last:border-b">
                   <FindingSummary finding={finding()} />
