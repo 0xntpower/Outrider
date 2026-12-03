@@ -61,10 +61,29 @@ const completed = {
   })),
 }
 
+const noFindings = { has_baseline: false, findings: [], fixed: [], dismissed_count: 0 }
+
+const sqlInjection = {
+  id: 40,
+  fingerprint: "e".repeat(64),
+  scanner: "zap",
+  rule_id: "40018",
+  host: "example.com",
+  title: "SQL Injection",
+  severity: "high",
+  locations: [{ url: "https://example.com/item?id=1", method: "GET", param: "id" }],
+  location_count: 1,
+  new: true,
+  unknown: false,
+  dismissed: false,
+  dismissal_reason: "",
+}
+
 function openScan(routes: Record<string, Handler>): SentRequest[] {
   const requests = stubApi({
     "GET /api/v1/scans/9": json(running),
     "GET /api/v1/sites/1": json(example),
+    "GET /api/v1/scans/9/findings": json(noFindings),
     ...routes,
   })
   history.pushState(null, "", "/scans/9")
@@ -209,6 +228,7 @@ test("the scan page polls every 2 s while the scan is queued or running, and sto
   const requests = stubApi({
     "GET /api/v1/scans/9": (init) => scan(init),
     "GET /api/v1/sites/1": json(example),
+    "GET /api/v1/scans/9/findings": json(noFindings),
   })
   history.pushState(null, "", "/scans/9")
   render(() => <App />)
@@ -240,6 +260,7 @@ test("a poll that fails says so above the scan it last loaded, and Retry loads i
   stubApi({
     "GET /api/v1/scans/9": (init) => scan(init),
     "GET /api/v1/sites/1": json(example),
+    "GET /api/v1/scans/9/findings": json(noFindings),
   })
   history.pushState(null, "", "/scans/9")
   render(() => <App />)
@@ -335,6 +356,7 @@ test("a scan that ends while its cancel dialog is open keeps the dialog, and the
   stubApi({
     "GET /api/v1/scans/9": (init) => scan(init),
     "GET /api/v1/sites/1": json(example),
+    "GET /api/v1/scans/9/findings": json(noFindings),
     "POST /api/v1/scans/9/cancel": json({ error: "This scan has already ended.", fields: {} }, 409),
   })
   history.pushState(null, "", "/scans/9")
@@ -389,4 +411,43 @@ test("a scan with no refused destinations shows no coverage warning", async () =
   await screen.findByRole("row", { name: /zap/ })
   expect(screen.queryByText("Coverage cut short")).not.toBeInTheDocument()
   expect(screen.queryByRole("heading", { name: "Refused destinations" })).not.toBeInTheDocument()
+})
+
+test("the scan page lists the scan's findings", async () => {
+  openScan({
+    "GET /api/v1/scans/9": json(completed),
+    "GET /api/v1/scans/9/findings": json({ ...noFindings, findings: [sqlInjection] }),
+  })
+  const section = await screen.findByRole("region", { name: "Findings" })
+  const finding = await within(section).findByRole("button", { name: /SQL Injection/ })
+  expect(within(finding).getByText("High")).toBeInTheDocument()
+  expect(within(finding).getByText("New")).toBeInTheDocument()
+})
+
+test("the scan page reads the findings again when a scanner ends, not on every poll", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  let scan: Handler = json(running)
+  const requests = stubApi({
+    "GET /api/v1/scans/9": (init) => scan(init),
+    "GET /api/v1/sites/1": json(example),
+    "GET /api/v1/scans/9/findings": json(noFindings),
+  })
+  history.pushState(null, "", "/scans/9")
+  render(() => <App />)
+  expect(
+    await screen.findByText("No findings yet. Each scanner's findings show here when it ends."),
+  ).toBeInTheDocument()
+  const reads = () => requests.filter((r) => r.path === "/api/v1/scans/9/findings").length
+  expect(reads()).toBe(1)
+  await vi.advanceTimersByTimeAsync(4100)
+  expect(reads()).toBe(1)
+  // zap ends, nuclei still runs.
+  scan = json({
+    ...running,
+    runs: running.runs.map((run) => (run.scanner === "zap" ? { ...run, state: "completed" } : run)),
+  })
+  await vi.advanceTimersByTimeAsync(2000)
+  await waitFor(() => expect(reads()).toBe(2))
+  await vi.advanceTimersByTimeAsync(4000)
+  expect(reads()).toBe(2)
 })

@@ -36,10 +36,19 @@ const completed = {
   runs: [{ scanner: "zap", state: "completed" }],
 }
 
+const noFindings = { has_baseline: false, findings: [], fixed: [], dismissed_count: 0 }
+
+// Every scan's findings, for the site page's latest completed scan.
+const findingsRoutes = {
+  "GET /api/v1/scans/8/findings": json(noFindings),
+  "GET /api/v1/scans/9/findings": json(noFindings),
+}
+
 function openSite(routes: Record<string, Handler>) {
   const requests = stubApi({
     "GET /api/v1/sites/1": json(example),
     "GET /api/v1/sites/1/scans": json([running, completed]),
+    ...findingsRoutes,
     ...routes,
   })
   history.pushState(null, "", "/sites/1")
@@ -77,6 +86,7 @@ test("the scans poll every 5 s while one is queued or running, and stop when non
   const requests = stubApi({
     "GET /api/v1/sites/1": json(example),
     "GET /api/v1/sites/1/scans": (init) => scans(init),
+    ...findingsRoutes,
   })
   history.pushState(null, "", "/sites/1")
   render(() => <App />)
@@ -110,6 +120,7 @@ test("a poll of the scans that fails says so above the scans it last loaded", as
   stubApi({
     "GET /api/v1/sites/1": json(example),
     "GET /api/v1/sites/1/scans": (init) => scans(init),
+    ...findingsRoutes,
   })
   history.pushState(null, "", "/sites/1")
   render(() => <App />)
@@ -147,6 +158,7 @@ test("a failed refetch keeps the site, its scans and an open delete dialog", asy
   stubApi({
     "GET /api/v1/sites/1": (init) => site(init),
     "GET /api/v1/sites/1/scans": (init) => scans(init),
+    ...findingsRoutes,
   })
   history.pushState(null, "", "/sites/1")
   render(() => <App />)
@@ -231,4 +243,51 @@ test("a site with a scan queued or running is kept, and the dialog says why", as
   ).toBeInTheDocument()
   expect(screen.getByRole("alertdialog", { name: "Delete Example?" })).toBeInTheDocument()
   expect(location.pathname).toBe("/sites/1")
+})
+
+test("the site page shows the findings of its latest completed scan", async () => {
+  const requests = openSite({
+    "GET /api/v1/scans/8/findings": json({
+      has_baseline: false,
+      findings: [
+        {
+          id: 50,
+          fingerprint: "f".repeat(64),
+          scanner: "nuclei",
+          rule_id: "git-config",
+          host: "example.com",
+          title: "Exposed Git configuration",
+          severity: "critical",
+          locations: [{ url: "https://example.com/.git/config" }],
+          location_count: 1,
+          new: false,
+          unknown: false,
+          dismissed: false,
+          dismissal_reason: "",
+        },
+      ],
+      fixed: [],
+      dismissed_count: 0,
+    }),
+  })
+  const section = await screen.findByRole("region", { name: "Findings" })
+  expect(
+    await within(section).findByRole("button", { name: /Exposed Git configuration/ }),
+  ).toBeInTheDocument()
+  expect(within(section).getByRole("link", { name: "latest completed scan" })).toHaveAttribute(
+    "href",
+    "/scans/8",
+  )
+  // The running scan, newer, has no findings read for the site page.
+  expect(requests.map((r) => r.path)).not.toContain("/api/v1/scans/9/findings")
+})
+
+test("a site with no completed scan says where its findings will show", async () => {
+  openSite({ "GET /api/v1/sites/1/scans": json([running]) })
+  const section = await screen.findByRole("region", { name: "Findings" })
+  expect(
+    within(section).getByText(
+      "No scan of this site has completed yet. Its findings show here once one does.",
+    ),
+  ).toBeInTheDocument()
 })
