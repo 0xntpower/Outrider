@@ -144,6 +144,35 @@ func TestOpenFailsWhereTheFileCannotBeCreated(t *testing.T) {
 	}
 }
 
+func TestInTxCommitsOnlyWhatSucceeds(t *testing.T) {
+	d := open(t)
+	exec(t, d, `CREATE TABLE t (v INTEGER NOT NULL) STRICT`)
+	insert := func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO t (v) VALUES (1)`)
+		return err
+	}
+	if err := db.InTx(t.Context(), d, insert); err != nil {
+		t.Fatalf("InTx: %v", err)
+	}
+	if n := count(t, d, `SELECT count(*) FROM t`); n != 1 {
+		t.Fatalf("%d rows after a committed InTx, want 1", n)
+	}
+	// fn's error comes back, and what fn wrote before it goes.
+	boom := errors.New("boom")
+	err := db.InTx(t.Context(), d, func(tx *sql.Tx) error {
+		if err := insert(tx); err != nil {
+			return err
+		}
+		return boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("InTx = %v, want fn's error", err)
+	}
+	if n := count(t, d, `SELECT count(*) FROM t`); n != 1 {
+		t.Fatalf("%d rows after a failed InTx, want the 1 committed before", n)
+	}
+}
+
 func TestMigrateIsIdempotent(t *testing.T) {
 	d := migrated(t)
 	first := versions(t, d)

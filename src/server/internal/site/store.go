@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"outrider/internal/platform/db"
 )
 
 // queryTimeout bounds each Store call. A write can wait the database's 5 s
@@ -59,7 +61,7 @@ func (s *Store) Create(ctx context.Context, name string, urls []string) (Site, e
 	defer cancel()
 	created := time.Now().UnixMilli()
 	var id int64
-	err = s.inTx(ctx, func(tx *sql.Tx) error {
+	err = db.InTx(ctx, s.db, func(tx *sql.Tx) error {
 		if err := nameFree(ctx, tx, name, 0); err != nil {
 			return err
 		}
@@ -122,7 +124,7 @@ func (s *Store) Update(ctx context.Context, id int64, name string, urls []string
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 	var created int64
-	err = s.inTx(ctx, func(tx *sql.Tx) error {
+	err = db.InTx(ctx, s.db, func(tx *sql.Tx) error {
 		err := tx.QueryRowContext(ctx, `SELECT created_at FROM sites WHERE id = ?`, id).Scan(&created)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
@@ -208,28 +210,6 @@ func (s *Store) query(ctx context.Context, q string, args ...any) ([]Site, error
 		sites[i].Hosts = Hosts(sites[i].URLs)
 	}
 	return sites, nil
-}
-
-// inTx runs fn in a transaction and commits it when fn succeeds. Anything
-// else rolls it back, so a failed write leaves nothing behind.
-func (s *Store) inTx(ctx context.Context, fn func(*sql.Tx) error) (err error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin: %w", err)
-	}
-	defer func() {
-		// After a commit there is nothing left to roll back.
-		if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
-			err = errors.Join(err, fmt.Errorf("roll back: %w", rerr))
-		}
-	}()
-	if err := fn(tx); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit: %w", err)
-	}
-	return nil
 }
 
 // nameFree returns ErrNameTaken when a site other than the one with id has

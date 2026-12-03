@@ -14,6 +14,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"outrider/internal/platform/db"
 )
 
 // queryTimeout bounds each Store call. A write can wait the database's 5 s
@@ -101,7 +103,7 @@ func (s *Store) Save(ctx context.Context, scanID int64, fs []Finding) error {
 	collapsed := Collapse(fs)
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
-	err := s.inTx(ctx, func(tx *sql.Tx) error {
+	err := db.InTx(ctx, s.db, func(tx *sql.Tx) error {
 		for i := range collapsed {
 			if err := insert(ctx, tx, scanID, &collapsed[i]); err != nil {
 				return err
@@ -159,7 +161,7 @@ func (s *Store) Dismiss(ctx context.Context, siteID int64, fingerprint, reason s
 	}
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
-	err = s.inTx(ctx, func(tx *sql.Tx) error {
+	err = db.InTx(ctx, s.db, func(tx *sql.Tx) error {
 		if err := siteExists(ctx, tx, siteID); err != nil {
 			return err
 		}
@@ -186,7 +188,7 @@ func (s *Store) Undismiss(ctx context.Context, siteID int64, fingerprint string)
 	}
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
-	err := s.inTx(ctx, func(tx *sql.Tx) error {
+	err := db.InTx(ctx, s.db, func(tx *sql.Tx) error {
 		if err := siteExists(ctx, tx, siteID); err != nil {
 			return err
 		}
@@ -227,28 +229,6 @@ func (s *Store) Dismissals(ctx context.Context, siteID int64) (map[string]Dismis
 		return nil, fmt.Errorf("dismissals of site %d: read the rows: %w", siteID, err)
 	}
 	return dismissals, nil
-}
-
-// inTx runs fn in a transaction and commits it when fn succeeds. Anything
-// else rolls it back, so a failed write leaves nothing behind.
-func (s *Store) inTx(ctx context.Context, fn func(*sql.Tx) error) (err error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin: %w", err)
-	}
-	defer func() {
-		// After a commit there is nothing left to roll back.
-		if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
-			err = errors.Join(err, fmt.Errorf("roll back: %w", rerr))
-		}
-	}()
-	if err := fn(tx); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit: %w", err)
-	}
-	return nil
 }
 
 // insert stores f, collapsed already, as a finding of the scan, unless the

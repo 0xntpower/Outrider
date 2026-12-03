@@ -1,0 +1,71 @@
+package scan
+
+import (
+	"time"
+
+	"outrider/internal/scanner/job"
+)
+
+// Limits is how long one scanner's job may run, and how hard it may drive
+// the site, at one level.
+type Limits struct {
+	// Deadline is the time the job may take for one start URL. The worker
+	// multiplies it by the scan's number of start URLs, 1 to 20, since a
+	// scanner's work grows with them: nuclei runs every template against
+	// each.
+	Deadline time.Duration
+	// Rate bounds the job's requests to the site.
+	Rate job.Rate
+}
+
+// LimitsFor returns the limits of the scanner's jobs at level, the scanner
+// named as its adapter's Name. A scanner or level the table does not name
+// gets the zero Limits: no time and no rate.
+func LimitsFor(scanner string, level job.Level) Limits {
+	return limits[limitKey{scanner: scanner, level: level}]
+}
+
+// limitKey names one row of the table.
+type limitKey struct {
+	scanner string
+	level   job.Level
+}
+
+// gentle is the rate of every job: 20 requests a second, 4 at a time. It is
+// the rate the contract tests ran each scanner at, under a seventh of
+// nuclei's own default of 150 a second. ZAP and nuclei run side by side, so a
+// site sees about 40 a second from the two, which a small production site
+// carries. 20 divides 1000, so ZAP's limiter, which spaces requests in whole
+// milliseconds, keeps to it exactly. Any rate stays at most 1000 a second,
+// since ZAP reads more as no limit at all.
+var gentle = job.Rate{RequestsPerSecond: 20, Concurrency: 4}
+
+// limits is the table LimitsFor reads, with the reason for each number.
+var limits = map[limitKey]Limits{
+	// ZAP stops each job of its plan at its share of the deadline, so for ZAP
+	// the deadline is how long it may crawl and attack a large site, not a
+	// margin over a run of known length: the 6-page test site took 21 s at
+	// Safe and 41 s at Attack. ZAP refuses a deadline under 4 minutes at Safe
+	// and 5 at Attack. 30 minutes leave the Safe plan 21 for the spider and 7
+	// for the passive scan, about 25,000 requests at 20 a second.
+	{scanner: "zap", level: job.Safe}: {Deadline: 30 * time.Minute, Rate: gentle},
+	// Two hours leave the Attack plan 29 minutes for the spider, 14 for the
+	// passive scan and 75 for the active scan, which sends dozens of payloads
+	// per parameter and is the part that grows with a real site.
+	{scanner: "zap", level: job.Attack}: {Deadline: 2 * time.Hour, Rate: gentle},
+	// nuclei sends about 18,300 requests per start URL at Safe, about 15
+	// minutes at 20 a second (13 measured on the test target). 45 minutes is
+	// about three times that, so a site slow enough to hold 4 requests in
+	// flight to 8 a second, half a second an answer, still finishes, in 38.
+	{scanner: "nuclei", level: job.Safe}: {Deadline: 45 * time.Minute, Rate: gentle},
+	// About 20,700 requests at Attack, about 17 minutes at 20 a second (14
+	// measured), and 43 minutes at 8 a second.
+	{scanner: "nuclei", level: job.Attack}: {Deadline: time.Hour, Rate: gentle},
+	// testssl.sh runs the same checks at both levels, about 105 s for one
+	// host on the test target, and tests a job's hosts and ports one after
+	// another, so a start URL adds at most one such run. Ten minutes is five
+	// times that. It takes no rate and sends few requests, so gentle only
+	// keeps its job's rate positive.
+	{scanner: "testssl", level: job.Safe}:   {Deadline: 10 * time.Minute, Rate: gentle},
+	{scanner: "testssl", level: job.Attack}: {Deadline: 10 * time.Minute, Rate: gentle},
+}
