@@ -1,0 +1,305 @@
+package zap
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"outrider/internal/scanner/job"
+)
+
+const (
+	// contextName names the plan's one context.
+	contextName = "outrider"
+	// reportTemplate is the report the plan writes, which Findings reads.
+	reportTemplate = "traditional-json"
+	// held is the part of the job's time the plan leaves to ZAP: to start
+	// before the plan runs, and to write its report and exit after.
+	held = 2 * time.Minute
+	// domXSSRule is the active scan rule that looks for DOM XSS by driving a
+	// browser, which the image does not run. Left on, it spends minutes
+	// failing to start one.
+	domXSSRule = 40026
+)
+
+// defaultPorts are the ports ZAP leaves out of the URLs it builds.
+var defaultPorts = map[string]string{"http": "80", "https": "443"}
+
+// hexEscape is what ZAP's replacer reads as one byte in a replacement: \x
+// and two hex digits.
+var hexEscape = regexp.MustCompile(`\\x[0-9A-Fa-f]{2}`)
+
+// plan is an Automation Framework plan, as ZAP reads it. ZAP reads a plan as
+// YAML, of which JSON is a part, so the plan is written as JSON.
+type plan struct {
+	Env  environment `json:"env"`
+	Jobs []planJob   `json:"jobs"`
+}
+
+type environment struct {
+	Contexts   []planContext  `json:"contexts"`
+	Parameters planParameters `json:"parameters"`
+}
+
+type planContext struct {
+	Name         string   `json:"name"`
+	URLs         []string `json:"urls"`
+	IncludePaths []string `json:"includePaths"`
+}
+
+// planParameters are the plan's own. MaxDuration is in seconds.
+type planParameters struct {
+	FailOnError       bool `json:"failOnError"`
+	FailOnWarning     bool `json:"failOnWarning"`
+	ContinueOnFailure bool `json:"continueOnFailure"`
+	ProgressToStdout  bool `json:"progressToStdout"`
+	MaxDuration       int  `json:"maxDuration"`
+}
+
+type planJob struct {
+	Type             string            `json:"type"`
+	AlwaysRun        bool              `json:"alwaysRun,omitempty"`
+	Parameters       *jobParameters    `json:"parameters,omitempty"`
+	PolicyDefinition *policyDefinition `json:"policyDefinition,omitempty"`
+	Rules            []replacerRule    `json:"rules,omitempty"`
+}
+
+// jobParameters holds the parameters of every job type, each job setting its
+// own. Durations are in minutes, and ZAP reads 0 as no limit.
+type jobParameters struct {
+	MaxDuration           int    `json:"maxDuration,omitempty"`
+	ThreadCount           int    `json:"threadCount,omitempty"`
+	PostForm              *bool  `json:"postForm,omitempty"`
+	MaxScanDurationInMins int    `json:"maxScanDurationInMins,omitempty"`
+	ThreadPerHost         int    `json:"threadPerHost,omitempty"`
+	Template              string `json:"template,omitempty"`
+	ReportDir             string `json:"reportDir,omitempty"`
+	ReportFile            string `json:"reportFile,omitempty"`
+}
+
+type policyDefinition struct {
+	Rules []policyRule `json:"rules"`
+}
+
+type policyRule struct {
+	ID        int    `json:"id"`
+	Threshold string `json:"threshold"`
+}
+
+type replacerRule struct {
+	Description       string `json:"description"`
+	URL               string `json:"url"`
+	MatchType         string `json:"matchType"`
+	MatchString       string `json:"matchString"`
+	MatchRegex        bool   `json:"matchRegex"`
+	ReplacementString string `json:"replacementString"`
+}
+
+// Plan builds the Automation Framework plan that scans j's URLs and writes
+// ZAP's findings into work. Its one context holds the job's URLs, and each of
+// their hosts on any port. Its jobs, in order: a replacer that sets the
+// session's headers on every https request to those hosts and takes them off
+// every plain HTTP request, when the job has a session, the traditional
+// spider, a wait for the passive scan, the active scan at Attack, and the
+// report, which runs even when the plan stops early.
+//
+// Every job has a time limit, and so has the plan. Together they fit in the
+// time to the job's deadline less two minutes, which are left to ZAP to start
+// before the plan and to write the report and exit after it. The spider and
+// the active scan run as many threads as the job's concurrency.
+//
+// ZAP prints every value it reads from a plan, so a plan with a session keeps
+// ZAP's progress off its output.
+func Plan(j job.Job, work string) ([]byte, error) {
+	if j.Rate.Concurrency < 1 {
+		return nil, fmt.Errorf("the job's concurrency of %d is not positive", j.Rate.Concurrency)
+	}
+	urls, hosts, err := contextURLs(j.URLs)
+	if err != nil {
+		return nil, err
+	}
+	t, err := split(j.Level, time.Until(j.Deadline))
+	if err != nil {
+		return nil, err
+	}
+	p := plan{Env: environment{
+		Contexts: []planContext{{Name: contextName, URLs: urls, IncludePaths: includePaths(hosts)}},
+		Parameters: planParameters{
+			FailOnError:      true,
+			ProgressToStdout: len(j.Headers) == 0,
+			MaxDuration:      t.plan,
+		},
+	}}
+	if len(j.Headers) > 0 {
+		p.Jobs = append(p.Jobs, replacer(j.Headers, hosts))
+	}
+	attack := j.Level == job.Attack
+	p.Jobs = append(p.Jobs,
+		planJob{Type: "spider", Parameters: &jobParameters{
+			MaxDuration: t.spider,
+			ThreadCount: j.Rate.Concurrency,
+			// A posted form can send mail or create a record, which only an
+			// attack scan may.
+			PostForm: &attack,
+		}},
+		planJob{Type: "passiveScan-wait", Parameters: &jobParameters{MaxDuration: t.passive}},
+	)
+	if attack {
+		p.Jobs = append(p.Jobs, planJob{
+			Type: "activeScan",
+			Parameters: &jobParameters{
+				MaxScanDurationInMins: t.active,
+				ThreadPerHost:         j.Rate.Concurrency,
+			},
+			PolicyDefinition: &policyDefinition{Rules: []policyRule{{ID: domXSSRule, Threshold: "off"}}},
+		})
+	}
+	p.Jobs = append(p.Jobs, planJob{Type: "report", AlwaysRun: true, Parameters: &jobParameters{
+		Template:   reportTemplate,
+		ReportDir:  work,
+		ReportFile: reportFile,
+	}})
+	b, err := json.Marshal(p)
+	if err != nil {
+		return nil, fmt.Errorf("encode the plan: %w", err)
+	}
+	return b, nil
+}
+
+// timing is how long each part of a plan may run: the plan in seconds, and
+// its jobs in whole minutes.
+type timing struct {
+	plan, spider, passive, active int
+}
+
+// split shares the time left before the job's deadline, less what is held
+// for ZAP itself, among the level's jobs. Of the whole minutes, Safe gives a
+// quarter to the passive scan and the rest to the spider. Attack gives a
+// quarter to the spider, an eighth to the passive scan and the rest to the
+// active scan. Each job gets at least a minute, and a deadline that leaves
+// too few for that is an error.
+func split(level job.Level, left time.Duration) (timing, error) {
+	budget := left - held
+	minutes := int(budget / time.Minute)
+	var t timing
+	switch level {
+	case job.Safe:
+		t.passive = max(1, minutes/4)
+		t.spider = minutes - t.passive
+	case job.Attack:
+		t.spider = max(1, minutes/4)
+		t.passive = max(1, minutes/8)
+		t.active = minutes - t.spider - t.passive
+	default:
+		return timing{}, fmt.Errorf("the job's level %v is not one ZAP runs", level)
+	}
+	if t.spider < 1 || (level == job.Attack && t.active < 1) {
+		return timing{}, fmt.Errorf("the job's deadline, %v away, is too close for ZAP's %v plan", left.Round(time.Second), level)
+	}
+	t.plan = int(budget / time.Second)
+	return t, nil
+}
+
+// contextURLs returns the job's URLs as the plan's context takes them, and
+// their distinct hosts, in lowercase and in the order they first appear. Each
+// must pass job.ParseStartURL. ZAP adds each context URL to the
+// context as the URL followed by .*, so each gets a path, without which it
+// would take in every host its own is a prefix of, and loses a port its
+// scheme implies, which ZAP's own URLs never show.
+func contextURLs(raw []string) (urls, hosts []string, err error) {
+	if len(raw) == 0 {
+		return nil, nil, errors.New("the job names no URL")
+	}
+	urls = make([]string, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, r := range raw {
+		u, err := job.ParseStartURL(r)
+		if err != nil {
+			return nil, nil, err
+		}
+		host := u.Hostname()
+		if u.Port() == defaultPorts[u.Scheme] {
+			u.Host = bracketed(host)
+		}
+		if u.Path == "" {
+			u.Path = "/"
+		}
+		urls = append(urls, u.String())
+		host = strings.ToLower(host)
+		if !seen[host] {
+			seen[host] = true
+			hosts = append(hosts, host)
+		}
+	}
+	return urls, hosts, nil
+}
+
+// includePaths returns one include path for each host, which matches every
+// http and https URL on that host, at any port, and no other URL.
+func includePaths(hosts []string) []string {
+	paths := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		paths = append(paths, urlPattern("https?", h))
+	}
+	return paths
+}
+
+// replacer returns the job that sets each of the session's headers on every
+// https request to hosts, each header a replacer rule of its own, and takes it
+// off every plain HTTP request. ZAP derives requests from the ones it sent
+// before, session included, and its rule for HTTPS content also served over
+// HTTP sends them again on http, where the first rule does not apply. A
+// replacer rule with no replacement removes its header.
+func replacer(h job.Headers, hosts []string) planJob {
+	https := urlPattern("https", hosts...)
+	rules := make([]replacerRule, 0, 2*len(h))
+	for i, hd := range h {
+		rules = append(rules, replacerRule{
+			Description:       "Outrider session header " + strconv.Itoa(i+1),
+			URL:               https,
+			MatchType:         "req_header",
+			MatchString:       hd.Name,
+			ReplacementString: literalReplacement(hd.Value),
+		})
+	}
+	for i, hd := range h {
+		rules = append(rules, replacerRule{
+			Description: "Outrider session header " + strconv.Itoa(i+1) + " off plain HTTP",
+			URL:         `(?i)^http://.*$`,
+			MatchType:   "req_header",
+			MatchString: hd.Name,
+		})
+	}
+	return planJob{Type: "replacer", Rules: rules}
+}
+
+// urlPattern returns a regular expression that matches, whatever the case,
+// a whole URL whose scheme matches scheme, itself a pattern, on one of hosts
+// at any port. ZAP reads it as a Java regular expression, and it means the
+// same in Go's syntax.
+func urlPattern(scheme string, hosts ...string) string {
+	quoted := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		quoted = append(quoted, regexp.QuoteMeta(bracketed(h)))
+	}
+	return `(?i)^` + scheme + `://(?:` + strings.Join(quoted, "|") + `)(?::[0-9]+)?(?:[/?#].*)?$`
+}
+
+// bracketed returns host as a URL writes it, an IPv6 address in brackets.
+func bracketed(host string) string {
+	if strings.Contains(host, ":") {
+		return "[" + host + "]"
+	}
+	return host
+}
+
+// literalReplacement returns v as ZAP's replacer must be given it to send v
+// unchanged. The replacer reads \xHH in a replacement as the byte HH, and
+// \\xHH as the text \xHH, so each \x before two hex digits gets a backslash.
+func literalReplacement(v string) string {
+	return hexEscape.ReplaceAllString(v, `\$0`)
+}

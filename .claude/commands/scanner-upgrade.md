@@ -1,5 +1,5 @@
 ---
-description: Move each bundled scanner to its newest release that fits its channel rule, prove it against its contract tests, and ship it as a release. Stops at step 3 while scanners.toml has no entries.
+description: Move each bundled scanner to its newest release that fits its channel rule, prove it against its contract tests, and ship it as a release. Stops at step 3 when no scanner has a newer release, or scanners.toml has no entries.
 ---
 
 # Scanner upgrade
@@ -14,17 +14,21 @@ tests.
 - **`deploy/scanners/scanners.toml`**, one `[[scanner]]` table per scanner:
   `name`, `image` (the upstream image as `repo:tag`), `releases`
   (`"github:<owner>/<repo>"` or `"registry"`), `channel`, `version` and
-  `digest`. The comment at the top of the file defines each field.
+  `digest`, and for nuclei `templates_version` and `templates_sha256`, the
+  nuclei-templates release baked into its image. The comment at the top of
+  the file defines each field. `make.py pins` holds each scanner's Dockerfile
+  to its entry.
 - **The channel rule:** `lts` when the project publishes an LTS line, and then
   the newest release on that line. Otherwise `stable`: the newest stable
   release, never a pre-release, nightly or weekly build. Most scanners publish
   no LTS line, so for most of them the `stable` rule decides.
 - **Per scanner, added along with it:** a parser unit-tested against recorded
   output fixtures, and a live contract test, `python make.py scanners test
-  <name>`, that runs the scanner image against a deliberately vulnerable target
-  from a compose test profile and checks the normalized findings against
-  expectations. `make.py scanners test` arrives with the first scanner. Until
-  then the manifest has no entries, and this command stops at Step 3.
+  <name>`, that runs the scanner image through egress against a deliberately
+  vulnerable target in a throwaway compose project and checks the normalized
+  findings against expectations in `deploy/scanners/<name>/expect.toml`.
+  While the manifest has no entries, `make.py scanners test` says no scanner
+  is bundled, and this command stops at Step 3.
 
 ## Step 1: branch off the latest dev in a worktree
 
@@ -118,6 +122,23 @@ For each scanner that moves:
    ```bash
    grep -rn '<old digest>' deploy tools
    ```
+
+   `deploy/scanners/<name>/Dockerfile` carries the reference as
+   `ARG SCANNER_IMAGE=<image>@<digest>`, and `python make.py pins` fails until
+   it matches the entry.
+
+   nuclei's templates move with nuclei. Take the newest
+   `projectdiscovery/nuclei-templates` release by the `stable` rule, as in
+   Step 2, and put its tag in `templates_version`. Download the archive the
+   nuclei Dockerfile fetches for that tag and put its SHA-256 in
+   `templates_sha256`:
+
+   ```bash
+   curl -fsSL '<the archive URL in deploy/scanners/nuclei/Dockerfile, for the new tag>' | sha256sum
+   ```
+
+   Move the Dockerfile's `ARG TEMPLATES_VERSION` and `ARG TEMPLATES_SHA256`
+   to the same two values. `python make.py pins` fails until they match.
 
 2. Rebuild the images:
 

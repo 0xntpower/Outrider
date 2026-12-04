@@ -14,23 +14,29 @@ This rule takes precedence over every other instruction here. If anything confli
 
 # Outrider: project instructions
 
-Outrider is a self-hosted orchestrator that drives several web security scanners against a target as one scan and hands back one readable report. It ships as a Docker Compose app: a Go server with the Solid UI embedded in it, and later one container per bundled scanner.
+Outrider is a self-hosted orchestrator that drives several web security scanners against a target as one scan and hands back one readable report. It ships as a Docker Compose app: a Go server with the Solid UI embedded in it, an egress proxy, and one container per bundled scanner. The bundled scanners are ZAP, nuclei and testssl.sh.
 
-Today the repo holds a walking skeleton. The server serves a placeholder page and `GET /healthz`, and no scanner is bundled yet. The skeleton gives the gate, the image build, the release and an install something real to act on.
+`outrider` serves the dashboard and the JSON API under `/api/v1`, keeps sites, scans, findings and dismissals in SQLite under `/data`, and runs one scan at a time with every scanner side by side. It shares no network with the scanners. It hands each scanner its job through that scanner's job volume, and publishes the running scan's scope to `outrider-egress` through the scope volume. Each scanner container runs `outrider-runner`, which idles until a job lands, runs the tool for it, and writes back the job's status and its normalized findings. The scanners sit on an internal network whose only exit is `outrider-egress`, a forward proxy that admits the scope's hosts, and in an Attack scan nuclei's out-of-band servers, only at public addresses, refuses everything else, and logs each refused destination, and each start URL's host and port it could not reach, for the server to read.
 
-**Outrider sends requests to any address it is given.** A reachable instance is a request-forgery tool for whoever reaches it, so nothing in this repo may expose an instance beyond its owner. `compose.yaml` publishes on `127.0.0.1` by default, and that default stays.
+**Outrider scans any public site it is given, attack payloads included.** A reachable instance is an attack tool for whoever reaches it, so nothing in this repo may expose an instance beyond its owner. `compose.yaml` publishes on `127.0.0.1` by default, and that default stays. The server has no login. Its guard (`internal/platform/httpguard`) answers only a loopback Host or one `OUTRIDER_HOSTS` lists, and refuses cross-site writes.
 
 ## Repository layout
 
 ```
 make.py                     build CLI bootstrap, the work lives in tools/make/
 tools/make/                 build CLI package, gate target buildtools
-src/server/                 Go module "outrider": cmd/outrider and internal/, laid out per HRA
+src/server/                 Go module "outrider", laid out per HRA: cmd/outrider (the server),
+                            cmd/outrider-egress (the proxy), cmd/outrider-runner (the runner in
+                            each scanner image) and internal/
 src/web/                    Solid app (Vite, strict TypeScript, Tailwind v4), built into
                             src/server/internal/webui/dist/ and embedded by the server
 deploy/build/Dockerfile     the gate container, outrider-build:local
 deploy/outrider/Dockerfile  the Outrider image
-deploy/scanners/            scanners.toml (no entries yet), later one directory per scanner image
+deploy/egress/Dockerfile    the egress image
+deploy/scanners/            scanners.toml, the upstream pin of each scanner, and per scanner a
+                            directory with its image's Dockerfile and its contract tests' expect.toml
+deploy/testtarget/          the deliberately vulnerable site that smoke and the contract tests
+                            scan, never shipped
 compose.yaml                the install
 .env.example                every compose setting with its default
 assets/                     the icon: outrider.svg and outrider-512.png
@@ -53,7 +59,8 @@ python make.py build [target]        # The build steps only
 python make.py pins                  # Check every pin against tools/make/tool-versions.env
 python make.py pin-images [KEY ...]  # Move image digests to what their tags name now
 python make.py images --version <v> [--commit <sha>]  # Build every image into the local daemon, tagged <v> only
-python make.py smoke --version <v>   # Start compose.yaml's set from the <v> images and check its health
+python make.py smoke --version <v>   # Start compose.yaml's set from the <v> images and scan the test target
+python make.py scanners test <name|all> [--version <v>]  # A scanner's contract tests on the <v> images (default: VERSION)
 python make.py release-check         # Check VERSION is above every v* tag and has CHANGELOG.md notes
 python make.py release-notes [--version <v>]  # Print a version's CHANGELOG.md notes (default: VERSION)
 python make.py list                  # List the gate targets
@@ -76,16 +83,17 @@ The targets, in gate order:
 Every command except `clean` re-executes inside `outrider-build:local`, built from `deploy/build/Dockerfile`, on every OS. Host prerequisites are Docker, and Python 3.11 or later for the bootstrap alone. There is no native path and no bypass. `OUTRIDER_IN_CONTAINER=1` is the in-container sentinel, not a setting. `clean` runs on the host because it removes the volumes the container mounts.
 
 - The image carries a hash of the Dockerfile and `tool-versions.env` as a label, and `make.py` rebuilds it when either changes. The first run after a manifest edit takes several minutes. That is a rebuild, not a hang.
-- The repo is bind-mounted at `/workspace`. Only `images`, `smoke` and `pin-images` get the host's Docker socket, through the `docker` flag on their `CommandSpec` in `cli.py`. The socket is root on the host to whoever holds it, and the gate runs third-party npm code, so every other command runs without it. `src/web/.npmrc` sets `ignore-scripts`, so no dependency runs code when it installs.
+- The repo is bind-mounted at `/workspace`. Only `images`, `smoke`, `scanners` and `pin-images` get the host's Docker socket, through the `docker` flag on their `CommandSpec` in `cli.py`. The socket is root on the host to whoever holds it, and the gate runs third-party npm code, so every other command runs without it. `src/web/.npmrc` sets `ignore-scripts`, so no dependency runs code when it installs.
 - The Go module, Go build, golangci-lint and npm caches are named volumes shared by every checkout of one user. `src/web/node_modules` is a volume per checkout, named from a hash of the checkout's path, because `npm ci` empties the tree before it installs and a shared volume would vanish under another worktree's gate. `make.py clean` removes them all.
 - On a Linux host the container runs as the host's uid. Docker Desktop runs it as root.
-- `OUTRIDER_BUILD_CGROUP_PARENT` puts every container `make.py` starts, and the steps of every image it builds, `outrider-build:local` included, under one cgroup, which is how Beast's CI memory cap reaches them. `OUTRIDER_CI_RUN` labels them, and a smoke run's network and volume, so a CI job can remove what a cancelled run left behind. Both are unset outside CI.
+- `OUTRIDER_BUILD_CGROUP_PARENT` puts every container `make.py` starts, and the steps of every image it builds, `outrider-build:local` included, under one cgroup, which is how Beast's CI memory cap reaches them. `OUTRIDER_CI_RUN` labels them, and a test stack's networks and volumes, so a CI job can remove what a cancelled run left behind. Both are unset outside CI.
 
 ### What the gate holds you to
 
 The gate is the same on a workstation and in CI: same container, same pinned tools, same steps. Every step blocks. A failing step does not stop the run, so one run shows every problem. A target whose `go.mod` or `package.json` is missing fails on a single step that names the file.
 
 - `tools/make/tool-versions.env` pins Go, Node, biome, every base image (as `repo:tag@sha256:<index digest>`) and every gate tool the build image installs. The web tools come from `src/web/package-lock.json`. `make.py pins`, the first step of every `check`, fails when a consumer drifts from it: the `go` line in `src/server/go.mod`, each Dockerfile's `ARG <KEY>_IMAGE=` default and literal `FROM` image, and the `@biomejs/biome` version in `src/web/package.json` with the `$schema` URL in `biome.json`. It also fails when the manifest's `GO_IMAGE` tag does not start with `golang:<GO_VERSION>-` or its `NODE_IMAGE` tag with `node:<NODE_VERSION>-`.
+- A scanner's upstream image is pinned in `deploy/scanners/scanners.toml` instead, with nuclei's templates release beside it. `deploy/scanners/<name>/Dockerfile` takes the image as `ARG SCANNER_IMAGE=<image>@<digest>`, and nuclei's the templates as `ARG TEMPLATES_VERSION` and `ARG TEMPLATES_SHA256`. `make.py pins` holds each to the scanner's entry, and fails on an entry with no Dockerfile.
 - `src/server/go.mod` carries only the `go` line, equal to `GO_VERSION`. Go treats a `toolchain` line equal to the `go` line as redundant, so do not add one.
 - Dockerfiles take each base image as `ARG <KEY>_IMAGE=<repo:tag@sha256:...>` and `FROM ${<KEY>_IMAGE}`. A digest moves through `make.py pin-images`, never by hand.
 - The web target's `npm ci` runs only when `package.json` or `package-lock.json` changed since the last successful install into that checkout's volume. A stamp inside `node_modules` hashes both files.
@@ -104,31 +112,41 @@ Every pin has one owner, so no automated pull request fights the drift check.
 | `GO_VERSION`, the Go image and `go.mod` | `/goupgrade` |
 | Base image digests in `tool-versions.env` | `python make.py pin-images` |
 | Gate tools, `NODE_VERSION` with the Node image, `BIOME_VERSION` | a hand edit of `tool-versions.env`, with the fixes it causes in the same commit |
-| Scanner images in `deploy/scanners/scanners.toml` | `/scanner-upgrade` only, so a scanner never moves outside its contract tests |
+| Scanner images and nuclei's templates in `deploy/scanners/scanners.toml` | `/scanner-upgrade` only, so a scanner never moves outside its contract tests |
 | Go modules, npm packages, GitHub Actions | Dependabot, weekly and grouped, into `dev` |
 
 Dependabot never watches Dockerfiles, and it skips `@biomejs/biome`, whose version is `BIOME_VERSION`. Start a toolchain or gate tool bump in `tool-versions.env`, then let `make.py pins` name every consumer that drifted. Don't hunt for them by hand. After a `GO_VERSION` or `NODE_VERSION` bump it names that image's tag: move the tag in every copy of the reference, the manifest and each Dockerfile, keeping the old digest, then run `make.py pin-images GO_IMAGE` or `NODE_IMAGE` to move the digest in all of them.
 
+### Smoke, the contract tests and the test target
+
+`deploy/testtarget/` builds `outrider-testtarget:local`, a small nginx site whose weaknesses `nginx.conf` names one by one: no security headers, a `Server` header with nginx's version, TLS 1.0 and 1.1 with weak ciphers, a served `/.git/config` and a query parameter reflected unescaped. They are fixed, so what each scanner finds in it stays stable. Smoke and the contract tests build it before each run, and it is never shipped.
+
+- `make.py scanners test <name|all>` runs each scanner's contract tests on the images `make.py images` built. In a test stack of egress, the test target and that scanner, it plays the server's part: it writes the scope, submits one Safe and then one Attack job through the runner, and checks each job's rule ids against `deploy/scanners/<name>/expect.toml`. A job passes when it completed and found every rule its level lists, and finding more passes too. The gate, CI and the release never run it. `/scanner-upgrade` runs it for every scanner it moves, and after a change to a scanner's image or adapter, or to egress, run it by hand.
+- `make.py smoke --version <v>` starts the whole of `compose.yaml` from the `<v>` images, with the test target beside it, waits for every service to report healthy and checks that `/healthz` reports `<v>`. Then it adds the test target as a site through the API, runs a Safe scan of it, and passes when the scan and every run in it completed, with a finding from each scanner in `scanners.toml`. It also fails when egress refused any destination, or could not reach a start URL's host and port, during the scan, so a real Safe scan of the test target stays inside its scope, and a scanner that probes outside it shows before a release. The scan took about 13 minutes when measured, and smoke waits up to 25.
+- Both run as a test stack (`tools/make/teststack.py`), which keeps them apart from a live install on the same daemon: a compose project with a random name, no published ports, no restarts, an empty env file in place of `.env`, no pulls, and `down --volumes` at the end whatever happened. Its three networks take three consecutive /24s of `10.236.0.0/16`, chosen at random and chosen again once if they overlap a network the daemon has, since a busy host has few address pools left. Egress admits the test target's subnet through `OUTRIDER_EGRESS_TEST_ALLOW_CIDR`, which only the generated test override sets, and egress logs a warning while it is set.
+
 ## Branches, CI and releases
 
 - `dev` is the default branch. Feature branches merge into `dev`. A pull request from `dev` into `main` is a release.
-- CI (`.github/workflows/ci.yml`) starts on its own only for pull requests from `dev` into `main`, and by hand through `workflow_dispatch`, on the Beast runner (`runs-on: [self-hosted, beast-outrider]`). A pull request runs `python3 make.py check all`, then `release-check`, then `images` and `smoke` at `VERSION`, so an image that does not build or start fails before the merge. A `workflow_dispatch` run stops after `check all`: it may check a branch whose `VERSION` is already released, and building that version on Beast would overwrite the local tag of a release the live install may run. Pull requests into `dev`, Dependabot's included, get no CI run. The local `python make.py check all` is their gate, so run it before anything merges into `dev`.
+- CI (`.github/workflows/ci.yml`) starts on its own only for pull requests from `dev` into `main`, and by hand through `workflow_dispatch`, on the Beast runner (`runs-on: [self-hosted, beast-outrider]`). A pull request runs `python3 make.py check all`, then `release-check`, then `images` and `smoke` at `VERSION`, so an image that does not build, start or complete a scan fails before the merge. A `workflow_dispatch` run stops after `check all`: it may check a branch whose `VERSION` is already released, and building that version on Beast would overwrite the local tag of a release the live install may run. Pull requests into `dev`, Dependabot's included, get no CI run. The local `python make.py check all` is their gate, so run it before anything merges into `dev`.
 - Workflows call `make.py`. Never add hand-copied check steps to one.
 - `VERSION` holds plain SemVer, `X.Y.Z`. A release raises it above the newest `v*` tag, and `CHANGELOG.md` gives it a `## X.Y.Z` section. `make.py release-check` checks both.
-- `.github/workflows/release.yml` runs on every push to `main`. It publishes only when the push is the merge of one pull request from `dev` whose head passed the `gate` check and has this commit's tree, and `release-check` passes. Then it builds every image, runs `make.py smoke`, pushes `<version>` to GHCR, points the registry's `latest` at it, and creates the GitHub Release `v<VERSION>` with `compose.yaml`, `env.example` and the version's `CHANGELOG.md` section as its notes. Its registry steps log in with a docker config under `RUNNER_TEMP`, never one the runner shares.
+- `.github/workflows/release.yml` runs on every push to `main`. It publishes only when the push is the merge of one pull request from `dev` whose head passed the `gate` check and has this commit's tree, and `release-check` passes. Then it builds every image, runs `make.py smoke`, pushes each image's `<version>` to GHCR, points each image's `latest` at it, and creates the GitHub Release `v<VERSION>` with `compose.yaml`, `env.example` and the version's `CHANGELOG.md` section as its notes. Its registry steps log in with a docker config under `RUNNER_TEMP`, never one the runner shares.
 - Merge a release pull request with a merge commit, so `dev`'s released head stays in `main`'s history and the next release's merge has `dev`'s tree.
 - **A release that changes `compose.yaml` says so at the top of its `CHANGELOG.md` section,** with the step to fetch the new file, for example: "Download `compose.yaml` from this release over the one beside your `.env`, then run `docker compose up -d`." Pulling images never brings a compose change to an install.
 - Actions are pinned by commit SHA with the version in a comment, and each workflow takes the least `permissions` it needs.
 
 ## Container and compose conventions
 
-These apply to the `outrider` image now and to every scanner image later.
+These apply to every image `compose.yaml` runs: `outrider`, `outrider-egress` and the scanners.
 
-- Images are `ghcr.io/0xntpower/outrider` and `ghcr.io/0xntpower/outrider-<scanner>`, containers `outrider` and `outrider-<scanner>`, and the compose project `outrider`. Every image in `compose.yaml` uses `${OUTRIDER_VERSION:-latest}`.
-- Every container runs an image this repo builds. An upstream scanner image appears only as a `FROM` pinned by digest, so one release tag names the whole tested set.
-- Dockerfiles are multi-stage, take base images pinned `tag@sha256`, run as a non-root user, and carry the OCI labels title, description, source, version, revision, licenses (`Apache-2.0`) and url. The Go binary is static (CGO off) on a minimal runtime image. amd64 only.
-- Every compose service has `restart: unless-stopped`, the shared `x-logging` anchor, a healthcheck, `cap_drop: [ALL]` with only what its tool needs added back, `no-new-privileges:true`, a read-only root filesystem with tmpfs where the tool allows it, a memory limit with `memswap_limit` set, and a `stop_grace_period` where shutdown matters.
-- Only `outrider` publishes a port, `${OUTRIDER_BIND:-127.0.0.1}:${OUTRIDER_PORT:-8730}`. Scanners sit on an internal network with no published ports. State lives in one bind-mounted directory, `${OUTRIDER_DATA:-./data}`.
+- Images are `ghcr.io/0xntpower/outrider`, `ghcr.io/0xntpower/outrider-egress` and `ghcr.io/0xntpower/outrider-<scanner>` (`zap`, `nuclei`, `testssl`), containers of the same names, and the compose project `outrider`. Every image in `compose.yaml` uses `${OUTRIDER_VERSION:-latest}`.
+- Every container runs an image this repo builds. An upstream scanner image appears only as a `FROM` pinned by digest, with `outrider-runner` copied in from a Go build stage, so one release tag names the whole tested set.
+- Dockerfiles are multi-stage, take base images pinned `tag@sha256`, and carry the OCI labels title, description, source, version, revision, licenses and url. `outrider` and `outrider-egress` are licensed `Apache-2.0`. A scanner image replaces every label its upstream image sets, so each label is ours, takes `created` from `OUTRIDER_BUILD_TIME`, and gives as licenses an SPDX expression of what it ships: `Apache-2.0` for the runner `AND` the upstream's license, as in `Apache-2.0 AND GPL-2.0-only` for testssl.sh, or `Apache-2.0` alone where the upstream is Apache-2.0 too, as ZAP is. The Go binaries are static (CGO off), and `outrider` and `outrider-egress` run on distroless static. amd64 only.
+- Every container runs as uid and gid 65532, so the shared volumes need no permission changes. Every image creates each of its volume mount points owned `65532:65532`, because Docker gives an empty named volume the ownership of the first image that mounts it. A bind mount keeps its host ownership instead, so the host directory behind `OUTRIDER_DATA` must be writable by uid 65532, which the README's install steps set up.
+- Every compose service has `restart: unless-stopped`, the shared `x-logging` anchor, a healthcheck, `cap_drop: [ALL]` with only what its tool needs added back, `no-new-privileges:true`, a read-only root filesystem with tmpfs where the tool allows it, a memory limit with `memswap_limit` set, and a `stop_grace_period` where shutdown matters. A scanner service also has `init: true`, since the runner kills the tool's process group and nothing else reaps the children that outlive it.
+- Only `outrider` publishes a port, `${OUTRIDER_BIND:-127.0.0.1}:${OUTRIDER_PORT:-8730}`, and it is alone on the `default` network. `outrider-egress` and the scanners share `scan`, which is `internal: true`, and egress alone joins `outbound`, its route out. `outrider` shares no network with a scanner or with egress, so a scanner that a hostile site takes over has no path to its API.
+- `outrider` reaches the others through named volumes alone, and the mounts are the access control. Each scanner's `job-<scanner>` is at `/jobs/<scanner>` in `outrider` and `/job` in that scanner, read-write in both. `scope` is at `/scope`, read-write in `outrider` and read-only in egress. `egress-log` is at `/log` in egress and read-only at `/egress-log` in `outrider`. State lives in one bind-mounted directory, `${OUTRIDER_DATA:-./data}` at `/data`, which holds the SQLite database.
 - Every service carries a `net.unraid.docker.icon` label that points at `assets/outrider-512.png` in the repo. Host-specific labels, such as Unraid's WebUI and shell labels, go in that host's override file, never in `compose.yaml`.
 
 ## Claude Code workspace
@@ -165,7 +183,7 @@ The owner's Claude Code setup runs a humanize hook. It rejects a Write, an Edit 
 |---------|-----------|
 | `/goupgrade` | Check for a newer stable Go release and move `GO_VERSION`, the Go image and `go.mod` to it. Go has no LTS line, so "the Go LTS" means the newest stable release. Stops and says so when the repo is current. |
 | `/fix-dependabot-alerts` | Triage and clear the repo's open Dependabot alerts, including one with no patched release in its current major, which needs an upgrade rather than a bump. |
-| `/scanner-upgrade` | Move each bundled scanner to its newest release that fits its channel rule, prove it against its contract tests, and ship the result as a release. Stops at its step 3 while `deploy/scanners/scanners.toml` has no entries. |
+| `/scanner-upgrade` | Move each bundled scanner to its newest release that fits its channel rule, and nuclei's templates with nuclei, prove it against its contract tests, and ship the result as a release. Stops at its step 3 when nothing is newer. |
 
 All three branch off `dev` in a worktree under `.claude/worktrees/`, run `python make.py check all` locally, and open a pull request into `dev`. None commits to `dev` directly. CI runs only on pull requests from `dev` into `main`, so a pull request into `dev` gets no CI run and the local gate is its check.
 
@@ -178,7 +196,7 @@ Several Claude Code sessions on this repo are fine. Give each one its own git wo
 The sessions still share the host's Docker daemon:
 
 - **Run one gate at a time.** Gates on one daemon share its caches and CPU. Start a long gate in the background and keep working.
-- **`make.py images` tags by version alone.** Two worktrees that build the same `VERSION` overwrite one local tag, so a later `smoke` can test the other worktree's build. Smoke stacks run as separate compose projects and do not collide.
+- **`make.py images` tags by version alone.** Two worktrees that build the same `VERSION` overwrite one local tag, so a later `smoke` or `scanners test` can test the other worktree's build. Test stacks run as separate compose projects on networks of their own and do not collide.
 
 ### Auto-mode denials are a judgment to check, not a stop sign
 
@@ -204,8 +222,8 @@ Read the applicable standard before writing or changing code. These are mandator
 
 ### Key rules: architecture (HRA)
 
-- **Subsystem-first packages (1.1):** `internal/<subsystem>/<concept>`, named in product vocabulary (`scan`, `target`), never mechanism-shaped (`handlers/`, `models/`). The package map is HRA Appendix A.
-- **Mechanisms in `internal/platform/` (1.2):** db, config, observability and the like. A mechanism never imports a subsystem, and depguard enforces that.
+- **Subsystem-first packages (1.1):** `internal/<subsystem>/<concept>`, named in product vocabulary (`scan`, `site`), never mechanism-shaped (`handlers/`, `models/`). The package map is HRA Appendix A.
+- **Mechanisms in `internal/platform/` (1.2):** db, logging, httpguard, safego and the like. A mechanism never imports a subsystem, and depguard enforces that.
 - **Thin transport (1.3):** a handler decodes input, calls one domain API and encodes the result. No transactions, state transitions or pipelines in transport.
 - **`cmd/` is composition only (1.4).** Flag and env parsing, construction, wiring, lifecycle. No business decisions.
 - **No `util`, `common`, `helpers`, `shared` or `misc` packages (1.6).** A helper belongs to the concept it serves or to `platform/`.

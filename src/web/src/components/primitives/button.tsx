@@ -4,36 +4,39 @@ import { isStatic, omit } from "solid-js"
 
 import { cn } from "~/lib/utils"
 
-// Outrider edits to the generated part (HRW 2.4): exactly the variants
-// default, secondary, ghost, destructive and outline and the sizes sm,
-// default, icon and icon-sm (HRW 6.1), so link, xs, lg, icon-xs and
-// icon-lg are gone. Focus is the one global outline (HRW 8.1), so the
-// part's own focus ring and outline-none are gone. The transition names
-// its properties (HRW 9.2), radii are on the ladder (HRW 3.4), text
-// sizes are the type steps (HRW 3.5), and secondary's hover is an
-// opacity step, since its color-mix read --secondary as a colour where
-// the tokens hold HSL components (HRW 3.1).
-const buttonVariants = cva(
-  "group/button rounded-lg border border-transparent bg-clip-padding text-data font-medium active:not-aria-[haspopup]:translate-y-px aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20 dark:aria-invalid:border-destructive/50 dark:aria-invalid:ring-destructive/40 [&_svg:not([class*='size-'])]:size-4 inline-flex shrink-0 items-center justify-center whitespace-nowrap transition-colors select-none disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0",
+// Outrider edits to the generated part (HRW 2.4): the variants are the Voltz
+// dashboard's buttons, default (its primary), secondary, ghost and
+// destructive (its danger), so link, outline, xs, lg, icon-xs and icon-lg
+// are gone (HRW 6.1). Every text variant shares one box, px-4 py-2 in the
+// 14px step at the lg radius, so buttons placed side by side line up, sm is
+// the one size modifier, and icon and icon-sm are its 36 and 28 px squares.
+// Under a coarse pointer every size grows to 44 px. A disabled default takes
+// the muted fill and the others dim. Focus is the one global outline (HRW
+// 8.1), so the part's own focus ring and outline-none are gone, there is no
+// press transform (HRW 9.1), the transition names its properties (HRW 9.2),
+// and text sizes are the type steps (HRW 3.5). buttonVariants merges its
+// classes with cn, since a link styled as a button takes them as they come:
+// unmerged, the base's border-transparent and destructive's border share a
+// property, stylesheet order picks transparent, and the edge is lost.
+const variants = cva(
+  "group/button inline-flex shrink-0 items-center justify-center gap-2 rounded-lg border border-transparent bg-clip-padding px-4 py-2 text-prose leading-5 font-medium whitespace-nowrap transition-colors select-none pointer-coarse:min-h-11 pointer-coarse:min-w-11 disabled:pointer-events-none aria-invalid:border-destructive [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
   {
     variants: {
       variant: {
-        default: "bg-primary text-primary-foreground hover:bg-primary/80",
-        outline:
-          "border-border bg-background hover:bg-muted hover:text-foreground aria-expanded:bg-muted aria-expanded:text-foreground dark:border-input dark:bg-input/30 dark:hover:bg-input/50",
+        default:
+          "bg-primary text-primary-foreground hover:bg-primary/90 disabled:bg-muted disabled:text-muted-foreground",
         secondary:
-          "bg-secondary text-secondary-foreground hover:bg-secondary/80 aria-expanded:bg-secondary aria-expanded:text-secondary-foreground",
+          "bg-secondary text-foreground hover:bg-secondary/80 disabled:opacity-50 aria-expanded:bg-secondary/80",
         ghost:
-          "hover:bg-muted hover:text-foreground aria-expanded:bg-muted aria-expanded:text-foreground dark:hover:bg-muted/50",
+          "text-secondary-foreground hover:bg-muted/70 hover:text-foreground disabled:opacity-50 aria-expanded:bg-muted/70",
         destructive:
-          "bg-destructive/10 text-destructive hover:bg-destructive/20 dark:bg-destructive/20 dark:hover:bg-destructive/30",
+          "border-destructive/40 bg-destructive/10 text-destructive hover:bg-destructive/15 disabled:opacity-50",
       },
       size: {
-        default:
-          "h-8 gap-1.5 px-2.5 has-data-[icon=inline-end]:pr-2 has-data-[icon=inline-start]:pl-2",
-        sm: "h-7 gap-1 rounded-md px-2.5 text-mini in-data-[slot=button-group]:rounded-lg has-data-[icon=inline-end]:pr-1.5 has-data-[icon=inline-start]:pl-1.5 [&_svg:not([class*='size-'])]:size-3.5",
-        icon: "size-8",
-        "icon-sm": "size-7 rounded-md in-data-[slot=button-group]:rounded-lg",
+        default: "",
+        sm: "gap-1.5 rounded-md px-2.5 py-1.5 text-data leading-4 [&_svg:not([class*='size-'])]:size-3.5",
+        icon: "size-9 rounded-md p-0",
+        "icon-sm": "size-7 rounded-md p-0",
       },
     },
     defaultVariants: {
@@ -42,6 +45,7 @@ const buttonVariants = cva(
     },
   },
 )
+const buttonVariants = (props?: VariantProps<typeof variants>) => cn(variants(props))
 type ButtonProps<T extends ValidComponent = "button"> = Omit<
   ComponentProps<NoInfer<T>>,
   "as" | "class" | "variant" | "size"

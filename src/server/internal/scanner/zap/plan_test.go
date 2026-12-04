@@ -1,0 +1,443 @@
+package zap_test
+
+import (
+	"encoding/json"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"outrider/internal/scanner/job"
+	"outrider/internal/scanner/zap"
+)
+
+const proxy = "http://outrider-egress:3128"
+
+// testJob is a job of the given level over urls whose deadline is in after
+// from now.
+func testJob(level job.Level, after time.Duration, urls ...string) job.Job {
+	return job.Job{
+		ID:       "7-zap",
+		ScanID:   7,
+		Scanner:  zap.Name,
+		Level:    level,
+		URLs:     urls,
+		Proxy:    proxy,
+		Deadline: time.Now().Add(after),
+		Rate:     job.Rate{RequestsPerSecond: 20, Concurrency: 4},
+	}
+}
+
+// plan is the part of an Automation Framework plan the tests read.
+type plan struct {
+	Env struct {
+		Contexts []struct {
+			Name         string   `json:"name"`
+			URLs         []string `json:"urls"`
+			IncludePaths []string `json:"includePaths"`
+		} `json:"contexts"`
+		Parameters struct {
+			FailOnError       bool `json:"failOnError"`
+			FailOnWarning     bool `json:"failOnWarning"`
+			ContinueOnFailure bool `json:"continueOnFailure"`
+			ProgressToStdout  bool `json:"progressToStdout"`
+			MaxDuration       int  `json:"maxDuration"`
+		} `json:"parameters"`
+	} `json:"env"`
+	Jobs []planJob `json:"jobs"`
+}
+
+type planJob struct {
+	Type             string         `json:"type"`
+	AlwaysRun        bool           `json:"alwaysRun"`
+	Parameters       map[string]any `json:"parameters"`
+	PolicyDefinition struct {
+		Rules []struct {
+			ID        int    `json:"id"`
+			Threshold string `json:"threshold"`
+		} `json:"rules"`
+	} `json:"policyDefinition"`
+	Rules []struct {
+		Description       string `json:"description"`
+		URL               string `json:"url"`
+		MatchType         string `json:"matchType"`
+		MatchString       string `json:"matchString"`
+		MatchRegex        bool   `json:"matchRegex"`
+		ReplacementString string `json:"replacementString"`
+	} `json:"rules"`
+}
+
+// buildPlan returns the plan Plan builds for j, decoded. ZAP reads it as
+// YAML, of which JSON is a part, so it is decoded as JSON.
+func buildPlan(t *testing.T, j job.Job, work string) plan {
+	t.Helper()
+	b, err := zap.Plan(j, work)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	var p plan
+	dec := json.NewDecoder(strings.NewReader(string(b)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&p); err != nil {
+		t.Fatalf("the plan %s is not the JSON the tests read: %v", b, err)
+	}
+	return p
+}
+
+func jobTypes(p plan) []string {
+	types := make([]string, 0, len(p.Jobs))
+	for _, j := range p.Jobs {
+		types = append(types, j.Type)
+	}
+	return types
+}
+
+func jobOf(t *testing.T, p plan, typ string) planJob {
+	t.Helper()
+	for _, j := range p.Jobs {
+		if j.Type == typ {
+			return j
+		}
+	}
+	t.Fatalf("the plan has no %s job: %v", typ, jobTypes(p))
+	return planJob{}
+}
+
+// param returns the job's integer parameter name.
+func param(t *testing.T, j planJob, name string) int {
+	t.Helper()
+	v, ok := j.Parameters[name].(float64)
+	if !ok || v != float64(int(v)) {
+		t.Fatalf("job %s has %s = %v, want an integer", j.Type, name, j.Parameters[name])
+	}
+	return int(v)
+}
+
+// wantEnv checks what every plan holds: one context over the job's URLs, a
+// plan that stops on its first error, the report job last, run even when the
+// plan stops early, writing traditional-json into work, and the spider
+// running as many threads as the job's concurrency.
+func wantEnv(t *testing.T, p plan, urls []string, work string) {
+	t.Helper()
+	if len(p.Env.Contexts) != 1 || !slices.Equal(p.Env.Contexts[0].URLs, urls) {
+		t.Fatalf("contexts = %+v, want one over %q", p.Env.Contexts, urls)
+	}
+	params := p.Env.Parameters
+	if !params.FailOnError || params.FailOnWarning || params.ContinueOnFailure {
+		t.Errorf("parameters = %+v, want the plan to stop on an error and go on past a warning", params)
+	}
+	report := p.Jobs[len(p.Jobs)-1]
+	if report.Type != "report" || !report.AlwaysRun {
+		t.Fatalf("the last job is %+v, want a report job that always runs", report)
+	}
+	for name, want := range map[string]string{"template": "traditional-json", "reportDir": work, "reportFile": "report.json"} {
+		if got := report.Parameters[name]; got != want {
+			t.Errorf("report %s = %v, want %q", name, got, want)
+		}
+	}
+	if got := param(t, jobOf(t, p, "spider"), "threadCount"); got != 4 {
+		t.Errorf("spider threadCount = %d, want the job's concurrency, 4", got)
+	}
+}
+
+func TestPlanSafe(t *testing.T) {
+	urls := []string{"https://site.example/", "https://site.example/login"}
+	work := "/job/work"
+	p := buildPlan(t, testJob(job.Safe, 20*time.Minute, urls...), work)
+	wantEnv(t, p, urls, work)
+	if got, want := jobTypes(p), []string{"spider", "passiveScan-wait", "report"}; !slices.Equal(got, want) {
+		t.Fatalf("jobs = %q, want %q: no replacer without a session, no active scan at Safe", got, want)
+	}
+	// Without a session nothing on stdout is secret, so ZAP reports each
+	// step there, which Progress reads.
+	if !p.Env.Parameters.ProgressToStdout {
+		t.Error("the plan keeps its progress off stdout without a session")
+	}
+	// A form posted with whatever the spider fills in can send mail or
+	// create records, which only an attack scan may.
+	if got := jobOf(t, p, "spider").Parameters["postForm"]; got != false {
+		t.Errorf("spider postForm = %v, want false at Safe", got)
+	}
+	// 20 minutes less 2 held back for ZAP's start and its report leave 17
+	// whole minutes: a quarter for the passive scan and the rest for the
+	// spider.
+	if spider, passive := param(t, jobOf(t, p, "spider"), "maxDuration"), param(t, jobOf(t, p, "passiveScan-wait"), "maxDuration"); spider != 13 || passive != 4 {
+		t.Errorf("spider and passive scan run for %d and %d minutes, want 13 and 4", spider, passive)
+	}
+	if got := p.Env.Parameters.MaxDuration; got != 18*60-1 {
+		t.Errorf("the plan may run %d s, want %d, its 18 minutes less the moment Plan took", got, 18*60-1)
+	}
+}
+
+func TestPlanAttackAddsActiveScan(t *testing.T) {
+	urls := []string{"https://site.example/"}
+	work := "/job/work"
+	p := buildPlan(t, testJob(job.Attack, 40*time.Minute, urls...), work)
+	wantEnv(t, p, urls, work)
+	if got, want := jobTypes(p), []string{"spider", "passiveScan-wait", "activeScan", "report"}; !slices.Equal(got, want) {
+		t.Fatalf("jobs = %q, want %q", got, want)
+	}
+	active := jobOf(t, p, "activeScan")
+	if got := param(t, active, "threadPerHost"); got != 4 {
+		t.Errorf("activeScan threadPerHost = %d, want the job's concurrency, 4", got)
+	}
+	if got := jobOf(t, p, "spider").Parameters["postForm"]; got != true {
+		t.Errorf("spider postForm = %v, want true at Attack", got)
+	}
+	// The DOM XSS rule drives a browser, which the image does not run. Left
+	// on, it spends over two minutes failing to start one.
+	rules := active.PolicyDefinition.Rules
+	if len(rules) != 1 || rules[0].ID != 40026 || rules[0].Threshold != "off" {
+		t.Errorf("activeScan policy rules %+v, want the DOM XSS rule 40026 off alone", rules)
+	}
+	// 37 whole minutes: a quarter for the spider, an eighth for the passive
+	// scan and the rest for the active scan.
+	spider := param(t, jobOf(t, p, "spider"), "maxDuration")
+	passive := param(t, jobOf(t, p, "passiveScan-wait"), "maxDuration")
+	attack := param(t, active, "maxScanDurationInMins")
+	if spider != 9 || passive != 4 || attack != 24 {
+		t.Errorf("spider, passive and active scan run for %d, %d and %d minutes, want 9, 4 and 24", spider, passive, attack)
+	}
+	if got := p.Env.Parameters.MaxDuration; got != 38*60-1 {
+		t.Errorf("the plan may run %d s, want %d", got, 38*60-1)
+	}
+}
+
+// Every job's limit fits inside the job's deadline, with room for ZAP to
+// start and to write its report, however long the deadline.
+func TestPlanDurationsFitTheDeadline(t *testing.T) {
+	for _, level := range []job.Level{job.Safe, job.Attack} {
+		for _, after := range []time.Duration{6 * time.Minute, 20 * time.Minute, 41 * time.Minute, 6 * time.Hour} {
+			p := buildPlan(t, testJob(level, after, "https://site.example/"), "/job/work")
+			minutes := 0
+			for _, j := range p.Jobs {
+				for _, name := range []string{"maxDuration", "maxScanDurationInMins"} {
+					if _, ok := j.Parameters[name]; ok {
+						n := param(t, j, name)
+						if n < 1 {
+							t.Errorf("%v, %v: %s %s = %d, which ZAP reads as no limit", level, after, j.Type, name, n)
+						}
+						minutes += n
+					}
+				}
+			}
+			budget := after - 2*time.Minute
+			if time.Duration(minutes)*time.Minute > budget || time.Duration(p.Env.Parameters.MaxDuration)*time.Second > budget {
+				t.Errorf("%v, %v: jobs of %d minutes in a plan of %d s, want both within %v", level, after, minutes, p.Env.Parameters.MaxDuration, budget)
+			}
+		}
+	}
+}
+
+func TestPlanRefusesADeadlineTooClose(t *testing.T) {
+	for level, after := range map[job.Level]time.Duration{job.Safe: 3 * time.Minute, job.Attack: 4 * time.Minute} {
+		if _, err := zap.Plan(testJob(level, after, "https://site.example/"), "/job/work"); err == nil {
+			t.Errorf("Plan accepted a %v job due in %v", level, after)
+		}
+	}
+	if _, err := zap.Plan(testJob(job.Attack, -time.Minute, "https://site.example/"), "/job/work"); err == nil {
+		t.Error("Plan accepted a job past its deadline")
+	}
+}
+
+// job.ParseStartURL's tests hold every start URL it refuses. The bad host
+// here shows its error gets through.
+func TestPlanRefusesABadJob(t *testing.T) {
+	for name, change := range map[string]func(*job.Job){
+		"no URL":         func(j *job.Job) { j.URLs = nil },
+		"bad start URL":  func(j *job.Job) { j.URLs = []string{"https://site.example/", "https://a_b.example/"} },
+		"no level":       func(j *job.Job) { j.Level = 0 },
+		"no concurrency": func(j *job.Job) { j.Rate.Concurrency = 0 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			j := testJob(job.Safe, 20*time.Minute, "https://site.example/")
+			change(&j)
+			if _, err := zap.Plan(j, "/job/work"); err == nil {
+				t.Fatal("Plan accepted the job")
+			}
+		})
+	}
+}
+
+// ZAP adds each context URL to the context as itself followed by .*, so
+// a URL that ends at its host would take in every host it is a prefix of. The
+// plan gives each URL a path, and drops a port its scheme implies, which ZAP's
+// own URLs never show.
+func TestPlanNormalizesTheContextURLs(t *testing.T) {
+	p := buildPlan(t, testJob(job.Safe, 20*time.Minute,
+		"https://site.example", "https://site.example:443/a?b=1", "http://site.example:80", "https://site.example:8443/x"), "/job/work")
+	want := []string{"https://site.example/", "https://site.example/a?b=1", "http://site.example/", "https://site.example:8443/x"}
+	if got := p.Env.Contexts[0].URLs; !slices.Equal(got, want) {
+		t.Errorf("context URLs = %q, want %q", got, want)
+	}
+}
+
+// The context's include paths are Java regular expressions that ZAP matches
+// against a whole URL. The ones the plan builds are also valid in Go's
+// syntax, which the test checks them with.
+func TestPlanIncludePathsMatchOnlyTheHosts(t *testing.T) {
+	p := buildPlan(t, testJob(job.Safe, 20*time.Minute,
+		"https://a.example/", "https://a.example/login", "https://b.example:8443/", "https://[2001:db8::1]/"), "/job/work")
+	paths := p.Env.Contexts[0].IncludePaths
+	if len(paths) != 3 {
+		t.Fatalf("include paths %q, want one for each of the three hosts", paths)
+	}
+	cases := []struct {
+		host    string
+		path    string
+		match   []string
+		nomatch []string
+	}{
+		{
+			host:  "a.example",
+			path:  paths[0],
+			match: []string{"https://a.example/", "http://a.example/x?y=1", "https://a.example:8443/", "https://a.example", "HTTPS://A.Example/"},
+			nomatch: []string{
+				"https://a.example.evil/", "https://xa.example/", "https://aXexample/", "https://a.example@evil.example/",
+				"https://evil.example/?a.example", "ftp://a.example/", " https://a.example/",
+			},
+		},
+		{
+			host:    "b.example",
+			path:    paths[1],
+			match:   []string{"https://b.example:8443/", "http://b.example/"},
+			nomatch: []string{"https://a.example/", "https://b.example.evil:8443/"},
+		},
+		{
+			host:    "2001:db8::1",
+			path:    paths[2],
+			match:   []string{"https://[2001:db8::1]/", "https://[2001:db8::1]:8443/x"},
+			nomatch: []string{"https://[2001:db8::10]/", "https://2001:db8::1/"},
+		},
+	}
+	for _, c := range cases {
+		re, err := regexp.Compile(c.path)
+		if err != nil {
+			t.Fatalf("the include path %q for %s does not compile: %v", c.path, c.host, err)
+		}
+		for _, u := range c.match {
+			if !re.MatchString(u) {
+				t.Errorf("the include path %q for %s does not match %q", c.path, c.host, u)
+			}
+		}
+		for _, u := range c.nomatch {
+			if re.MatchString(u) {
+				t.Errorf("the include path %q for %s matches %q", c.path, c.host, u)
+			}
+		}
+	}
+}
+
+func TestPlanReplacerOnlyForHTTPS(t *testing.T) {
+	j := testJob(job.Attack, 40*time.Minute, "https://a.example/", "https://b.example:8443/")
+	j.Headers = job.Headers{
+		{Name: "Cookie", Value: "session=s3cr3t; theme=dark"},
+		{Name: "Authorization", Value: "Bearer t0ken"},
+	}
+	p := buildPlan(t, j, "/job/work")
+	if got, want := jobTypes(p), []string{"replacer", "spider", "passiveScan-wait", "activeScan", "report"}; !slices.Equal(got, want) {
+		t.Fatalf("jobs = %q, want %q, the replacer first", got, want)
+	}
+	rules := jobOf(t, p, "replacer").Rules
+	if len(rules) != 2*len(j.Headers) {
+		t.Fatalf("replacer rules %+v, want two for each header", rules)
+	}
+	descriptions := map[string]bool{}
+	for i, r := range rules[:len(j.Headers)] {
+		h := j.Headers[i]
+		if r.MatchType != "req_header" || r.MatchString != h.Name || r.MatchRegex || r.ReplacementString != h.Value {
+			t.Errorf("rule %d = %+v, want the request header %s set to its value", i, r, h.Name)
+		}
+		descriptions[r.Description] = true
+		re, err := regexp.Compile(r.URL)
+		if err != nil {
+			t.Fatalf("rule %d's URL pattern %q does not compile: %v", i, r.URL, err)
+		}
+		for _, u := range []string{"https://a.example/", "https://b.example:8443/x?y=1", "HTTPS://A.EXAMPLE/"} {
+			if !re.MatchString(u) {
+				t.Errorf("rule %d's URL pattern %q does not match %q", i, r.URL, u)
+			}
+		}
+		for _, u := range []string{"http://a.example/", "http://b.example:8443/", "https://c.example/", "https://a.example.evil/"} {
+			if re.MatchString(u) {
+				t.Errorf("rule %d's URL pattern %q matches %q, where the session must not go", i, r.URL, u)
+			}
+		}
+	}
+	// ZAP derives requests from ones it sent before, session included, and
+	// one of its active scan rules sends them again over plain HTTP. So each
+	// header has a second rule that takes it off every plain HTTP request, to
+	// any host.
+	for i, r := range rules[len(j.Headers):] {
+		h := j.Headers[i]
+		if r.MatchType != "req_header" || r.MatchString != h.Name || r.MatchRegex || r.ReplacementString != "" {
+			t.Errorf("rule %d = %+v, want the request header %s removed", len(j.Headers)+i, r, h.Name)
+		}
+		descriptions[r.Description] = true
+		re, err := regexp.Compile(r.URL)
+		if err != nil {
+			t.Fatalf("rule %d's URL pattern %q does not compile: %v", len(j.Headers)+i, r.URL, err)
+		}
+		for _, u := range []string{"http://a.example/", "http://b.example:8443/x", "http://c.example/", "HTTP://A.EXAMPLE/"} {
+			if !re.MatchString(u) {
+				t.Errorf("rule %d's URL pattern %q does not match %q", len(j.Headers)+i, r.URL, u)
+			}
+		}
+		for _, u := range []string{"https://a.example/", "https://b.example:8443/x"} {
+			if re.MatchString(u) {
+				t.Errorf("rule %d's URL pattern %q matches %q, where the session goes", len(j.Headers)+i, r.URL, u)
+			}
+		}
+	}
+	if len(descriptions) != len(rules) {
+		t.Errorf("rules %+v share a description, which the replacer keys its rules by", rules)
+	}
+	// ZAP prints every value it reads from a plan as it reads it, the
+	// replacer's values included, unless the plan keeps its progress off
+	// stdout.
+	if p.Env.Parameters.ProgressToStdout {
+		t.Error("the plan has ZAP print its progress, which would echo the session")
+	}
+}
+
+// javaHexDecode does what ZAP's replacer does to a replacement before it
+// sends it (HexString.compile in the replacer add-on): \xHH becomes the byte
+// HH, and \\xHH becomes \xHH.
+func javaHexDecode(s string) string {
+	re := regexp.MustCompile(`\\?\\x[0-9A-Fa-f]{2}`)
+	return re.ReplaceAllStringFunc(s, func(m string) string {
+		if strings.HasPrefix(m, `\\`) {
+			return m[1:]
+		}
+		n, err := strconv.ParseUint(m[2:], 16, 8)
+		if err != nil {
+			panic(err)
+		}
+		return string(rune(n))
+	})
+}
+
+// The replacer reads \xHH in a replacement as a byte, so a value holding one
+// would be sent changed. The plan escapes each, and ZAP sends the value whole.
+func TestPlanReplacementSurvivesHexDecoding(t *testing.T) {
+	for _, value := range []string{
+		`plain=1`,
+		`a=\x41`,
+		`a=\\x41`,
+		`a=\\\x41`,
+		`\x41\x42`,
+		`a=\x4`,
+		`a=\xZZ`,
+		`ends\`,
+		`a=\X41`,
+	} {
+		j := testJob(job.Safe, 20*time.Minute, "https://site.example/")
+		j.Headers = job.Headers{{Name: "Cookie", Value: value}}
+		rules := jobOf(t, buildPlan(t, j, "/job/work"), "replacer").Rules
+		if got := javaHexDecode(rules[0].ReplacementString); got != value {
+			t.Errorf("value %q reaches ZAP as %q, which it sends as %q", value, rules[0].ReplacementString, got)
+		}
+	}
+}

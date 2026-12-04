@@ -24,8 +24,10 @@ type Rule = {
 
 const matches = (pattern: RegExp) => (line: string) => pattern.test(line)
 
-// rounded-<size> or rounded-<side or corner>-<size>, with a size on the ladder.
-const ladder = /^rounded(?:-(?:t|r|b|l|s|e|tl|tr|br|bl|ss|se|ee|es))?-(?:sm|md|lg|full|none)$/
+// rounded-<size> or rounded-<side or corner>-<size>, with a size on the ladder:
+// chip 4px, md 6px, lg 8px, card 14px and full (HRW 3.4).
+const ladder =
+  /^rounded(?:-(?:t|r|b|l|s|e|tl|tr|br|bl|ss|se|ee|es))?-(?:chip|md|lg|card|full|none)$/
 
 const rules: Rule[] = [
   {

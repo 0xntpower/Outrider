@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Scan report for {{.SiteName}}</title>
+<style>
+:root {
+  --fg: #18181b;
+  --muted: #52525b;
+  --border: #d4d4d8;
+  --ground: #ffffff;
+  --surface: #f4f4f5;
+  --link: #1d4ed8;
+  --notice: #92400e;
+  --critical: #7f1d1d;
+  --high: #b91c1c;
+  --medium: #92400e;
+  --low: #1e40af;
+  --info: #52525b;
+  --sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Consolas, monospace;
+}
+* { box-sizing: border-box }
+html { color-scheme: light }
+body { margin: 0 auto; max-width: 56rem; padding: 2rem 1.25rem 3rem; background: var(--ground); color: var(--fg); font: 15px/1.5 var(--sans) }
+h1 { font-size: 1.75rem; line-height: 1.25; margin: 0 0 1rem; overflow-wrap: anywhere }
+h2 { font-size: 1.2rem; margin: 2.25rem 0 .75rem; padding-bottom: .3rem; border-bottom: 1px solid var(--border) }
+h3 { font-size: 1.05rem; line-height: 1.4; margin: 0 0 .25rem }
+h4 { font-size: .8rem; font-weight: 600; color: var(--muted); margin: .9rem 0 .25rem }
+p { margin: .5rem 0 }
+a { color: var(--link) }
+code, pre, .url { font-family: var(--mono); font-size: .82rem; overflow-wrap: anywhere }
+pre { white-space: pre-wrap; background: var(--surface); border-radius: 4px; padding: .4rem .6rem; margin: .3rem 0 0 }
+.kicker { color: var(--muted); margin: 0 0 .25rem }
+.facts { display: grid; grid-template-columns: max-content 1fr; gap: .3rem 1.5rem; margin: 0 }
+.facts dt { color: var(--muted) }
+.facts dd { margin: 0; min-width: 0 }
+.plain { list-style: none; margin: 0; padding: 0 }
+.notice { border: 2px solid var(--notice); border-radius: 6px; padding: .75rem 1rem; margin: 1.25rem 0; font-weight: 600 }
+table { width: 100%; border-collapse: collapse }
+th, td { text-align: left; vertical-align: top; padding: .45rem .75rem .45rem 0; border-bottom: 1px solid var(--border) }
+thead th { font-size: .8rem; font-weight: 600; color: var(--muted) }
+tbody th { font-weight: 600 }
+.result { white-space: nowrap }
+.unfinished .result { font-weight: 700 }
+.finding { border: 1px solid var(--border); border-radius: 6px; padding: 1rem 1.25rem; margin: 0 0 1rem; break-inside: avoid }
+.sev { display: inline-block; border: 1.5px solid currentColor; border-radius: 4px; padding: 0 .4rem; margin-right: .4rem; font-size: .8rem; font-weight: 700; vertical-align: .1em }
+.critical .sev { color: var(--critical); border-style: double; border-width: 3px }
+.high .sev { color: var(--high) }
+.medium .sev { color: var(--medium) }
+.low .sev { color: var(--low) }
+.info .sev { color: var(--info) }
+.rule { color: var(--muted); font-size: .85rem; margin: 0 }
+.partial { font-weight: 600 }
+.text { white-space: pre-line }
+.locations li { padding: .35rem 0; border-top: 1px solid var(--border); break-inside: avoid }
+@page { margin: 16mm 14mm }
+@media print {
+  body { max-width: none; padding: 0; font-size: 10pt }
+  h2, h3, h4 { break-after: avoid }
+  .notice, tr { break-inside: avoid }
+  a { color: inherit }
+}
+</style>
+</head>
+<body>
+<header>
+<p class="kicker">Outrider scan report</p>
+<h1>{{.SiteName}}</h1>
+{{if eq .Status "queued"}}<p class="notice">This scan had not started when this report was made, so it has no findings yet.</p>
+{{else if eq .Status "running"}}<p class="notice">This scan was still running when this report was made, so its findings are incomplete.</p>
+{{else}}{{with incomplete .Runs}}<p class="notice">{{.}} of {{len $.Runs}} scanners did not complete, so this report may be missing findings.</p>
+{{end}}{{end}}<dl class="facts">
+<dt>Start URLs</dt><dd><ul class="plain">{{range .URLs}}<li class="url">{{.}}</li>{{end}}</ul></dd>
+<dt>Level</dt><dd>{{if eq .Level "safe"}}Safe: crawling, passive checks, the nuclei templates not tagged intrusive, and the TLS setup.{{else if eq .Level "attack"}}Attack: everything in Safe, plus active attack payloads such as injection and XSS.{{else}}{{.Level}}{{end}}</dd>
+<dt>Session</dt><dd>{{if .HasSession}}Yes, the scan ran logged in. The session itself is not in this report.{{else}}No, the scan ran logged out.{{end}}</dd>
+<dt>Status</dt><dd>{{sentence .Status}}</dd>
+<dt>Started</dt><dd>{{when .StartedAt}}</dd>
+<dt>Finished</dt><dd>{{when .FinishedAt}}</dd>
+<dt>Report made</dt><dd>{{when .GeneratedAt}} by Outrider {{.OutriderVersion}}</dd>
+</dl>
+</header>
+<main>
+<section>
+<h2>Scanners</h2>
+<table>
+<thead><tr><th scope="col">Scanner</th><th scope="col">Version</th><th scope="col">Result</th><th scope="col">Details</th></tr></thead>
+<tbody>
+{{range .Runs}}<tr{{if not (done .)}} class="unfinished"{{end}}><th scope="row">{{.Scanner}}</th><td>{{.Version}}</td><td class="result">{{sentence .State}}</td><td>{{.Error}}</td></tr>
+{{end}}</tbody>
+</table>
+</section>
+{{if .CoverageWarning}}<section>
+<h2>Coverage cut short</h2>
+<p class="notice">Outrider kept the scan to the site's own hosts, and refused or could not reach the destinations below, so what they serve was not scanned.</p>
+<table>
+<thead><tr><th scope="col">Host</th><th scope="col">Port</th><th scope="col">Reason</th></tr></thead>
+<tbody>
+{{range .Refusals}}<tr><td class="url">{{.Host}}</td><td>{{.Port}}</td><td>{{.Reason}}</td></tr>
+{{end}}</tbody>
+</table>
+</section>
+{{end}}<section>
+<h2 id="findings">Findings</h2>
+{{with .Findings}}<p>{{len .}} {{if eq (len .) 1}}finding{{else}}findings{{end}}.</p>{{else}}<p>No findings.</p>{{end}}
+{{with .DismissedCount}}<p>{{.}} dismissed {{if eq . 1}}finding is{{else}}findings are{{end}} not listed.</p>
+{{end}}{{range .Findings}}<article class="finding {{.Severity}}">
+<h3><span class="sev">{{sentence .Severity.String}}</span> {{.Title}}</h3>
+<p class="rule">{{.Scanner}} rule {{.RuleID}} on {{.Host}}{{with .CWE}}, CWE-{{.}}{{end}}{{with .Confidence}}, confidence {{.}}{{end}}</p>
+{{if .Partial}}<p class="partial">Partial: the scanner was stopped before it finished, so this finding may be incomplete.</p>
+{{end}}{{with .Description}}<h4>Description</h4>
+<p class="text">{{.}}</p>
+{{end}}{{with .Solution}}<h4>Solution</h4>
+<p class="text">{{.}}</p>
+{{end}}{{with .Locations}}<h4>Locations</h4>
+<ul class="plain locations">
+{{range .}}<li>{{with .Method}}{{.}} {{end}}<span class="url">{{.URL}}</span>{{with .Param}}, parameter <code>{{.}}</code>{{end}}{{with .Evidence}}<pre>{{.}}</pre>{{end}}</li>
+{{end}}</ul>
+{{end}}{{with unlisted .}}<p>{{.}} more {{if eq . 1}}location{{else}}locations{{end}} not listed.</p>
+{{end}}{{with .References}}<h4>References</h4>
+<ul class="plain">
+{{range .}}<li class="url">{{if webAddress .}}<a href="{{.}}" rel="noopener noreferrer">{{.}}</a>{{else}}{{.}}{{end}}</li>
+{{end}}</ul>
+{{end}}</article>
+{{end}}</section>
+</main>
+</body>
+</html>
