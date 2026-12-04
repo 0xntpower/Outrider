@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/textproto"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -269,9 +270,10 @@ func (p *Proxy) admit(ctx context.Context, w http.ResponseWriter, d destination)
 }
 
 // failed answers a request whose connection upstream failed: with a 403 for
-// a refusal found while connecting, else with a 502. A host egress could not
-// connect to goes into the scan's refusal log as unreachable, unless the
-// client went away first, which may have cut the dial short.
+// a refusal found while connecting, else with a 502. A start URL's host and
+// port (Scope.Targets) egress could not connect to goes into the scan's
+// refusal log as unreachable, unless the client went away first, which may
+// have cut the dial short.
 func (p *Proxy) failed(ctx context.Context, w http.ResponseWriter, s Scope, d destination, err error) {
 	if re, ok := errors.AsType[*refusalError](err); ok {
 		p.refuse(ctx, w, &s, d, re.reason, re.err)
@@ -279,7 +281,7 @@ func (p *Proxy) failed(ctx context.Context, w http.ResponseWriter, s Scope, d de
 	}
 	p.Logger.WarnContext(ctx, "upstream failed", "method", d.method, "host", d.host, "port", d.port,
 		"scan_id", s.ScanID, "error", err)
-	if errors.Is(err, errUnreachable) && ctx.Err() == nil {
+	if errors.Is(err, errUnreachable) && ctx.Err() == nil && slices.Contains(s.Targets, d.String()) {
 		p.record(ctx, s.ScanID, d, ReasonUnreachable)
 	}
 	http.Error(w, "egress could not reach "+d.String(), http.StatusBadGateway)

@@ -28,6 +28,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -101,6 +102,16 @@ var offScopeTemplates = []string{
 	"CVE-2023-34362",      // checkip.amazonaws.com, Attack only
 }
 
+// plainHTTPTemplates are the templates that reach the target over plain HTTP,
+// or on port 80, whatever start URL they are given. A scan with a session
+// runs over HTTPS only (its scope leaves port 80 out and refuses plain HTTP),
+// so a session job leaves them out as it does offScopeTemplates, for the
+// same reason. A job without a session runs them.
+var plainHTTPTemplates = []string{
+	"exposed-docker-api",                // http://<target>/version
+	"anonymous-distribution-point-sccm", // <target>:80 when the target's own port has no SCCM share
+}
+
 // severities maps nuclei's severities onto finding's. A template of unknown
 // severity, or none, is information.
 var severities = map[string]finding.Severity{
@@ -133,6 +144,10 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 	if !ok {
 		return nil, fmt.Errorf("the job's level %v is not one nuclei runs", j.Level)
 	}
+	leftOut := offScopeTemplates
+	if len(j.Headers) > 0 {
+		leftOut = slices.Concat(offScopeTemplates, plainHTTPTemplates)
+	}
 	proxyHost, proxyPort, err := j.ProxyAddress()
 	if err != nil {
 		return nil, err
@@ -155,7 +170,7 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 		"-t", templatesDir,
 		"-pt", "http",
 		"-etags", tags,
-		"-eid", strings.Join(offScopeTemplates, ","),
+		"-eid", strings.Join(leftOut, ","),
 		// Every request goes through egress, interactsh's included.
 		"-p", "http://" + net.JoinHostPort(proxyHost, proxyPort),
 		"-pi",

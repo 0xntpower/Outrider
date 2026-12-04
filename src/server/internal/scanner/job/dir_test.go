@@ -344,6 +344,30 @@ func TestReadsRefuseFilesOverTheirCap(t *testing.T) {
 	}
 }
 
+// An entry Clear cannot remove, one the scanner side made so, does not stop
+// it: job.json, which holds the session, goes even when an entry that sorts
+// before it stays, and the error names the entry that stayed.
+func TestClearGoesOnPastAnEntryItCannotRemove(t *testing.T) {
+	dir := t.TempDir()
+	d := job.NewDir(dir)
+	if err := d.Submit(sampleJob()); err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	if _, err := d.Work(); err != nil {
+		t.Fatalf("Work: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a-stuck"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	job.FailRemoving(t, "a-stuck", errors.New("permission denied"))
+
+	err := d.Clear()
+	if err == nil || !strings.Contains(err.Error(), "a-stuck") || !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("Clear = %v, want an error naming a-stuck", err)
+	}
+	assertEntries(t, dir, "a-stuck")
+}
+
 func assertEntries(t *testing.T, dir string, want ...string) {
 	t.Helper()
 	entries, err := os.ReadDir(dir)

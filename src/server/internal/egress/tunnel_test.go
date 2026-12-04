@@ -97,11 +97,17 @@ func TestTunnelAdmittedBeforeTheScopeMovedNeverOpens(t *testing.T) {
 	f.scope(siteScope)
 	f.answer("site.example", "93.184.216.34")
 	dial := f.proxy.Dial
+	// The dial runs on the proxy's connection goroutine, where a test may
+	// report a failure but not stop.
 	f.proxy.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
-		f.scope(egress.Scope{ScanID: 8, Hosts: []string{"other.example"}, Ports: []int{443}})
+		if err := egress.WriteScope(f.scopePath, egress.Scope{ScanID: 8, Hosts: []string{"other.example"}, Ports: []int{443}}); err != nil {
+			t.Errorf("move the scope to scan 8: %v", err)
+		}
 		rec := httptest.NewRecorder()
 		f.proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodConnect, "elsewhere.example:443", nil))
-		wantStatus(t, rec.Code, http.StatusForbidden)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("CONNECT under scan 8's scope = %d, want 403", rec.Code)
+		}
 		return dial(ctx, network, address)
 	}
 

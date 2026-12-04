@@ -23,9 +23,9 @@ import (
 )
 
 // Reasons a destination goes into a scan's refusal log, as logged and stored.
-// Each but ReasonUnreachable is a refusal. ReasonUnreachable is a host egress
-// admitted and could not connect to, which cuts the scan's coverage as a
-// refusal does.
+// Each but ReasonUnreachable is a refusal. ReasonUnreachable is a start URL's
+// host and port (Scope.Targets) egress could not connect to, which cuts the
+// scan's coverage as a refusal does.
 const (
 	ReasonNoScan      = "no scan running"
 	ReasonOutOfScope  = "host out of scope"
@@ -70,6 +70,13 @@ type Scope struct {
 	// HTTPSOnly refuses plain HTTP, so a session scan never sends its
 	// session in the clear.
 	HTTPSOnly bool `json:"https_only"`
+	// Targets are the host and port of each start URL, as net.JoinHostPort
+	// writes them, with the scheme's port where the URL names none. Ports
+	// admits more than these, 80 and 443 on every host, and only a target
+	// egress cannot connect to goes into the scan's refusal log as
+	// unreachable: nothing serving another admitted port cuts the site's
+	// coverage.
+	Targets []string `json:"targets"`
 }
 
 // Admits reports whether egress may connect to host on port for this scope,

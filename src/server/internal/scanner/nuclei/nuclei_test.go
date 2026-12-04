@@ -147,6 +147,34 @@ func TestCommandLeavesOutTemplatesThatReachOutsideTheScope(t *testing.T) {
 	}
 }
 
+// A scan with a session runs over HTTPS only, so its scope leaves port 80 out
+// and refuses plain HTTP. Two templates reach one or the other on whatever
+// target they run, and a session job leaves them out too. A job without a
+// session runs them, since its scope admits 80.
+func TestCommandWithASessionLeavesOutTemplatesThatNeedPlainHTTP(t *testing.T) {
+	plain := []string{"exposed-docker-api", "anonymous-distribution-point-sccm"}
+	for _, withSession := range []bool{true, false} {
+		j := testJob(job.Safe, "https://site.example/")
+		if withSession {
+			j.Headers = job.Headers{{Name: "Cookie", Value: "sid=1"}}
+		}
+		args, _ := command(t, j)
+		excluded := valuesOf(args, "-eid")
+		if len(excluded) != 1 {
+			t.Fatalf("args %q give -eid %q, want one list", args, excluded)
+		}
+		ids := strings.Split(excluded[0], ",")
+		for _, id := range plain {
+			if left := slices.Contains(ids, id); left != withSession {
+				t.Errorf("with a session %v, -eid %q leaves out %s: %v, want %v", withSession, ids, id, left, withSession)
+			}
+		}
+		if !slices.Contains(ids, "CVE-2024-6396") {
+			t.Errorf("with a session %v, the run leaves out %q, not the off-scope templates", withSession, ids)
+		}
+	}
+}
+
 func TestCommandPassesHeadersButOmitsRaw(t *testing.T) {
 	j := testJob(job.Safe, "https://site.example/")
 	j.Headers = job.Headers{
