@@ -41,9 +41,6 @@ EXPECT_FILE = "expect.toml"
 PROJECT_PREFIX = "outrider-contract-"
 TARGET_URL = f"https://{teststack.TESTTARGET}/"
 PROXY = f"http://{teststack.EGRESS}:3128"
-# The uid and gid every Outrider container runs as, so the scope file belongs
-# to the user the server's will.
-CONTAINER_USER = "65532:65532"
 SCOPE_VOLUME = "scope"
 
 _RUNNER = "/outrider-runner"
@@ -288,8 +285,8 @@ def _run_level(
 def _write_scope(stack: teststack.Stack, level: Level, helper: str) -> bool:
     """Write level's scope.json into the stack's scope volume as the server
     would, from a throwaway container of helper running as the user Outrider's
-    containers run as. A rename puts it in place, so egress never reads half
-    of it."""
+    containers run as, so the file belongs to the user the server's would. A
+    rename puts it in place, so egress never reads half of it."""
     argv = [
         "docker",
         "run",
@@ -298,7 +295,7 @@ def _write_scope(stack: teststack.Stack, level: Level, helper: str) -> bool:
         "--network",
         "none",
         "--user",
-        CONTAINER_USER,
+        teststack.CONTAINER_USER,
         *teststack.ci_options(),
         "--volume",
         f"{stack.project}_{SCOPE_VOLUME}:/scope",

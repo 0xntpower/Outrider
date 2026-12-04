@@ -46,6 +46,9 @@ EGRESS = "outrider-egress"
 TESTTARGET = "testtarget"
 TESTTARGET_IMAGE = "outrider-testtarget:local"
 TESTTARGET_DIR = "deploy/testtarget"
+# The uid and gid every Outrider container runs as, and so every throwaway
+# container a test stack starts.
+CONTAINER_USER = "65532:65532"
 
 # How long a stack has to report every service it starts healthy.
 UP_TIMEOUT_S = 180.0

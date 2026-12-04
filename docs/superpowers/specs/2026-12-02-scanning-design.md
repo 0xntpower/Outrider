@@ -276,7 +276,7 @@ server checks no `Host` header, so a page in the owner's browser could DNS-rebin
 
 - The server answers only `Host` values on an allowlist: `127.0.0.1`, `localhost` and `[::1]` on
   any port or none, plus `OUTRIDER_HOSTS`, a new comma-separated setting (Beast's stack sets
-  `beast.tailf3a2aa.ts.net:8730`).
+  `outrider.example.ts.net:8730`).
 - State-changing API requests must be `application/json` and must not be cross-site by Fetch
   Metadata. Beast's owner gate already refuses cross-site requests, and this makes every install
   do the same.

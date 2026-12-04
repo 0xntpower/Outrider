@@ -134,6 +134,15 @@ def test_api_client_posts_json_to_the_server_on_the_default_network(
     assert argv[-1] == f"http://{teststack.SERVER_ADDRESS}/api/v1/sites/1/scans"
 
 
+def test_api_client_runs_unprivileged_and_gives_up_on_a_silent_server() -> None:
+    argv = smoke.api_argv("outrider-smoke-ab12", "nginx:test", "/api/v1/scans/7")
+    # As Outrider's own containers run, never as root.
+    assert argv[argv.index("--user") + 1] == "65532:65532"
+    # busybox wget waits 900 s for a reply of its own, past the run's kill, and
+    # the container would hold the stack's network.
+    assert argv[argv.index("-T") + 1] == "60"
+
+
 def test_api_client_gets_without_a_body(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(container.CI_RUN_VAR, raising=False)
     monkeypatch.delenv(container.CGROUP_PARENT_VAR, raising=False)
@@ -148,6 +157,7 @@ def test_scan_status_parsing() -> None:
     assert scan.id == RUNNING["id"]
     assert scan.status == "running"
     assert scan.error == ""
+    assert scan.refusals == ()
     assert not scan.ended
     assert scan.runs == (
         smoke.ScanRun(scanner="nuclei", state="running", phase="templates 40%", error=""),
@@ -192,6 +202,50 @@ def test_scan_status_parsing() -> None:
 def test_parse_scan_rejects_a_document_that_is_not_a_scan(doc: str) -> None:
     with pytest.raises(ValueError, match="scan"):
         smoke.parse_scan(doc)
+
+
+def test_parse_scan_reads_the_refusals() -> None:
+    refusals = [
+        {"host": "cdn.example", "port": 443, "reason": "host out of scope"},
+        {"host": "testtarget", "port": 80, "reason": "unreachable"},
+    ]
+    scan = smoke.parse_scan(json.dumps({**RUNNING, "refusals": refusals}))
+    assert scan.refusals == (
+        smoke.Refusal(host="cdn.example", port=443, reason="host out of scope"),
+        smoke.Refusal(host="testtarget", port=80, reason="unreachable"),
+    )
+    # A scan as its start answers it is no view, and has none.
+    started = {key: value for key, value in RUNNING.items() if key != "refusals"}
+    assert smoke.parse_scan(json.dumps(started)).refusals == ()
+
+
+@pytest.mark.parametrize(
+    "refusals",
+    [
+        "{}",
+        '[{"host": "cdn.example", "port": 443}]',
+        '[{"host": "cdn.example", "port": "443", "reason": "host out of scope"}]',
+        '[{"host": "", "port": 443, "reason": "host out of scope"}]',
+    ],
+)
+def test_parse_scan_rejects_refusals_it_cannot_read(refusals: str) -> None:
+    doc = json.dumps(RUNNING).replace('"refusals": []', f'"refusals": {refusals}')
+    with pytest.raises(ValueError, match="refus"):
+        smoke.parse_scan(doc)
+
+
+def test_scan_problems_name_each_refusal() -> None:
+    runs = [{"scanner": name, "state": "completed"} for name in SCANNERS]
+    refusals = [
+        {"host": "cdn.example", "port": 443, "reason": "host out of scope"},
+        {"host": "testtarget", "port": 8443, "reason": "port not allowed"},
+    ]
+    doc = {**RUNNING, "status": "completed", "runs": runs, "refusals": refusals}
+    counts: dict[str, int] = dict.fromkeys(SCANNERS, 1)
+    assert smoke.scan_problems(smoke.parse_scan(json.dumps(doc)), counts, SCANNERS) == [
+        "coverage cut short: cdn.example port 443, host out of scope",
+        "coverage cut short: testtarget port 8443, port not allowed",
+    ]
 
 
 def test_parse_id_reads_the_id_of_what_the_api_created() -> None:
