@@ -439,19 +439,37 @@ function byHost(refused: Refusal[]): HostRefusals[] {
   return groups
 }
 
+/** The reason egress gives a start URL's host and port it could not connect
+ *  to, where every other reason is a refusal. */
+const unreachable = "unreachable"
+
+/** What the coverage warning says happened to refused, a scan's refused and
+ *  unreachable destinations, and the step that fixes it: a start URL for a
+ *  host the owner did not name, a site that answers for one that could not
+ *  be reached. */
+function coverageText(refused: Refusal[]): string {
+  const down = refused.some((r) => r.reason === unreachable)
+  const out = refused.some((r) => r.reason !== unreachable)
+  if (down && out) {
+    return "Outrider refused or could not reach these destinations, so what they serve was not scanned. Add a start URL on a host to scan it, and check that an unreachable host is up."
+  }
+  if (down) {
+    return "Outrider could not reach these destinations, so what they serve was not scanned. Check that the site is up and reachable from Outrider, then scan again."
+  }
+  return "Outrider refused these destinations, so what they serve was not scanned. To scan another host, add a start URL on it."
+}
+
 /** The destinations egress refused or could not reach, grouped by host, so
  *  the owner sees what the site depends on that the scan could not reach. A
- *  host egress could not connect to has the reason unreachable. */
+ *  start URL's host and port egress could not connect to has the reason
+ *  unreachable. */
 function Refusals(props: { refusals: Refusal[] }) {
   const groups = createMemo(() => byHost(props.refusals))
   return (
     <Section title="Destinations not reached">
       <Alert variant="warn">
         <AlertTitle>Coverage cut short</AlertTitle>
-        <AlertDescription>
-          Outrider refused or could not reach these destinations, so what they serve was not
-          scanned. To scan another host, add a start URL on it.
-        </AlertDescription>
+        <AlertDescription>{coverageText(props.refusals)}</AlertDescription>
       </Alert>
       {/* A sheet under the heading, a ruled row per host at every width. */}
       <div class="border-t">

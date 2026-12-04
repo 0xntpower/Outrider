@@ -348,24 +348,35 @@ test("the site page says what its latest completed scan may have missed", async 
       { scanner: "zap", state: "timed_out" },
     ],
   }
+  // The scan's own page is read late, so the notice waits for it.
+  let answerView: () => void = () => undefined
   openSite({
     "GET /api/v1/sites/1/scans": json([partly]),
-    "GET /api/v1/scans/8": json({
-      ...partly,
-      refusals: [{ host: "example.com", port: 80, reason: "unreachable" }],
-      coverage_warning: true,
-    }),
+    "GET /api/v1/scans/8": () =>
+      new Promise<Response>((resolve) => {
+        answerView = () =>
+          resolve(
+            Response.json({
+              ...partly,
+              refusals: [{ host: "example.com", port: 443, reason: "unreachable" }],
+              coverage_warning: true,
+            }),
+          )
+      }),
   })
   const section = await screen.findByRole("region", { name: "Findings" })
   expect(await within(section).findByText("No findings in this scan.")).toBeInTheDocument()
+  // An alert is read out when it appears and again when its text changes,
+  // so it appears once, with all of its text.
+  expect(within(section).queryByText("Findings may be missing")).not.toBeInTheDocument()
+  answerView()
   const notice = (await within(section).findByText("Findings may be missing")).closest<HTMLElement>(
     "[role=alert]",
   )
   if (notice === null) throw new Error("the notice is not an alert")
-  await waitFor(() =>
-    expect(notice).toHaveTextContent(
-      "In this scan, testssl failed and zap timed out. Outrider also refused or could not reach some destinations, so coverage was cut short. Open the scan to see why.",
-    ),
+  // One or two plain sentences: what happened, then where to look.
+  expect(notice).toHaveTextContent(
+    "In this scan, testssl failed, zap timed out, and Outrider refused or could not reach some destinations. Open the scan to see why.",
   )
   expect(within(notice).getByRole("link", { name: "Open the scan" })).toHaveAttribute(
     "href",
@@ -382,11 +393,29 @@ test("the site page says when its latest completed scan's coverage cannot be rea
   expect(failed.closest("[role=alert]")).toHaveTextContent("no such scan")
 })
 
-test("a site with no completed scan says where its findings will show", async () => {
+test("a site whose scan is still running says its findings show when it completes", async () => {
   openSite({ "GET /api/v1/sites/1/scans": json([running]) })
   const section = await screen.findByRole("region", { name: "Findings" })
   const empty = within(section).getByText(
-    "No completed scan yet. Start a scan to see its findings here.",
+    "No completed scan yet. Its findings show here when the current scan completes.",
   )
   expect(empty.closest('[data-slot="card"]')).toBeNull()
+})
+
+test("a site whose scans all ended without completing says how to get findings", async () => {
+  openSite({ "GET /api/v1/sites/1/scans": json([{ ...running, status: "failed" }]) })
+  const section = await screen.findByRole("region", { name: "Findings" })
+  expect(
+    within(section).getByText("No completed scan yet. Start a scan to see its findings here."),
+  ).toBeInTheDocument()
+})
+
+// The scans' own empty state says how to start one, and nothing says it a
+// second time below.
+test("a site with no scans says to start one once", async () => {
+  openSite({ "GET /api/v1/sites/1/scans": json([]) })
+  expect(
+    await screen.findByText("No scans of this site yet. Start a scan to check it."),
+  ).toBeInTheDocument()
+  expect(screen.queryByRole("region", { name: "Findings" })).not.toBeInTheDocument()
 })
