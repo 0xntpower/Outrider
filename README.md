@@ -4,15 +4,15 @@
 
 # Outrider
 
-Outrider is a self-hosted website security scanning orchestrator. It runs several popular web security scanners as one scan, uses each for what it does best, and gives you one report that is easy to read. It ships as a Docker Compose app for x86-64 (amd64) Docker hosts, Unraid included. There is no arm64 image yet.
+Outrider is a self-hosted website security scanner. It runs ZAP, nuclei and testssl.sh against a site you name as one scan, merges what they find into one list, and exports the scan as a single HTML report. It ships as a Docker Compose app for x86-64 (amd64) Docker hosts, Unraid included. There is no arm64 image yet.
 
 ## Status
 
-Outrider is early. The server, its image and the release pipeline work, and the dashboard is a placeholder page. Nothing scans yet.
+Outrider is early, and it is built for one owner: there is no login, no user accounts and no scheduled scans. Before a release is published, the release pipeline runs a Safe scan of a small, deliberately vulnerable test site and checks that it completes with findings from every scanner.
 
 ## Keep it private
 
-Outrider sends requests to any address it is given. Anyone who can reach its dashboard can use it to send requests from inside your network: to your router, your other services, or anything else the host can reach. Never expose it to the internet or to people you do not trust.
+Outrider scans any public site it is given, attack payloads included. Anyone who can reach its dashboard can use it to scan or attack any site on the internet from your IP address. Never expose it to the internet or to people you do not trust.
 
 `compose.yaml` publishes the dashboard on `127.0.0.1` only, through `OUTRIDER_BIND`. Leave that default alone. To use Outrider from another machine, open an SSH tunnel to the Docker host instead of changing the bind address:
 
@@ -22,9 +22,13 @@ ssh -L 8730:127.0.0.1:8730 user@docker-host
 
 Then open http://127.0.0.1:8730 on the machine you ran it from.
 
+The dashboard answers only requests addressed to `127.0.0.1`, `localhost` or `[::1]`, on any port, or to a name listed in `OUTRIDER_HOSTS`. Any other name gets a 403, so a web page cannot reach the dashboard through a DNS name it points at your machine. It also refuses a change that the browser marks as coming from another site. If you reach Outrider through a private reverse proxy such as Tailscale Serve, add the name your browser uses to `OUTRIDER_HOSTS`, with its port, for example `docker-host.your-tailnet.ts.net:8730`. A browser leaves ports 443 and 80 out of the name it sends, so for a proxy on those ports, list the name without a port.
+
 ## Install with Docker Compose
 
-You need an x86-64 (amd64) host with Docker and the Compose plugin. Make a directory for Outrider and download `compose.yaml` into it:
+You need an x86-64 (amd64) host with Docker and the Compose plugin. The containers' memory limits add up to about 7 GB, 4 GB of it ZAP's and 2 GB nuclei's.
+
+Make a directory for Outrider and download `compose.yaml` into it:
 
 ```sh
 mkdir outrider && cd outrider
@@ -39,10 +43,11 @@ curl -fsSL -o .env https://github.com/0xntpower/Outrider/releases/latest/downloa
 
 | Variable | Default | What it sets |
 |----------|---------|--------------|
-| `OUTRIDER_VERSION` | `latest` | The image tag: a release version such as `0.1.0`, or `latest` |
+| `OUTRIDER_VERSION` | `latest` | The image tag: a release version such as `0.2.0`, or `latest` |
 | `OUTRIDER_BIND` | `127.0.0.1` | The host address the dashboard is published on |
 | `OUTRIDER_PORT` | `8730` | The host port the dashboard is published on |
-| `OUTRIDER_DATA` | `./data` | The host directory Outrider keeps its state in |
+| `OUTRIDER_HOSTS` | empty | Other names the dashboard answers to, comma-separated, each `host` or `host:port` (see [Keep it private](#keep-it-private)) |
+| `OUTRIDER_DATA` | `./data` | The host directory Outrider keeps its database in |
 
 Outrider runs as uid 65532, so create the data directory with that owner. If you changed `OUTRIDER_DATA`, use that path instead of `data`:
 
@@ -81,6 +86,58 @@ Outrider runs on Unraid through the Compose Manager plugin.
 6. Click **Compose Up**. Turn on **Auto Start** if Outrider should start with the array.
 
 The dashboard listens on the server's own `127.0.0.1:8730`. Reach it with the SSH tunnel from [Keep it private](#keep-it-private), using your server's name or address, for example `ssh -L 8730:127.0.0.1:8730 root@tower`. SSH has to be turned on under Settings > Management Access.
+
+## Using Outrider
+
+### Add a site
+
+On the Sites page, choose **Add site**. A site is a name and up to 20 start URLs, one per line, each `http://` or `https://`. Write an internationalized domain name in its `xn--` form.
+
+The hosts of the start URLs are the site's scope. A scan reaches those exact hosts and nothing else, on ports 80 and 443 and any port a start URL names. A subdomain is a host of its own: a site whose only start URL is on `example.com` never reaches `www.example.com`.
+
+### Start a scan
+
+On the site's page, choose **Start a scan**, pick a level, add a session if the scan needs one, and start it. Outrider runs one scan at a time, and a scan started while another runs waits in a queue. ZAP, nuclei and testssl.sh run side by side, and the scan's page shows each one's progress. **Cancel scan** stops them. nuclei and testssl.sh keep what they found so far, marked partial, and ZAP keeps nothing.
+
+ZAP and nuclei each send at most 20 requests a second, 4 at a time, so the site sees about 40 a second from the two. testssl.sh sends few. On the small test site the release pipeline scans, a Safe scan takes about 13 minutes. A site with more pages or more start URLs takes longer. Each scanner has a time limit that grows with the number of start URLs, and one that runs out ends timed out.
+
+If Outrider restarts during a scan, that scan fails with "Outrider restarted mid-scan". A queued scan stays queued, unless it has a session (see [Sessions](#sessions)).
+
+### Safe and Attack
+
+| Scanner | Safe | Attack |
+|---------|------|--------|
+| ZAP | Crawls from the start URLs with its spider and runs its passive checks on what it finds | Adds ZAP's active scan, which sends attack payloads, injection and XSS among them, to what the spider found |
+| nuclei | Runs its HTTP templates, except the intrusive, dos and fuzz ones, with no out-of-band checks | Adds the intrusive templates and the out-of-band checks. The dos and fuzz templates never run |
+| testssl.sh | Tests the TLS setup of each HTTPS host and port | The same as Safe |
+
+Safe is the default, and it sends no attack payloads. Attack submits the site's forms with attack payloads, so it can send email and create records such as accounts or orders. The form asks you to confirm that the site's owner agreed to the attack scan, and the server refuses one without that confirmation.
+
+nuclei's out-of-band checks need a server the site can call back to, so an Attack scan may also reach ProjectDiscovery's public interaction servers, under `oast.pro`, `oast.live`, `oast.site`, `oast.online`, `oast.fun` and `oast.me`. Those servers see the callbacks the site makes.
+
+### Sessions
+
+To scan pages behind a login, paste headers from your logged-in browser into **Session**, one `Name: value` per line, such as a `Cookie` or an `Authorization` header. ZAP and nuclei send them with every request, and testssl.sh does not use them. A session holds up to 10 headers, no name twice, and no `#` in a value, which nuclei would cut off.
+
+A scan with a session runs over HTTPS only. Every start URL of the site must be `https`, and the scan never connects on port 80, so the session never crosses the network in clear text. The database records only that the scan had a session. Outrider holds the headers in memory until it hands the scanners their jobs, and each scanner deletes its copy when its job ends. A queued scan with a session fails if Outrider restarts before the scan starts, because the session is gone. Start it again.
+
+### Scope and refused destinations
+
+The scanners sit on a Docker network with no route out. Their only way out is `outrider-egress`, a proxy that admits a connection only to the running scan's hosts and ports, and only when every address the host resolves to is public. It always refuses private, loopback, link-local and shared (CGNAT, which Tailscale uses) addresses, so neither a DNS record nor a redirect can send a scan into your network.
+
+When a site redirects to a host you did not name, or a scanner follows a link to one, egress refuses those requests. The scan's page then warns that coverage was cut short and lists the refused destinations, grouped by host, and the export lists them too. To scan such a host, add a start URL on it to the site and scan again.
+
+### Findings, dismissals, new and fixed
+
+A scan's findings are one list sorted by severity: critical, high, medium, low and info. A rule that fires on many URLs of one host is one finding with all of its locations, up to 100 listed and the full count shown. Each scanner reports its own findings, so two scanners that find the same issue give two findings. A site's page shows the findings of its latest completed scan.
+
+Open a finding to see its details, and choose **Dismiss** to mark it a false positive, with a reason if you want one. A dismissal holds in every scan of the site, later ones included. Dismissed findings move under the **Dismissed** filter, and **Restore** brings one back.
+
+A scan is compared with the site's latest earlier completed scan that matches it on level, on whether it had a session, and on hosts. The **New** filter lists the findings that earlier scan did not have, and **Fixed since the earlier scan** lists the ones it had that are gone. When a scanner did not complete in one of the two scans, its findings are marked **Unknown** instead of new, and it adds nothing to the fixed list. With no such earlier scan, the page says there is nothing to compare with yet.
+
+### Export
+
+**Export report** on a scan's page downloads the scan as one HTML file. It states which scanners ran, at which level, and which did not complete, ahead of the findings. It leaves out the dismissed findings and says how many there were, and it says whether the scan had a session without holding it. The file loads nothing and runs no script, so it reads the same opened from disk. To make a PDF, print it from the browser.
 
 ## Updating
 

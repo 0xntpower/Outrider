@@ -199,7 +199,7 @@ progress, and how to turn its output into normalized findings.
 | Scanner | Safe | Attack | Through egress | Session |
 |---------|------|--------|----------------|---------|
 | ZAP (Automation Framework, `zap.sh -cmd -autorun <plan>`) | Spider, wait for passive scan, report | Adds the active scan | Upstream proxy chain | A replacer rule per header |
-| nuclei | HTTP templates without the intrusive, dos and fuzz tags, out-of-band off, update checks off | HTTP templates without dos, out-of-band on | `-proxy` | `-H` per header |
+| nuclei | HTTP templates without the intrusive, dos and fuzz tags, out-of-band off, update checks off | HTTP templates without the dos and fuzz tags, out-of-band on | `-proxy` | `-H` per header |
 | testssl.sh | Full run against each host's TLS port | Same | `--proxy` | Not needed |
 
 - nuclei's templates are baked into the image at a pinned nuclei-templates release, never fetched
