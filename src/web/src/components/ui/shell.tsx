@@ -1,8 +1,9 @@
 import { Globe, Menu } from "@lucide/solid"
 import { useLocation } from "@solidjs/router"
-import { useQuery } from "@tanstack/solid-query"
+import { useQuery, useQueryClient } from "@tanstack/solid-query"
 import {
   createEffect,
+  createMemo,
   createSignal,
   For,
   Match,
@@ -14,7 +15,7 @@ import {
 import { apiFetch } from "~/api/client"
 import { getScan, scanKey } from "~/api/scans"
 import { listSites, sitesKey } from "~/api/sites"
-import { isHealth } from "~/api/types"
+import { isHealth, type Site } from "~/api/types"
 import { Button as PrimitiveButton } from "~/components/primitives/button"
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "~/components/primitives/sheet"
 import { Skeleton } from "~/components/primitives/skeleton"
@@ -183,7 +184,18 @@ function Rail(props: { theme: Theme; onTheme: (theme: Theme) => void; onNavigate
 /** The saved sites under Sites, in the server's order, the one the page is
  *  about marked current: the page itself, or "true" on a page under it. */
 function SiteList(props: { current: CurrentSite | undefined; onNavigate: () => void }) {
+  const queryClient = useQueryClient()
   const sites = useQuery(() => ({ queryKey: sitesKey, queryFn: listSites }))
+  // The list as the query's cache holds it, read when the query's data last
+  // landed (dataUpdatedAt, a plain field of its state), not through
+  // sites.data. solid-query's data turns pending while the list is read
+  // again, and a pending reader holds every transition it takes part in: a
+  // navigation, which moves the current entry, and a save or delete, whose
+  // own read of the list runs inside it. The rail is on every page, so it
+  // must never hold one.
+  const list = createMemo(() =>
+    sites.dataUpdatedAt === 0 ? undefined : queryClient.getQueryData<Site[]>(sitesKey),
+  )
   const currentOf = (id: number) => {
     if (props.current?.id !== id) return undefined
     return props.current.ownPage ? "page" : "true"
@@ -210,12 +222,12 @@ function SiteList(props: { current: CurrentSite | undefined; onNavigate: () => v
         </div>
       </Match>
       {/* A failed background refetch keeps the sites the query holds. */}
-      <Match when={(sites.isSuccess || sites.isRefetchError) && sites.data.length === 0}>
+      <Match when={list()?.length === 0}>
         <p class="py-2 pr-3 pl-10 text-data text-muted-foreground">No sites saved.</p>
       </Match>
-      <Match when={sites.isSuccess || sites.isRefetchError}>
+      <Match when={list()}>
         <ul class="flex flex-col gap-0.5">
-          <For each={sites.data} keyed={(site) => site.id}>
+          <For each={list()} keyed={(site) => site.id}>
             {(site) => (
               <li class="flex">
                 <a

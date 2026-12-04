@@ -96,10 +96,9 @@ function SiteForm(props: { site?: Site }) {
     onSuccess: (saved: Site) => {
       queryClient.setQueryData(siteKey(saved.id), saved)
       navigate(`/sites/${saved.id}`)
-      // Not awaited. solid-query runs a mutation as a Solid action, which
-      // holds the navigation above until onSuccess settles, and the rail
-      // keeps the sites list active, so awaiting would hold the saved site's
-      // page on the list's refetch.
+      // Not awaited. The mutation runs as a Solid action, and the navigation
+      // above lands when the action ends, so awaiting the list's read would
+      // hold the saved site's page until the list answers.
       void queryClient.invalidateQueries({ queryKey: sitesKey, exact: true })
     },
   }))
