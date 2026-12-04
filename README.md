@@ -111,7 +111,7 @@ If Outrider restarts during a scan, that scan fails with "Outrider restarted mid
 | nuclei | Runs its HTTP templates, except the intrusive, dos and fuzz ones, with no out-of-band checks | Adds the intrusive templates and the out-of-band checks. The dos and fuzz templates never run, nor do the few that always reach a port or host outside the scan, which egress would refuse |
 | testssl.sh | Tests the TLS setup of each HTTPS host and port | The same as Safe |
 
-Safe is the default, and it sends no attack payloads. Attack submits the site's forms with attack payloads, so it can send email and create records such as accounts or orders. The form asks you to confirm that the site's owner agreed to the attack scan, and the server refuses one without that confirmation.
+Safe is the default. It runs ZAP's spider and passive checks, the nuclei templates that nuclei-templates does not tag intrusive, dos or fuzz, and testssl.sh. Those tags are upstream's, so Safe is only as gentle as they are: a template that sends an exploit without the intrusive tag runs at Safe. Attack submits the site's forms with attack payloads, so it can send email and create records such as accounts or orders. The form asks you to confirm that the site's owner agreed to the attack scan, and the server refuses one without that confirmation.
 
 nuclei's out-of-band checks need a server the site can call back to, so an Attack scan may also reach ProjectDiscovery's public interaction servers, under `oast.pro`, `oast.live`, `oast.site`, `oast.online`, `oast.fun` and `oast.me`. Those servers see the callbacks the site makes.
 
@@ -125,7 +125,7 @@ A scan with a session runs over HTTPS only. Every start URL of the site must be 
 
 The scanners sit on a Docker network with no route out. Their only way out is `outrider-egress`, a proxy that admits a connection only to the running scan's hosts and ports, or in an Attack scan to nuclei's out-of-band servers, and only when every address the host resolves to is public. It always refuses private, loopback, link-local and shared (CGNAT, which Tailscale uses) addresses, so neither a DNS record nor a redirect can send a scan into your network.
 
-When a site redirects to a host you did not name, or a scanner follows a link to one, egress refuses those requests. The scan's page then warns that coverage was cut short and lists the refused destinations, grouped by host, and the export lists them too. To scan such a host, add a start URL on it to the site and scan again. A host of the site's that egress cannot connect to is listed the same way, as unreachable, so a site that is down never reads as clean.
+When a site redirects to a host you did not name, or a scanner follows a link to one, egress refuses those requests. The scan's page then warns that coverage was cut short and lists the refused destinations, grouped by host, and the export lists them too. To scan such a host, add a start URL on it to the site and scan again. A start URL's host and port that egress cannot connect to is listed the same way, as unreachable, so a site that is down never reads as clean.
 
 ### Findings, dismissals, new and fixed
 

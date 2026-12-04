@@ -20,8 +20,9 @@ never do more to a site than the owner chose for that scan.
 - Sites: the owner saves a site as a name plus one or more start URLs. The hosts of those URLs
   are the site's scope.
 - Scans, started by hand only, at one of two levels:
-  - **Safe** (the default): crawl and passive checks, known CVEs and exposed files from
-    non-intrusive templates, and the TLS configuration. Safe on anyone's production site.
+  - **Safe** (the default): ZAP's crawl and passive checks, the nuclei templates upstream does
+    not tag intrusive, dos or fuzz (known CVEs and exposed files among them), and the TLS
+    configuration. The tags are upstream's, so Safe is only as gentle as they are.
   - **Attack**: everything in Safe, plus active attack payloads (injection, XSS and the like).
     Submits forms with payloads, so it can send junk mail and create junk records. Chosen per
     scan, never the default.
@@ -178,8 +179,8 @@ For each new connection it:
 4. Connects to the address it checked, never re-resolving, so a second DNS answer cannot swap in
    a private address.
 5. Logs the decision (allowed or refused, host, port, reason) as a JSON log line, and appends each
-   refused destination to the scan's file on `outrider-egress-log`. An admitted host it cannot
-   connect to goes into the same file with the reason `unreachable`, so a site that is down cuts
+   refused destination to the scan's file on `outrider-egress-log`. A start URL's host and port it
+   cannot connect to goes into the same file with the reason `unreachable`, so a site that is down cuts
    the scan's coverage short instead of reading as clean.
 
 In attack scans only, the scope also admits the public servers nuclei's out-of-band checks use
@@ -207,7 +208,8 @@ progress, and how to turn its output into normalized findings.
 - Both levels also leave out, by id with nuclei's `-eid`, the few templates that reach a port or
   host outside the scan's scope on whatever target they run (`offScopeTemplates` in the nuclei
   adapter). Egress would refuse those requests, and the refusals would cut every scan's coverage
-  short.
+  short. A session scan also leaves out the two that need plain HTTP or port 80
+  (`plainHTTPTemplates`), which its HTTPS-only scope refuses.
 - nuclei's templates are baked into the image at a pinned nuclei-templates release, never fetched
   at run time. `scanners.toml` grows a field for that second pin, and `/scanner-upgrade` moves it
   together with nuclei.
