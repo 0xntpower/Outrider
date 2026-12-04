@@ -123,7 +123,7 @@ A scan with a session runs over HTTPS only. Every start URL of the site must be 
 
 ### Scope and refused destinations
 
-The scanners sit on a Docker network with no route out. Their only way out is `outrider-egress`, a proxy that admits a connection only to the running scan's hosts and ports, and only when every address the host resolves to is public. It always refuses private, loopback, link-local and shared (CGNAT, which Tailscale uses) addresses, so neither a DNS record nor a redirect can send a scan into your network.
+The scanners sit on a Docker network with no route out. Their only way out is `outrider-egress`, a proxy that admits a connection only to the running scan's hosts and ports, or in an Attack scan to nuclei's out-of-band servers, and only when every address the host resolves to is public. It always refuses private, loopback, link-local and shared (CGNAT, which Tailscale uses) addresses, so neither a DNS record nor a redirect can send a scan into your network.
 
 When a site redirects to a host you did not name, or a scanner follows a link to one, egress refuses those requests. The scan's page then warns that coverage was cut short and lists the refused destinations, grouped by host, and the export lists them too. To scan such a host, add a start URL on it to the site and scan again.
 
@@ -152,14 +152,15 @@ Pulling brings new images, never a new `compose.yaml`, so update in this order, 
 
    Your `.env` stays as it is.
 3. If `.env` pins `OUTRIDER_VERSION` to a release, set the new version there.
-4. Pull the new images and recreate the containers:
+4. Check that the data directory is owned by uid 65532, and if it is not, run `sudo chown 65532:65532 data`, with your `OUTRIDER_DATA` path in place of `data`. 0.2.0 is the first release that keeps its database there, so an install from before it may have a directory Outrider cannot write to, and then `outrider` exits at start and restarts in a loop.
+5. Pull the new images and recreate the containers:
 
    ```sh
    docker compose pull
    docker compose up -d
    ```
 
-On Unraid, read the notes first as well. When a release changes `compose.yaml`, paste the new file under **Edit Stack** > **Compose File**. Then click **Update Stack**, which pulls the images and recreates the containers whose image changed.
+On Unraid, read the notes first as well. When a release changes `compose.yaml`, paste the new file under **Edit Stack** > **Compose File**. Check the data directory's owner as in step 4, with `chown 65532:65532 /mnt/user/appdata/outrider/data` from the Unraid terminal if it needs changing. Then click **Update Stack**, which pulls the images and recreates the containers whose image changed.
 
 ## Developing
 

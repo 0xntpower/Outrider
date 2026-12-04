@@ -274,8 +274,8 @@ The setup's final review deferred one security gap to the first feature that mak
 server checks no `Host` header, so a page in the owner's browser could DNS-rebind a name to
 `127.0.0.1:8730` and drive the API. This design fixes it before scans exist:
 
-- The server answers only `Host` values on an allowlist: `127.0.0.1`, `localhost` and `[::1]` with
-  the configured port, plus `OUTRIDER_HOSTS`, a new comma-separated setting (Beast's stack sets
+- The server answers only `Host` values on an allowlist: `127.0.0.1`, `localhost` and `[::1]` on
+  any port or none, plus `OUTRIDER_HOSTS`, a new comma-separated setting (Beast's stack sets
   `beast.tailf3a2aa.ts.net:8730`).
 - State-changing API requests must be `application/json` and must not be cross-site by Fetch
   Metadata. Beast's owner gate already refuses cross-site requests, and this makes every install

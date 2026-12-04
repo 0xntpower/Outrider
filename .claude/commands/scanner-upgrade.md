@@ -1,5 +1,5 @@
 ---
-description: Move each bundled scanner to its newest release that fits its channel rule, prove it against its contract tests, and ship it as a release. Stops at step 3 while scanners.toml has no entries.
+description: Move each bundled scanner to its newest release that fits its channel rule, prove it against its contract tests, and ship it as a release. Stops at step 3 when no scanner has a newer release, or scanners.toml has no entries.
 ---
 
 # Scanner upgrade
