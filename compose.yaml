@@ -19,8 +19,19 @@ services:
     restart: unless-stopped
     ports:
       - "${OUTRIDER_BIND:-127.0.0.1}:${OUTRIDER_PORT:-8730}:8730"
+    # The server reaches the scanners and egress through these volumes alone,
+    # and shares no network with them. It writes each scanner's jobs and the
+    # running scan's scope, and reads what egress refused.
     volumes:
       - "${OUTRIDER_DATA:-./data}:/data"
+      - "job-nuclei:/jobs/nuclei"
+      - "job-testssl:/jobs/testssl"
+      - "job-zap:/jobs/zap"
+      - "scope:/scope"
+      - "egress-log:/egress-log:ro"
+    environment:
+      # The host names the dashboard answers to besides loopback.
+      OUTRIDER_HOSTS: ${OUTRIDER_HOSTS:-}
     read_only: true
     tmpfs:
       - /tmp
@@ -41,3 +52,178 @@ services:
     logging: *logging
     labels:
       net.unraid.docker.icon: https://raw.githubusercontent.com/0xntpower/Outrider/main/assets/outrider-512.png
+
+  # The forward proxy that is the scanners' only way out. It admits only the
+  # current scan's hosts, and in an Attack scan nuclei's out-of-band servers,
+  # and refuses every address that is not public.
+  outrider-egress:
+    image: ghcr.io/0xntpower/outrider-egress:${OUTRIDER_VERSION:-latest}
+    container_name: outrider-egress
+    restart: unless-stopped
+    networks:
+      - scan
+      - outbound
+    volumes:
+      - "scope:/scope:ro"
+      - "egress-log:/log"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    mem_limit: 128m
+    memswap_limit: -1
+    # Above egress's 15 s drain, so a stop never cuts a request short.
+    stop_grace_period: 20s
+    healthcheck:
+      test: ["CMD", "/outrider-egress", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *logging
+    labels:
+      net.unraid.docker.icon: https://raw.githubusercontent.com/0xntpower/Outrider/main/assets/outrider-512.png
+
+  # nuclei, which runs the HTTP templates baked into its image against the
+  # URLs a scan names. The runner idles until the server drops a job into its
+  # job volume, and nuclei reaches the site only through egress.
+  outrider-nuclei:
+    image: ghcr.io/0xntpower/outrider-nuclei:${OUTRIDER_VERSION:-latest}
+    container_name: outrider-nuclei
+    restart: unless-stopped
+    networks:
+      - scan
+    volumes:
+      - "job-nuclei:/job"
+    read_only: true
+    # HOME, where nuclei writes its flag config and cache on every start.
+    tmpfs:
+      - /tmp
+    # The runner kills the tool's process group, and nothing else reaps the
+    # children that outlive their parents.
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    # A run through the test target peaked near 800 MiB at either level,
+    # nearly all of it the templates nuclei holds in memory.
+    mem_limit: 2g
+    memswap_limit: -1
+    # Above the runner's 30 s grace for the tool plus its 2 min findings
+    # read, so a stop still writes the job's findings.
+    stop_grace_period: 3m
+    healthcheck:
+      test: ["CMD", "/outrider-runner", "healthcheck"]
+      interval: 30s
+      # Above the runner's 20 s bound on the tool's check.
+      timeout: 30s
+      retries: 3
+      start_period: 30s
+    logging: *logging
+    labels:
+      net.unraid.docker.icon: https://raw.githubusercontent.com/0xntpower/Outrider/main/assets/outrider-512.png
+
+  # testssl.sh, which tests the TLS setup of each HTTPS host a scan names.
+  # The runner idles until the server drops a job into its job volume, and
+  # reaches the site only through egress.
+  outrider-testssl:
+    image: ghcr.io/0xntpower/outrider-testssl:${OUTRIDER_VERSION:-latest}
+    container_name: outrider-testssl
+    restart: unless-stopped
+    networks:
+      - scan
+    volumes:
+      - "job-testssl:/job"
+    read_only: true
+    # testssl.sh keeps its temporary files here.
+    tmpfs:
+      - /tmp
+    # The runner kills the tool's process group, and nothing else reaps the
+    # children that outlive their parents.
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    # A run through the test target peaked under 40 MiB.
+    mem_limit: 256m
+    memswap_limit: -1
+    # Above the runner's 30 s grace for the tool plus its 2 min findings
+    # read, so a stop still writes the job's findings.
+    stop_grace_period: 3m
+    healthcheck:
+      test: ["CMD", "/outrider-runner", "healthcheck"]
+      interval: 30s
+      # Above the runner's 20 s bound on the tool's check.
+      timeout: 30s
+      retries: 3
+      start_period: 30s
+    logging: *logging
+    labels:
+      net.unraid.docker.icon: https://raw.githubusercontent.com/0xntpower/Outrider/main/assets/outrider-512.png
+
+  # ZAP, which crawls the URLs a scan names and checks what it finds, and in
+  # an attack scan attacks them too. The runner idles until the server drops a
+  # job into its job volume, and ZAP reaches the site only through egress.
+  outrider-zap:
+    image: ghcr.io/0xntpower/outrider-zap:${OUTRIDER_VERSION:-latest}
+    container_name: outrider-zap
+    restart: unless-stopped
+    networks:
+      - scan
+    volumes:
+      - "job-zap:/job"
+    read_only: true
+    # The JVM's temporary files. ZAP's own home is made for each job in the
+    # job's work directory, which goes with the job.
+    tmpfs:
+      - /tmp
+    # The runner kills the tool's process group, and nothing else reaps the
+    # children that outlive their parents.
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    # Attack runs through the test target, six pages, peaked near 1 GiB under
+    # a 2g and a 4g limit alike. The image gives the JVM's heap half the
+    # limit, so this leaves ZAP 2 GiB of heap for sites with many more pages,
+    # and a ZAP that runs out of it exits rather than carries on.
+    mem_limit: 4g
+    memswap_limit: -1
+    # Above the runner's 30 s grace for the tool plus its 2 min findings
+    # read, so a stop still writes the job's findings.
+    stop_grace_period: 3m
+    healthcheck:
+      test: ["CMD", "/outrider-runner", "healthcheck"]
+      interval: 30s
+      # Above the runner's 20 s bound on the tool's check.
+      timeout: 30s
+      retries: 3
+      start_period: 30s
+    logging: *logging
+    labels:
+      net.unraid.docker.icon: https://raw.githubusercontent.com/0xntpower/Outrider/main/assets/outrider-512.png
+
+networks:
+  # The scanners and egress. No route out: a scanner reaches a site only
+  # through egress.
+  scan:
+    internal: true
+  # Egress's route out, which no other service joins.
+  outbound: {}
+
+volumes:
+  # The current scan's scope, which the server writes and egress reads.
+  scope: {}
+  # The destinations egress refused, one file per scan, which the server
+  # reads.
+  egress-log: {}
+  # nuclei's job directory, which the server writes jobs into.
+  job-nuclei: {}
+  # testssl.sh's job directory, which the server writes jobs into.
+  job-testssl: {}
+  # ZAP's job directory, which the server writes jobs into.
+  job-zap: {}

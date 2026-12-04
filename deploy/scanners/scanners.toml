@@ -15,4 +15,54 @@
 #   version   The pinned upstream version.
 #   digest    The pinned image's index digest, sha256:<hex>.
 #
-# No scanner is bundled yet.
+# And optionally, for nuclei alone, which bakes its templates into the image:
+#
+#   templates_version  The nuclei-templates release baked in. It moves with
+#                      nuclei.
+#   templates_sha256   The SHA-256 of that release's archive, which the image
+#                      build checks before it unpacks it.
+#
+# deploy/scanners/<name>/Dockerfile takes the image as
+# ARG SCANNER_IMAGE=<image>@<digest>, and nuclei's the templates as
+# ARG TEMPLATES_VERSION and ARG TEMPLATES_SHA256. `make.py pins` holds each to
+# its entry here. `make.py scanners test <name>` runs the scanner's contract
+# tests, against deploy/scanners/<name>/expect.toml.
+
+# nuclei's images are on Docker Hub, tagged by release. The templates are the
+# newest nuclei-templates release when nuclei moves, and templates_sha256 is
+# the SHA-256 of GitHub's source archive of that tag, which matches the
+# checksums file the release publishes.
+[[scanner]]
+name = "nuclei"
+image = "projectdiscovery/nuclei:v3.11.1"
+releases = "github:projectdiscovery/nuclei"
+channel = "stable"
+version = "3.11.1"
+digest = "sha256:582d5546902e67052097cb2d07296c642d50a1afc5e44623cb038845df9a32eb"
+templates_version = "v10.5.3"
+templates_sha256 = "6a4b0670b52c5186391ed41bbe26de5f14a682aa7dc37aa9bec6e896accf2be5"
+
+# testssl.sh tags its images by release line alone. 3.2, the stable line, is
+# rebuilt from its branch, which takes bug fixes between releases, so the
+# digest pins one build of the line, the one that reports this version. GHCR
+# is the project's registry. Its Docker Hub copy retires at the end of 2026.
+[[scanner]]
+name = "testssl"
+image = "ghcr.io/testssl/testssl.sh:3.2"
+releases = "github:testssl/testssl.sh"
+channel = "stable"
+version = "3.2.5"
+digest = "sha256:3016ddbe55c426d25a68364be6a19f7cb91cde335cb7b094df70ec67d6214ce4"
+
+# ZAP publishes each stable release as ghcr.io/zaproxy/zaproxy:<version>, the
+# same index as zaproxy/zap-stable:<version> on Docker Hub, which rate-limits
+# anonymous pulls. Its weekly builds are pre-releases on GitHub and never the
+# channel. The image carries the add-ons of its release, so neither the build
+# nor a scan fetches one.
+[[scanner]]
+name = "zap"
+image = "ghcr.io/zaproxy/zaproxy:2.17.1"
+releases = "github:zaproxy/zaproxy"
+channel = "stable"
+version = "2.17.1"
+digest = "sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c"

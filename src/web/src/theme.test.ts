@@ -1,6 +1,7 @@
+import { flush } from "solid-js"
 import { expect, test, vi } from "vitest"
 import { stubColorScheme } from "./test/media"
-import { applyTheme, followSystemTheme, readTheme, setTheme } from "./theme"
+import { applyTheme, createThemeChoice, followSystemTheme, readTheme, setTheme } from "./theme"
 
 function stubLocalStorageThrowing() {
   const refuse = () => {
@@ -68,4 +69,15 @@ test("the page follows a change of colour scheme only while the choice is system
   scheme.setDark(false)
   scheme.setDark(true)
   expect(isDark()).toBe(false)
+})
+
+test("a theme choice starts on the stored choice, and choosing stores, applies and shows it", () => {
+  localStorage.setItem("outrider.theme", "light")
+  const [theme, choose] = createThemeChoice()
+  expect(theme()).toBe("light")
+  choose("dark")
+  flush()
+  expect(theme()).toBe("dark")
+  expect(localStorage.getItem("outrider.theme")).toBe("dark")
+  expect(isDark()).toBe(true)
 })

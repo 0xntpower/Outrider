@@ -79,7 +79,7 @@ def test_exec_in_container_hands_the_socket_only_to_a_docker_command(
 
 
 def test_only_the_daemon_commands_get_the_socket() -> None:
-    assert frozenset({"images", "smoke", "pin-images"}) == cli.DOCKER_COMMANDS
+    assert frozenset({"images", "smoke", "scanners", "pin-images"}) == cli.DOCKER_COMMANDS
 
 
 def test_daemon_args_mount_the_socket_and_add_its_group() -> None:
