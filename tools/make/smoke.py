@@ -3,12 +3,15 @@ built, with the test target beside it, prove it healthy at the version they
 were built as, and run a Safe scan of the test target through it.
 
 The scan goes through the API, as the owner's would, and must complete with
-every scanner's run completed and at least one finding from each scanner
-deploy/scanners/scanners.toml bundles. That passes only when the whole
-scanning path works: the server's worker and job volumes, each scanner's
-runner and tool, and egress with the scan's scope. The API client is busybox
-wget in a throwaway container of NGINX_IMAGE on the stack's default network,
-the one network the server is on.
+every scanner's run completed, at least one finding from each scanner
+deploy/scanners/scanners.toml bundles, and no destination egress refused or
+could not reach. That passes only when the whole scanning path works: the
+server's worker and job volumes, each scanner's runner and tool, and egress
+with the scan's scope. It also keeps the coverage warning meaningful: a
+scanner that always probes outside the scope would put the warning on every
+real scan. The API client is busybox wget in a throwaway container of
+NGINX_IMAGE on the stack's default network, the one network the server is
+on.
 
 It runs as a test stack (teststack), which keeps it apart from a live install
 on the same daemon, and keeps its data in a named volume of its own instead of
@@ -54,6 +57,10 @@ _ACTIVE = frozenset({"queued", "running"})
 _COMPLETED = "completed"
 # The log lines shown of the server and of each scanner when the scan fails.
 _LOG_TAIL = 50
+# How long the API client waits for the server to send anything, in seconds.
+# busybox wget's own wait is 900 s, past the run's kill at
+# teststack.DOCKER_TIMEOUT_S, and its container would hold the stack's network.
+_API_READ_TIMEOUT_S = 60
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,14 +75,26 @@ class ScanRun:
 
 
 @dataclass(frozen=True, slots=True)
+class Refusal:
+    """One destination egress refused or could not reach during a scan, as the
+    API answers it."""
+
+    host: str
+    port: int
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class Scan:
     """A scan as GET /api/v1/scans/{id} answers it, as far as smoke reads it.
-    error is empty where the server leaves it out."""
+    error is empty where the server leaves it out, and refusals where the
+    answer is the scan alone, as its start's is."""
 
     id: int
     status: str
     error: str
     runs: tuple[ScanRun, ...]
+    refusals: tuple[Refusal, ...]
 
     @property
     def ended(self) -> bool:
@@ -124,18 +143,29 @@ def parse_scan(body: str) -> Scan:
     Raises:
         ValueError: body is not a scan with an id, a status and a list of
             runs, each with a scanner and a state, and with text where it has
-            an error or a phase. The message quotes the scan or the run.
+            an error or a phase, or its refusals are not a list of refusals,
+            each with a host, a port and a reason. The message quotes the
+            scan, the run or the refusal.
     """
     doc = _decode(body, "the scan")
     scan_id, status, runs = doc.get("id"), doc.get("status"), doc.get("runs")
-    error = doc.get("error", "")
+    error, refusals = doc.get("error", ""), doc.get("refusals", [])
     if not _is_id(scan_id) or not _is_text(status) or not isinstance(error, str):
         msg = f"the scan has no id and status: {body.strip()}"
         raise ValueError(msg)
     if not _is_list(runs):
         msg = f"the scan has no list of runs: {body.strip()}"
         raise ValueError(msg)
-    return Scan(id=scan_id, status=status, error=error, runs=tuple(_run(item) for item in runs))
+    if not _is_list(refusals):
+        msg = f"the scan's refusals are not a list: {body.strip()}"
+        raise ValueError(msg)
+    return Scan(
+        id=scan_id,
+        status=status,
+        error=error,
+        runs=tuple(_run(item) for item in runs),
+        refusals=tuple(_refusal(item) for item in refusals),
+    )
 
 
 def _run(item: object) -> ScanRun:
@@ -149,6 +179,16 @@ def _run(item: object) -> ScanRun:
         msg = f"the scan has a run without a scanner and a state in text: {json.dumps(item)}"
         raise ValueError(msg)
     return ScanRun(scanner=scanner, state=state, phase=phase, error=error)
+
+
+def _refusal(item: object) -> Refusal:
+    """One refusal of the scan's refusals, as parse_scan reads it."""
+    fields = item if _is_object(item) else {}
+    host, port, reason = fields.get("host"), fields.get("port"), fields.get("reason")
+    if not (_is_text(host) and _is_id(port) and _is_text(reason)):
+        msg = f"the scan has a refusal without a host, a port and a reason: {json.dumps(item)}"
+        raise ValueError(msg)
+    return Refusal(host=host, port=port, reason=reason)
 
 
 def count_findings(body: str) -> dict[str, int]:
@@ -176,8 +216,11 @@ def count_findings(body: str) -> dict[str, int]:
 
 def scan_problems(scan: Scan, counts: Mapping[str, int], expected: Sequence[str]) -> list[str]:
     """How an ended scan falls short: a status other than completed, each run
-    other than completed, each with its error, and each scanner of expected
-    that counts gives no finding. Empty when it passed."""
+    other than completed, each with its error, each scanner of expected that
+    counts gives no finding, and each destination egress refused or could not
+    reach. The test target is in scope, so a refusal is a scanner probing
+    outside the scope, which would cut every real scan's coverage short. Empty
+    when it passed."""
     problems: list[str] = []
     if scan.status != _COMPLETED:
         problems.append(f"the scan ended {scan.status}{_because(scan.error)}")
@@ -187,6 +230,9 @@ def scan_problems(scan: Scan, counts: Mapping[str, int], expected: Sequence[str]
         if run.state != _COMPLETED
     )
     problems.extend(f"no finding from {name}" for name in expected if not counts.get(name))
+    problems.extend(
+        f"coverage cut short: {r.host} port {r.port}, {r.reason}" for r in scan.refusals
+    )
     return problems
 
 
@@ -195,9 +241,11 @@ def api_argv(project: str, helper: str, path: str, body: str | None = None) -> l
     stack and prints the answer's body: a POST of body, a JSON document, or a
     GET when body is None. Its client is busybox wget in a throwaway container
     of helper on the stack's default network, the one network the server is
-    on, and it fails on an answer that is not a success. The Host it sends is
-    the one the override lets the server answer, and it sends no
-    Sec-Fetch-Site, which the server's guard admits."""
+    on, run as Outrider's own containers run, never as root. It fails on an
+    answer that is not a success, and on a server that sends nothing for
+    _API_READ_TIMEOUT_S. The Host it sends is the one the override lets the
+    server answer, and it sends no Sec-Fetch-Site, which the server's guard
+    admits."""
     post = (
         [] if body is None else ["--header", "Content-Type: application/json", "--post-data", body]
     )
@@ -207,11 +255,15 @@ def api_argv(project: str, helper: str, path: str, body: str | None = None) -> l
         "--rm",
         "--network",
         f"{project}_default",
+        "--user",
+        teststack.CONTAINER_USER,
         *teststack.ci_options(),
         "--entrypoint",
         "wget",
         helper,
         "-q",
+        "-T",
+        str(_API_READ_TIMEOUT_S),
         "-O",
         "-",
         *post,
@@ -358,6 +410,8 @@ def _judge(stack: teststack.Stack, helper: str, scan: Scan, expected: Sequence[s
     except ValueError as exc:
         return [f"its findings cannot be read: {exc}"]
     output.detail("findings: " + ", ".join(f"{name} {counts.get(name, 0)}" for name in expected))
+    # Any is a problem, which names each.
+    output.detail(f"refused or unreachable destinations: {len(scan.refusals)}")
     return scan_problems(scan, counts, expected)
 
 
