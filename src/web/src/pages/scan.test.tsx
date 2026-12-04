@@ -398,6 +398,36 @@ test("a scan that has ended cannot be cancelled", async () => {
   expect(screen.queryByRole("button", { name: "Cancel scan" })).not.toBeInTheDocument()
 })
 
+// What fixes each kind: a start URL for a host the owner did not name, a
+// site that answers for one that could not be reached.
+test.each([
+  {
+    kind: "refused",
+    reasons: ["host out of scope"],
+    text: "Outrider refused these destinations, so what they serve was not scanned. To scan another host, add a start URL on it.",
+  },
+  {
+    kind: "unreachable",
+    reasons: ["unreachable"],
+    text: "Outrider could not reach these destinations, so what they serve was not scanned. Check that the site is up and reachable from Outrider, then scan again.",
+  },
+  {
+    kind: "both",
+    reasons: ["host out of scope", "unreachable"],
+    text: "Outrider refused or could not reach these destinations, so what they serve was not scanned. Add a start URL on a host to scan it, and check that an unreachable host is up.",
+  },
+])("the coverage warning names the next step when destinations were $kind", async (c) => {
+  openScan({
+    "GET /api/v1/scans/9": json({
+      ...completed,
+      refusals: c.reasons.map((reason, i) => ({ host: `h${i}.example.com`, port: 443, reason })),
+      coverage_warning: true,
+    }),
+  })
+  expect(await screen.findByText("Coverage cut short")).toBeInTheDocument()
+  expect(screen.getByText(c.text)).toBeInTheDocument()
+})
+
 // A host egress could not connect to is listed with the refusals, as
 // unreachable, and the copy does not call it refused.
 test("the coverage warning and the destinations not reached show, grouped by host", async () => {
@@ -416,7 +446,7 @@ test("the coverage warning and the destinations not reached show, grouped by hos
   expect(await screen.findByText("Coverage cut short")).toBeInTheDocument()
   expect(
     screen.getByText(
-      "Outrider refused or could not reach these destinations, so what they serve was not scanned. To scan another host, add a start URL on it.",
+      "Outrider refused or could not reach these destinations, so what they serve was not scanned. Add a start URL on a host to scan it, and check that an unreachable host is up.",
     ),
   ).toBeInTheDocument()
   expect(

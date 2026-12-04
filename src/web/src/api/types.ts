@@ -62,8 +62,9 @@ export interface Scan {
   runs: Run[]
 }
 
-/** A destination egress refused during a scan: once per host, port and
- *  reason. */
+/** A destination egress refused or could not reach during a scan: once per
+ *  host, port and reason. A start URL's host and port egress could not
+ *  connect to has the reason unreachable. */
 export interface Refusal {
   host: string
   port: number

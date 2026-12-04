@@ -206,7 +206,8 @@ function SiteScans(props: { siteId: number }) {
           </Match>
         </Switch>
       </Section>
-      <Show when={scans.isSuccess || scans.isRefetchError}>
+      {/* With no scans, the scans' own empty state says how to start one. */}
+      <Show when={(scans.isSuccess || scans.isRefetchError) && scans.data.length > 0}>
         <SiteFindings scans={scans.data} />
       </Show>
     </>
@@ -215,15 +216,21 @@ function SiteScans(props: { siteId: number }) {
 
 /** The findings of the latest completed scan in scans, the site's scans
  *  newest first, under what that scan may have missed, or where they will
- *  show while no scan has completed. */
+ *  show while no scan has completed: when the scan under way completes, or
+ *  after the owner starts one. */
 function SiteFindings(props: { scans: Scan[] }) {
   const latest = () => props.scans.find((scan) => scan.status === "completed")
+  const underWay = () => props.scans.some((scan) => !scanEnded(scan.status))
   return (
     <Show
       when={latest()}
       fallback={
         <Section title="Findings">
-          <EmptyState>No completed scan yet. Start a scan to see its findings here.</EmptyState>
+          <EmptyState>
+            {underWay()
+              ? "No completed scan yet. Its findings show here when the current scan completes."
+              : "No completed scan yet. Start a scan to see its findings here."}
+          </EmptyState>
         </Section>
       }
     >
@@ -249,33 +256,33 @@ const notCompleted: Record<Exclude<RunState, "completed">, string> = {
  *  the whole site when a scanner failed or timed out, or when egress refused
  *  or could not reach a destination: each run that did not complete, from
  *  scan, and whether coverage was cut short, from the scan's own view, read
- *  once since the scan has ended. Nothing when it missed nothing. */
+ *  once since the scan has ended. Nothing when it missed nothing.
+ *
+ *  The notice is an alert, which a screen reader reads when it appears and
+ *  again when its text changes, so it waits for the view and appears once
+ *  with all of its text. A view that cannot be read leaves the runs alone. */
 function ScanGaps(props: { scan: Scan }) {
   const view = useQuery(() => ({
     queryKey: scanKey(props.scan.id),
     queryFn: ({ queryKey }) => getScan(queryKey[1]),
   }))
-  const incomplete = () =>
-    props.scan.runs.flatMap((run) =>
-      run.state === "completed" ? [] : [`${run.scanner} ${notCompleted[run.state]}`],
-    )
   const cutShort = () => (view.isSuccess || view.isRefetchError) && view.data.coverage_warning
+  const missed = () => [
+    ...props.scan.runs.flatMap((run) =>
+      run.state === "completed" ? [] : [`${run.scanner} ${notCompleted[run.state]}`],
+    ),
+    ...(cutShort() ? ["Outrider refused or could not reach some destinations"] : []),
+  ]
   return (
     <>
       <Show when={view.isLoadingError}>
         <LoadError variant="warn" title="Coverage of this scan could not be loaded" query={view} />
       </Show>
-      <Show when={incomplete().length > 0 || cutShort()}>
+      <Show when={!view.isPending && missed().length > 0}>
         <Alert variant="warn">
           <AlertTitle>Findings may be missing</AlertTitle>
           <AlertDescription>
-            <Show when={incomplete().length > 0}>
-              {`In this scan, ${new Intl.ListFormat("en", { type: "conjunction" }).format(incomplete())}. `}
-            </Show>
-            <Show when={cutShort()}>
-              {incomplete().length > 0 ? "Outrider also refused" : "In this scan, Outrider refused"}{" "}
-              or could not reach some destinations, so coverage was cut short.{" "}
-            </Show>
+            {`In this scan, ${new Intl.ListFormat("en", { type: "conjunction" }).format(missed())}. `}
             <TextLink href={`/scans/${props.scan.id}`}>Open the scan</TextLink> to see why.
           </AlertDescription>
         </Alert>
