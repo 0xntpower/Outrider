@@ -64,6 +64,17 @@ function cached(client: QueryClient): string {
   ])
 }
 
+// Safe is described by what it runs, not by a promise: nuclei's tags are
+// upstream's, and a template that sends an exploit without the intrusive tag
+// runs at Safe.
+test("the Safe level says what it runs", async () => {
+  openNewScan({})
+  const safe = await screen.findByRole("radio", { name: "Safe" })
+  expect(safe).toHaveAccessibleDescription(
+    "Crawling, passive checks, the nuclei templates not tagged intrusive, and the TLS setup.",
+  )
+})
+
 test("a new scan is Safe unless Attack is chosen, and opens the scan page", async () => {
   const requests = openNewScan({ "POST /api/v1/sites/1/scans": json(started, 201) })
   const user = userEvent.setup()

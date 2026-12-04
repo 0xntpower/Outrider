@@ -205,7 +205,7 @@ func TestRenderPrintsLevelAndSession(t *testing.T) {
 		sessionText      string
 	}{
 		{
-			"safe", "Safe: crawling, passive checks, known CVEs, exposed files and the TLS setup. No attack payloads.",
+			"safe", "Safe: crawling, passive checks, the nuclei templates not tagged intrusive, and the TLS setup.",
 			false, "No, the scan ran logged out.",
 		},
 		{
