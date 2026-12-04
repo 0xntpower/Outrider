@@ -14,7 +14,7 @@ The new file adds four containers (`outrider-egress`, `outrider-nuclei`, `outrid
 Outrider now scans websites:
 
 - Sites, each a name and up to 20 start URLs. The hosts of the start URLs are the site's scope.
-- Scans started by hand, one at a time, by ZAP 2.17.1, nuclei 3.11.1 with nuclei-templates v10.5.3, and testssl.sh 3.2.5, side by side. Safe, the default, sends no attack payloads. Attack adds them, and only runs once you confirm the site's owner agreed.
+- Scans started by hand, one at a time, by ZAP 2.17.1, nuclei 3.11.1 with nuclei-templates v10.5.3, and testssl.sh 3.2.5, side by side. Safe, the default, runs ZAP's spider and passive checks and the nuclei templates not tagged intrusive, dos or fuzz. Attack adds ZAP's active scan and the intrusive templates, and only runs once you confirm the site's owner agreed.
 - An optional session for a scan, pasted as request headers. It is sent over HTTPS only, never reaches the database, and is deleted when the scan's jobs end.
 - `outrider-egress`, the scanners' only way out. It admits the running scan's hosts, and in an Attack scan nuclei's out-of-band servers, only at public addresses. It refuses everything else, and the scan's page lists what it refused or could not reach.
 - One list of findings per scan, sorted by severity, with one rule's hits on one host collapsed into one finding. A dismissal holds in every scan of the site, and each scan marks what is new and what is fixed since the last scan it can be compared with.
