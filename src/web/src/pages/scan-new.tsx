@@ -185,7 +185,7 @@ function ScanForm(props: { site: Site }) {
               <LevelChoice
                 value="safe"
                 title={levelNames.safe}
-                description="Crawling, passive checks, known CVEs, exposed files and the TLS setup. No attack payloads."
+                description="Crawling, passive checks, the nuclei templates not tagged intrusive, and the TLS setup."
               />
               <LevelChoice
                 value="attack"

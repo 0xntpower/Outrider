@@ -75,7 +75,7 @@ tbody th { font-weight: 600 }
 {{else}}{{with incomplete .Runs}}<p class="notice">{{.}} of {{len $.Runs}} scanners did not complete, so this report may be missing findings.</p>
 {{end}}{{end}}<dl class="facts">
 <dt>Start URLs</dt><dd><ul class="plain">{{range .URLs}}<li class="url">{{.}}</li>{{end}}</ul></dd>
-<dt>Level</dt><dd>{{if eq .Level "safe"}}Safe: crawling, passive checks, known CVEs, exposed files and the TLS setup. No attack payloads.{{else if eq .Level "attack"}}Attack: everything in Safe, plus active attack payloads such as injection and XSS.{{else}}{{.Level}}{{end}}</dd>
+<dt>Level</dt><dd>{{if eq .Level "safe"}}Safe: crawling, passive checks, the nuclei templates not tagged intrusive, and the TLS setup.{{else if eq .Level "attack"}}Attack: everything in Safe, plus active attack payloads such as injection and XSS.{{else}}{{.Level}}{{end}}</dd>
 <dt>Session</dt><dd>{{if .HasSession}}Yes, the scan ran logged in. The session itself is not in this report.{{else}}No, the scan ran logged out.{{end}}</dd>
 <dt>Status</dt><dd>{{sentence .Status}}</dd>
 <dt>Started</dt><dd>{{when .StartedAt}}</dd>
