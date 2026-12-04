@@ -47,7 +47,7 @@ func TestLoadConfigReadsTheEnvironment(t *testing.T) {
 		"OUTRIDER_LISTEN":         "127.0.0.1:9000",
 		"OUTRIDER_LOG_LEVEL":      "debug",
 		"OUTRIDER_DB":             "/elsewhere/o.db",
-		"OUTRIDER_HOSTS":          "beast.tailf3a2aa.ts.net:8730",
+		"OUTRIDER_HOSTS":          "outrider.example.ts.net:8730",
 		"OUTRIDER_JOBS_DIR":       "/srv/jobs",
 		"OUTRIDER_SCOPE_FILE":     "/srv/scope/current.json",
 		"OUTRIDER_EGRESS_LOG_DIR": "/srv/refused",
@@ -59,8 +59,8 @@ func TestLoadConfigReadsTheEnvironment(t *testing.T) {
 	if cfg.listen != "127.0.0.1:9000" || cfg.logLevel != slog.LevelDebug || cfg.dbPath != "/elsewhere/o.db" {
 		t.Fatalf("cfg = %+v, want 127.0.0.1:9000 at debug with /elsewhere/o.db", cfg)
 	}
-	if hosts := cfg.hosts.String(); hosts != "beast.tailf3a2aa.ts.net:8730" {
-		t.Fatalf("hosts = %q, want beast.tailf3a2aa.ts.net:8730", hosts)
+	if hosts := cfg.hosts.String(); hosts != "outrider.example.ts.net:8730" {
+		t.Fatalf("hosts = %q, want outrider.example.ts.net:8730", hosts)
 	}
 	if cfg.jobsDir != "/srv/jobs" || cfg.scopeFile != "/srv/scope/current.json" || cfg.egressLogDir != "/srv/refused" ||
 		cfg.egressProxy != "http://10.0.0.5:8080" {
@@ -275,7 +275,7 @@ func TestLoadConfigNamesEveryBadField(t *testing.T) {
 	_, err := loadConfig(env(map[string]string{
 		"OUTRIDER_LISTEN":       "nowhere",
 		"OUTRIDER_LOG_LEVEL":    "loud",
-		"OUTRIDER_HOSTS":        "https://beast.tailf3a2aa.ts.net:8730",
+		"OUTRIDER_HOSTS":        "https://outrider.example.ts.net:8730",
 		"OUTRIDER_EGRESS_PROXY": "outrider-egress:3128",
 	}))
 	if err == nil {

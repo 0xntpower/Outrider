@@ -13,9 +13,10 @@ import (
 )
 
 // View is a scan as its page shows it: the scan with its runs, and the
-// destinations egress refused during it. Egress refuses every host the owner
-// did not name, a redirect's target among them, so any refusal means the
-// scanners missed part of what the site serves, and CoverageWarning says so.
+// destinations egress refused or could not reach during it. Egress refuses
+// every host the owner did not name, a redirect's target among them, so any
+// refusal means the scanners missed part of what the site serves, as does a
+// host it could not reach, and CoverageWarning says so.
 // Refusals are ordered by host, port and reason, and empty, never nil, when
 // there are none.
 type View struct {

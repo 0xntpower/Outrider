@@ -56,7 +56,8 @@ const (
 // Every decision is a JSON log line. Each refused host, port and reason also
 // goes once per scan into that scan's refusal log in LogDir, at most
 // maxRefusals of them, and the logs of other scans are removed when the scope
-// names a new scan.
+// names a new scan. A CONNECT tunnel belongs to the scan whose scope admitted
+// it, and closes once egress reads a scope that names another scan or none.
 //
 // Set the exported fields before the first request and leave them alone
 // after: Resolver, Dial and Logger are required. A Proxy is safe for
@@ -81,8 +82,10 @@ type Proxy struct {
 	transport     *http.Transport
 
 	mu sync.Mutex
-	// scanID is the scan whose refusals logged holds. logged is nil until the
-	// first scope is read.
+	// scanID is the scan the scope named when egress last read it, 0 for no
+	// scope: the scan whose refusals logged holds, and the one scan whose
+	// tunnels stay open. logged is nil until a scope is read, and again once
+	// one is not there.
 	scanID  int64
 	logged  map[refusalKey]struct{}
 	tunnels map[*tunnel]struct{}
@@ -110,6 +113,9 @@ type destination struct {
 func (d destination) String() string {
 	return net.JoinHostPort(d.host, strconv.Itoa(d.port))
 }
+
+// errUnreachable marks a host none of whose vetted addresses answered a dial.
+var errUnreachable = errors.New("unreachable")
 
 // refusalError is a refusal found while connecting, after the scope admitted
 // the destination.
@@ -156,7 +162,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	p.Logger.InfoContext(ctx, "connection allowed", "method", d.method, "host", d.host, "port", d.port,
 		"decision", "allowed", "scan_id", s.ScanID, "address", upstream.RemoteAddr().String())
-	p.tunnel(ctx, w, d, upstream)
+	p.tunnel(ctx, w, s.ScanID, d, upstream)
 }
 
 // serveForward checks a plain HTTP request in absolute form and forwards it
@@ -250,6 +256,7 @@ func (p *Proxy) admit(ctx context.Context, w http.ResponseWriter, d destination)
 		return Scope{}, false
 	}
 	if !found {
+		p.noScan(ctx)
 		p.refuse(ctx, w, nil, d, ReasonNoScan, nil)
 		return Scope{}, false
 	}
@@ -262,7 +269,9 @@ func (p *Proxy) admit(ctx context.Context, w http.ResponseWriter, d destination)
 }
 
 // failed answers a request whose connection upstream failed: with a 403 for
-// a refusal found while connecting, else with a 502.
+// a refusal found while connecting, else with a 502. A host egress could not
+// connect to goes into the scan's refusal log as unreachable, unless the
+// client went away first, which may have cut the dial short.
 func (p *Proxy) failed(ctx context.Context, w http.ResponseWriter, s Scope, d destination, err error) {
 	if re, ok := errors.AsType[*refusalError](err); ok {
 		p.refuse(ctx, w, &s, d, re.reason, re.err)
@@ -270,6 +279,9 @@ func (p *Proxy) failed(ctx context.Context, w http.ResponseWriter, s Scope, d de
 	}
 	p.Logger.WarnContext(ctx, "upstream failed", "method", d.method, "host", d.host, "port", d.port,
 		"scan_id", s.ScanID, "error", err)
+	if errors.Is(err, errUnreachable) && ctx.Err() == nil {
+		p.record(ctx, s.ScanID, d, ReasonUnreachable)
+	}
 	http.Error(w, "egress could not reach "+d.String(), http.StatusBadGateway)
 }
 
@@ -295,24 +307,38 @@ func (p *Proxy) badRequest(ctx context.Context, w http.ResponseWriter, r *http.R
 }
 
 // noteScan starts a fresh set of logged refusals when the scope names a scan
-// other than the last one seen, and removes the refusal logs of every other
-// scan.
+// other than the last one seen, closes the tunnels of every other scan, and
+// removes their refusal logs.
 func (p *Proxy) noteScan(ctx context.Context, scanID int64) {
 	p.mu.Lock()
 	changed := p.logged == nil || p.scanID != scanID
+	var stale []*tunnel
 	if changed {
 		p.scanID = scanID
 		p.logged = make(map[refusalKey]struct{})
+		stale = p.otherTunnels(scanID)
 	}
 	p.mu.Unlock()
 	if !changed {
 		return
 	}
 	p.Logger.InfoContext(ctx, "scope names a new scan", "scan_id", scanID)
+	p.closeStale(ctx, stale)
 	if err := PruneRefusals(p.LogDir, scanID); err != nil {
 		// What is left goes when the next scan starts.
 		p.Logger.WarnContext(ctx, "cannot remove the refusal logs of other scans", "scan_id", scanID, "error", err)
 	}
+}
+
+// noScan forgets the last scan seen and closes every tunnel, since no scope
+// file means no scan is running. Scan ids start at 1, so no tunnel's scan is
+// the 0 it leaves.
+func (p *Proxy) noScan(ctx context.Context) {
+	p.mu.Lock()
+	p.scanID, p.logged = 0, nil
+	stale := p.otherTunnels(0)
+	p.mu.Unlock()
+	p.closeStale(ctx, stale)
 }
 
 // record appends the refusal of d to the scan's refusal log, unless the log
@@ -323,6 +349,12 @@ func (p *Proxy) noteScan(ctx context.Context, scanID int64) {
 // middle of a scan egress may log a destination a second time and the scan's
 // log may pass maxRefusals. Seed them from ReadRefusals in noteScan if that
 // ever matters.
+//
+// ponytail: a tool the worker stopped can still be in its SIGTERM grace when
+// the next scan's scope is published, and its last requests are then refused
+// under the next scan and logged as its refusals. Only telling the tools
+// apart at the proxy would fix it, and a scope that moves on closes the
+// stopped tool's tunnels already.
 func (p *Proxy) record(ctx context.Context, scanID int64, d destination, reason string) {
 	key := refusalKey{host: d.host, port: d.port, reason: reason}
 	if !p.claim(scanID, key) {
@@ -392,7 +424,7 @@ func (p *Proxy) dialVetted(ctx context.Context, host string, port int) (net.Conn
 			break
 		}
 	}
-	return nil, fmt.Errorf("dial %s port %d: %w", host, port, errors.Join(errs...))
+	return nil, fmt.Errorf("dial %s port %d: %w: %w", host, port, errUnreachable, errors.Join(errs...))
 }
 
 // resolve returns the addresses of host. An IP literal is its own address.

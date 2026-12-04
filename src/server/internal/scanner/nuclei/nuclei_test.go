@@ -127,6 +127,26 @@ func TestCommandAttackEnablesOOB(t *testing.T) {
 	}
 }
 
+// A template that sends a request to a host or port no start URL names, on
+// whatever target it runs, is refused by egress every time. It can never
+// match, and it would cut every scan's coverage short, so neither level runs
+// it.
+func TestCommandLeavesOutTemplatesThatReachOutsideTheScope(t *testing.T) {
+	for _, level := range []job.Level{job.Safe, job.Attack} {
+		args, _ := command(t, testJob(level, "https://site.example/"))
+		excluded := valuesOf(args, "-eid")
+		if len(excluded) != 1 {
+			t.Fatalf("%v args %q give -eid %q, want one list", level, args, excluded)
+		}
+		ids := strings.Split(excluded[0], ",")
+		for _, id := range []string{"CVE-2024-6396", "azure-domain-tenant"} {
+			if !slices.Contains(ids, id) {
+				t.Errorf("%v run leaves out %q, not %s", level, ids, id)
+			}
+		}
+	}
+}
+
 func TestCommandPassesHeadersButOmitsRaw(t *testing.T) {
 	j := testJob(job.Safe, "https://site.example/")
 	j.Headers = job.Headers{

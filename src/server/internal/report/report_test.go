@@ -176,14 +176,20 @@ func TestRenderShowsCoverageWarning(t *testing.T) {
 	r.CoverageWarning = true
 	r.Refusals = []report.Refusal{
 		{Host: "cdn.example.net", Port: 443, Reason: "host out of scope"},
+		{Host: "shop.example", Port: 80, Reason: "unreachable"},
 		{Host: "www.shop.example", Port: 80, Reason: "port not allowed"},
 	}
 	head := top(t, render(t, r))
 	if !strings.Contains(head, "<h2>"+warning+"</h2>") {
 		t.Errorf("the top of the report has no %q section:\n%s", warning, head)
 	}
+	// An unreachable host is no refusal, and the notice does not call it one.
+	if !strings.Contains(head, "refused or could not reach the destinations below") {
+		t.Errorf("the coverage notice does not say Outrider could not reach some:\n%s", head)
+	}
 	for _, row := range []string{
 		`<td class="url">cdn.example.net</td><td>443</td><td>host out of scope</td>`,
+		`<td class="url">shop.example</td><td>80</td><td>unreachable</td>`,
 		`<td class="url">www.shop.example</td><td>80</td><td>port not allowed</td>`,
 	} {
 		if !strings.Contains(head, row) {
@@ -321,27 +327,36 @@ func TestRenderEscapesFindingText(t *testing.T) {
 	}
 }
 
-func TestRenderDisarmsScriptReferences(t *testing.T) {
+// Only an http or https reference with a host is a link, as in the UI. A
+// protocol-relative one would open file://host/share, a network share, from
+// the report on disk, and a script one would be a dead link that reads live.
+// Each of those keeps its text.
+func TestRenderLinksOnlyWebReferences(t *testing.T) {
 	r := sample()
 	r.Findings[1].References = []string{
 		"javascript:alert(1)", "JavaScript:alert(document.domain)", " javascript:alert(1)",
-		"data:text/html,hi", "vbscript:msgbox(1)", "https://ok.example/advice",
+		"data:text/html,hi", "vbscript:msgbox(1)", "//host/share", "mailto:security@shop.example",
+		"https:///no-host", "https://ok.example/advice", "HTTP://ok.example/old",
 	}
 	out := render(t, r)
-	lower := strings.ToLower(out)
-	for _, scheme := range []string{"javascript:", "data:", "vbscript:"} {
-		if strings.Contains(lower, `href="`+scheme) || strings.Contains(lower, `href=" `+scheme) {
-			t.Errorf("a %s reference is a live link:\n%s", scheme, out)
+	for _, text := range []string{
+		"javascript:alert(1)", "JavaScript:alert(document.domain)", "data:text/html,hi",
+		"vbscript:msgbox(1)", "//host/share", "mailto:security@shop.example", "https:///no-host",
+	} {
+		if !strings.Contains(out, `<li class="url">`+text+`</li>`) {
+			t.Errorf("the reference %s is not plain text:\n%s", text, out)
 		}
 	}
-	if got := strings.Count(out, `href="#ZgotmplZ"`); got != 5 {
-		t.Errorf("%d references are disarmed, want 5:\n%s", got, out)
+	for _, link := range []string{
+		`<a href="https://ok.example/advice" rel="noopener noreferrer">https://ok.example/advice</a>`,
+		`<a href="HTTP://ok.example/old" rel="noopener noreferrer">HTTP://ok.example/old</a>`,
+	} {
+		if !strings.Contains(out, link) {
+			t.Errorf("the report has no %s:\n%s", link, out)
+		}
 	}
-	if !strings.Contains(out, `<a href="https://ok.example/advice" rel="noopener noreferrer">`) {
-		t.Errorf("the https reference is not a link:\n%s", out)
-	}
-	if links, rel := strings.Count(out, "<a "), strings.Count(out, `rel="noopener noreferrer"`); links != 6 || rel != links {
-		t.Errorf("%d links, %d with rel noopener noreferrer, want 6 of each", links, rel)
+	if links := strings.Count(out, "<a "); links != 2 {
+		t.Errorf("%d links, want the 2 web addresses alone:\n%s", links, out)
 	}
 }
 

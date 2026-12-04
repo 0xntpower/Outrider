@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -497,6 +498,30 @@ func TestPlainHTTPChecksTheScopeOnEveryRequest(t *testing.T) {
 	if _, _, seen := f.recorded(); len(seen) != 1 {
 		t.Fatalf("upstream saw %d requests, want only the one in scope", len(seen))
 	}
+}
+
+// An in-scope host egress cannot connect to cuts the scan's coverage as a
+// refusal does, so it goes into the scan's log too, once per port, as
+// unreachable. The scanner gets a 502.
+func TestUnreachableHostIsLogged(t *testing.T) {
+	f := newFixture(t, func(p *egress.Proxy) {
+		p.Dial = func(context.Context, string, string) (net.Conn, error) {
+			return nil, syscall.ECONNREFUSED
+		}
+	})
+	f.scope(siteScope)
+	f.answer("site.example", "93.184.216.34")
+
+	for range 2 {
+		code, _, _ := f.get("http://site.example/x", nil)
+		wantStatus(t, code, http.StatusBadGateway)
+		code, _, _ = f.connect("site.example:443")
+		wantStatus(t, code, http.StatusBadGateway)
+	}
+	wantRefusals(t, f.refusals(7),
+		refused(7, "site.example", 80, egress.ReasonUnreachable),
+		refused(7, "site.example", 443, egress.ReasonUnreachable),
+	)
 }
 
 func TestTestAllowAdmitsOnlyItsCIDR(t *testing.T) {

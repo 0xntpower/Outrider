@@ -426,6 +426,28 @@ func TestFindingsReportsHostsItCouldNotTest(t *testing.T) {
 	}
 }
 
+// A target the run left no results for, as a run that ends before it reaches
+// the host leaves it, was never tested, so Findings names it. A job with no
+// https URL has no target to miss.
+func TestFindingsNamesTargetsWithoutResults(t *testing.T) {
+	warnings(t)
+	work := workWith(t, "testtarget_p443.json")
+	found, err := testssl.New().Findings(t.Context(), testJob("https://testtarget/", "https://other.example:8443/"), work)
+	if len(found) != 51 {
+		t.Errorf("%d findings, want the 51 of testtarget:443", len(found))
+	}
+	if err == nil || !strings.Contains(err.Error(), "other.example:8443") {
+		t.Fatalf("error %v, want one naming other.example:8443", err)
+	}
+	if strings.Contains(err.Error(), "testtarget:443") {
+		t.Errorf("error %q names testtarget:443, which testssl.sh tested in full", err)
+	}
+
+	if _, err := testssl.New().Findings(t.Context(), testJob("http://testtarget/"), t.TempDir()); err != nil {
+		t.Errorf("Findings of a job with no https URL: %v", err)
+	}
+}
+
 // A run the runner cancels ends on testssl.sh's own marker of a host it did
 // not finish. The fixture is such a run, cancelled during the vulnerability
 // checks.

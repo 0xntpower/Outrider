@@ -228,6 +228,8 @@ type fakeScope struct {
 	published []egress.Scope
 	isLive    bool
 	refused   map[int64][]egress.Refusal
+	// clearErr, when set, is what clearing the scope fails with.
+	clearErr error
 }
 
 func (f *fakeScope) Publish(s egress.Scope) error {
@@ -242,6 +244,9 @@ func (f *fakeScope) Publish(s egress.Scope) error {
 func (f *fakeScope) Clear() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.clearErr != nil {
+		return f.clearErr
+	}
 	f.isLive = false
 	f.rec.add("clear scope")
 	return nil
@@ -252,6 +257,13 @@ func (f *fakeScope) Refusals(scanID int64) ([]egress.Refusal, error) {
 	defer f.mu.Unlock()
 	f.rec.add("refusals " + strconv.FormatInt(scanID, 10))
 	return slices.Clone(f.refused[scanID]), nil
+}
+
+// failClear makes clearing the scope fail with err.
+func (f *fakeScope) failClear(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.clearErr = err
 }
 
 // refuse logs rs under their scans, as egress does.
@@ -1384,6 +1396,55 @@ func TestStatusReadErrorLoggedOncePerChange(t *testing.T) {
 			t.Fatalf("logged %d warnings over eight failed reads in three spells, want one per spell", n)
 		}
 		wantRun(t, f.get(sc.ID), zap.Name, scan.RunRunning)
+	})
+}
+
+// Egress lets the scanners reach the scan's hosts alone, so a finding on any
+// other host came from egress's own refusal or error page, which a scanner
+// read as the site's. It is dropped before it is stored, with a warning that
+// counts it. A host spelled otherwise, as a scanner may echo it, is the
+// scan's own.
+func TestFindingsOnOtherHostsAreDropped(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logs := captureLogs(t)
+		f := newFixture(t)
+		f.runWorker()
+		sc := f.start(f.site("Shop", "https://shop.example/", "https://[2001:db8::1]/").ID, job.Safe, false, nil)
+		f.dir(zap.Name).end(t, job.Completed, "",
+			fnd(zap.Name, "10038", "shop.example", "https://shop.example/"),
+			fnd(zap.Name, "10038", "cdn.example", "http://cdn.example/"),
+			fnd(zap.Name, "10020", "SHOP.example.", "https://SHOP.example./x"))
+		f.dir(nuclei.Name).end(t, job.Completed, "",
+			fnd(nuclei.Name, "missing-headers", "elsewhere.example", "http://elsewhere.example/"),
+			fnd(nuclei.Name, "git-config", "2001:db8::1", "https://[2001:db8::1]/.git/config"))
+		f.dir(testssl.Name).end(t, job.Completed, "")
+		f.advance(poll)
+
+		wantStatus(t, f.get(sc.ID), scan.Completed)
+		stored := f.stored(sc.ID)
+		kept := make([]string, 0, len(stored))
+		for _, st := range stored {
+			kept = append(kept, st.Scanner+" "+st.RuleID+" "+st.Host)
+		}
+		slices.Sort(kept)
+		want := []string{"nuclei git-config 2001:db8::1", "zap 10020 shop.example", "zap 10038 shop.example"}
+		if !slices.Equal(kept, want) {
+			t.Fatalf("stored %v, want %v", kept, want)
+		}
+		dropped := map[string]float64{}
+		for _, rec := range logs.records(t) {
+			if rec["msg"] == "dropped findings on hosts outside the scan" {
+				if rec["level"] != "WARN" || rec["scan_id"] != float64(sc.ID) {
+					t.Errorf("the drop is logged as %v, want a warning with the scan id", rec)
+				}
+				scanner, _ := rec["scanner"].(string)
+				n, _ := rec["dropped"].(float64)
+				dropped[scanner] = n
+			}
+		}
+		if want := map[string]float64{zap.Name: 1, nuclei.Name: 1}; !reflect.DeepEqual(dropped, want) {
+			t.Fatalf("drops logged %v, want %v", dropped, want)
+		}
 	})
 }
 

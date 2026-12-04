@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -51,9 +52,9 @@ type Report struct {
 	// dismissed ones and counts them in DismissedCount.
 	Findings       []finding.Stored
 	DismissedCount int
-	// Refusals are the destinations egress refused during the scan, and
-	// CoverageWarning has the report warn that the scan missed what they
-	// serve.
+	// Refusals are the destinations egress refused or could not reach
+	// during the scan, and CoverageWarning has the report warn that the scan
+	// missed what they serve.
 	Refusals        []Refusal
 	CoverageWarning bool
 	// OutriderVersion is the version of Outrider that made the report, at
@@ -70,7 +71,8 @@ type Run struct {
 	Error   string
 }
 
-// Refusal is one destination egress refused during the scan.
+// Refusal is one destination egress refused or could not reach during the
+// scan. Reason says which, in egress's words.
 type Refusal struct {
 	Host   string
 	Port   int
@@ -94,13 +96,14 @@ var page = template.Must(template.New("report").Funcs(template.FuncMap{
 	"incomplete": incomplete,
 	"sentence":   sentence,
 	"unlisted":   unlisted,
+	"webAddress": webAddress,
 	"when":       when,
 }).Parse(source))
 
 // Render writes r to w as one HTML document. All of r's text is escaped, and
-// a reference whose scheme is not http, https or mailto keeps its text but
-// loses its link. On an error w may hold part of a document, so a caller that
-// answers a request renders into a buffer first.
+// a reference is a link only when it is an http or https URL with a host:
+// any other keeps its text and has no link. On an error w may hold part of a
+// document, so a caller that answers a request renders into a buffer first.
 func Render(w io.Writer, r Report) error {
 	if err := page.Execute(w, r); err != nil {
 		return fmt.Errorf("render the report: %w", err)
@@ -154,6 +157,20 @@ func sentence(s string) string {
 // every location it lists.
 func unlisted(f finding.Stored) int {
 	return f.LocationCount - len(f.Locations)
+}
+
+// webAddress reports whether ref, a finding's reference, is an http or https
+// URL with a host, the one kind the report links, as the UI does. A scanner
+// copies references from what it scanned, and the owner may open the report
+// from disk, where a protocol-relative //host/share opens a network share.
+func webAddress(ref string) bool {
+	u, err := url.Parse(ref)
+	if err != nil {
+		// A reference that does not parse, such as one with a control
+		// character, stays text.
+		return false
+	}
+	return (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
 }
 
 // when is t as the report prints it, to the minute in UTC, or Not yet for
