@@ -132,7 +132,7 @@ control:
 |--------|-----------|-------|
 | `outrider-job-zap`, `-nuclei`, `-testssl` | `outrider` (rw) and that one scanner (rw) | One job directory at a time |
 | `outrider-scope` | `outrider` (rw), `outrider-egress` (ro) | `scope.json`, the current scan's scope |
-| `outrider-egress-log` | `outrider-egress` (rw), `outrider` (ro) | Per scan, the out-of-scope destinations egress refused |
+| `outrider-egress-log` | `outrider-egress` (rw), `outrider` (ro) | Per scan, the destinations egress refused or could not reach |
 
 A scanner cannot read or change another scanner's job, the scope, or the database.
 
@@ -178,14 +178,16 @@ For each new connection it:
 4. Connects to the address it checked, never re-resolving, so a second DNS answer cannot swap in
    a private address.
 5. Logs the decision (allowed or refused, host, port, reason) as a JSON log line, and appends each
-   refused destination to the scan's file on `outrider-egress-log`.
+   refused destination to the scan's file on `outrider-egress-log`. An admitted host it cannot
+   connect to goes into the same file with the reason `unreachable`, so a site that is down cuts
+   the scan's coverage short instead of reading as clean.
 
 In attack scans only, the scope also admits the public servers nuclei's out-of-band checks use
 (ProjectDiscovery's interactsh hosts), so blind injection and SSRF checks work. Safe scans run
 nuclei with out-of-band checks off.
 
-The scan page shows the refused destinations, grouped by host, so the owner sees when a site
-depends on a host they did not name and can add it to the site.
+The scan page shows the refused and unreachable destinations, grouped by host, so the owner sees
+when a site depends on a host they did not name and can add it to the site.
 
 Contract and smoke tests need a private test target, which the address policy refuses. A test-only
 setting, `OUTRIDER_EGRESS_TEST_ALLOW_CIDR`, admits one CIDR. Only the test compose profile sets
@@ -202,6 +204,10 @@ progress, and how to turn its output into normalized findings.
 | nuclei | HTTP templates without the intrusive, dos and fuzz tags, out-of-band off, update checks off | HTTP templates without the dos and fuzz tags, out-of-band on | `-proxy` | `-H` per header |
 | testssl.sh | Full run against each host's TLS port | Same | `--proxy` | Not needed |
 
+- Both levels also leave out, by id with nuclei's `-eid`, the few templates that reach a port or
+  host outside the scan's scope on whatever target they run (`offScopeTemplates` in the nuclei
+  adapter). Egress would refuse those requests, and the refusals would cut every scan's coverage
+  short.
 - nuclei's templates are baked into the image at a pinned nuclei-templates release, never fetched
   at run time. `scanners.toml` grows a field for that second pin, and `/scanner-upgrade` moves it
   together with nuclei.
@@ -303,7 +309,8 @@ deletes its scans, findings and dismissals.
   an exposed `.git/config`, a reflected XSS parameter, a weak TLS setup.
 - `make.py smoke` starts the whole stack with the test target and the test CIDR, checks every
   container turns healthy, then runs one Safe scan through the API and checks that it completes
-  with findings from all three scanners. This is the only test of the released `outrider`, egress
+  with findings from all three scanners and that egress refused or could not reach nothing, so a
+  Safe scan of a site stays inside its scope. This is the only test of the released `outrider`, egress
   and runners working together through the volumes, which the setup spec requires of a release.
 
 ### Release and install
