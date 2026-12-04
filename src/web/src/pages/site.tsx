@@ -240,9 +240,10 @@ function DeleteSite(props: { site: Site }) {
       // into a 404 on its way out.
       navigate("/")
       queryClient.removeQueries({ queryKey: siteKey(id) })
-      // Not awaited, as a save's is not. The sites list page reads this list,
-      // so the navigation waits for it to be read again either way, and
-      // Delete site stays busy until then.
+      // The list drops the site at once, so the sites list opens without it,
+      // and is read again for the rest. Not awaited: the mutation runs as a
+      // Solid action, and the navigation above lands when the action ends.
+      queryClient.setQueryData<Site[]>(sitesKey, (sites) => sites?.filter((site) => site.id !== id))
       void queryClient.invalidateQueries({ queryKey: sitesKey, exact: true })
     },
   }))

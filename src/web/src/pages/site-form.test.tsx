@@ -209,37 +209,52 @@ test("an edit page for a site that does not exist offers the way back", async ()
   )
 })
 
-// The rail reads the sites list on every page, and a save refreshes it. The
-// site opens on the save's answer, not on that refresh's.
-test("an added site opens while the sites list is still being read", async () => {
+/** Waits for the rail to show the sites list, then leaves every later read
+ *  of the list unanswered, so a save meets the rail showing a list whose
+ *  refetch is still out. */
+async function railLoadedThenRefetching(answer: { sites: Handler }) {
+  await within(screen.getByRole("navigation", { name: "Main" })).findByRole("link", {
+    name: "Example",
+  })
+  answer.sites = pending
+}
+
+// The rail shows the sites list on every page, and a save reads it again. The
+// saved site opens on the save's answer, not on that read's.
+test("an added site opens while the rail's sites list is being read again", async () => {
+  const shop = { ...example, id: 3, name: "Shop" }
+  const list = { sites: json([example]) }
   stubApi({
-    "POST /api/v1/sites": json({ ...example, id: 3 }, 201),
-    "GET /api/v1/sites/3": json({ ...example, id: 3 }),
-    "GET /api/v1/sites": pending,
+    "GET /api/v1/sites": (init) => list.sites(init),
+    "POST /api/v1/sites": json(shop, 201),
+    "GET /api/v1/sites/3": json(shop),
     "GET /api/v1/sites/3/scans": json([]),
   })
   openNewSite()
+  await railLoadedThenRefetching(list)
   const user = userEvent.setup()
-  await user.type(await screen.findByRole("textbox", { name: "Name" }), "Example")
+  await user.type(await screen.findByRole("textbox", { name: "Name" }), "Shop")
   await user.type(screen.getByRole("textbox", { name: "Start URLs" }), "https://example.com/")
   await user.click(screen.getByRole("button", { name: "Add site" }))
-  expect(await screen.findByRole("heading", { level: 1, name: "Example" })).toBeInTheDocument()
+  expect(await screen.findByRole("heading", { level: 1, name: "Shop" })).toBeInTheDocument()
   expect(location.pathname).toBe("/sites/3")
 })
 
-test("an edited site opens while the sites list is still being read", async () => {
+test("an edited site opens while the rail's sites list is being read again", async () => {
+  const list = { sites: json([example]) }
   let site: Handler = json(example)
   stubApi({
+    "GET /api/v1/sites": (init) => list.sites(init),
     "GET /api/v1/sites/1": (init) => site(init),
     "PUT /api/v1/sites/1": () => {
       site = json({ ...example, name: "Renamed" })
       return site(undefined)
     },
-    "GET /api/v1/sites": pending,
     "GET /api/v1/sites/1/scans": json([]),
   })
   history.pushState(null, "", "/sites/1/edit")
   render(() => <App />)
+  await railLoadedThenRefetching(list)
   const user = userEvent.setup()
   const name = await screen.findByRole("textbox", { name: "Name" })
   await user.clear(name)
@@ -247,6 +262,60 @@ test("an edited site opens while the sites list is still being read", async () =
   await user.click(screen.getByRole("button", { name: "Save changes" }))
   expect(await screen.findByRole("heading", { level: 1, name: "Renamed" })).toBeInTheDocument()
   expect(location.pathname).toBe("/sites/1")
+})
+
+test("the rail shows an added site once it reads the list again", async () => {
+  const shop = { ...example, id: 3, name: "Shop" }
+  let sites: Handler = json([example])
+  stubApi({
+    "GET /api/v1/sites": (init) => sites(init),
+    "POST /api/v1/sites": () => {
+      sites = json([example, shop])
+      return Response.json(shop, { status: 201 })
+    },
+    "GET /api/v1/sites/3": json(shop),
+    "GET /api/v1/sites/3/scans": json([]),
+  })
+  openNewSite()
+  const nav = screen.getByRole("navigation", { name: "Main" })
+  await within(nav).findByRole("link", { name: "Example" })
+  const user = userEvent.setup()
+  await user.type(await screen.findByRole("textbox", { name: "Name" }), "Shop")
+  await user.type(screen.getByRole("textbox", { name: "Start URLs" }), "https://example.com/")
+  await user.click(screen.getByRole("button", { name: "Add site" }))
+  expect(await within(nav).findByRole("link", { name: "Shop" })).toHaveAttribute(
+    "aria-current",
+    "page",
+  )
+})
+
+test("the rail shows a renamed site once it reads the list again", async () => {
+  let sites: Handler = json([example])
+  let site: Handler = json(example)
+  stubApi({
+    "GET /api/v1/sites": (init) => sites(init),
+    "GET /api/v1/sites/1": (init) => site(init),
+    "PUT /api/v1/sites/1": () => {
+      site = json({ ...example, name: "Renamed" })
+      sites = json([{ ...example, name: "Renamed" }])
+      return site(undefined)
+    },
+    "GET /api/v1/sites/1/scans": json([]),
+  })
+  history.pushState(null, "", "/sites/1/edit")
+  render(() => <App />)
+  const nav = screen.getByRole("navigation", { name: "Main" })
+  await within(nav).findByRole("link", { name: "Example" })
+  const user = userEvent.setup()
+  const name = await screen.findByRole("textbox", { name: "Name" })
+  await user.clear(name)
+  await user.type(name, "Renamed")
+  await user.click(screen.getByRole("button", { name: "Save changes" }))
+  expect(await within(nav).findByRole("link", { name: "Renamed" })).toHaveAttribute(
+    "aria-current",
+    "page",
+  )
+  expect(within(nav).queryByRole("link", { name: "Example" })).not.toBeInTheDocument()
 })
 
 test("Cancel on a new site goes back to the sites list", async () => {

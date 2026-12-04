@@ -225,10 +225,10 @@ test("deleting a site goes back to the sites list", async () => {
   ])
 })
 
-// The sites list page holds its navigation until its list is read again,
-// and the rail keeps that list loaded, so a delete waits for the read with
-// Delete site busy, then shows the list without the site.
-test("deleting a site keeps Delete site busy until the sites list is read again", async () => {
+// The rail shows the sites list on every page, and a delete reads it again.
+// The sites list opens on the delete's answer, not on that read's, and
+// without the deleted site.
+test("deleting a site goes back to the sites list while the rail's list is being read again", async () => {
   let answerList: (list: unknown[]) => void = () => undefined
   let sites: Handler = json([example])
   openSite({ "DELETE /api/v1/sites/1": noContent, "GET /api/v1/sites": (init) => sites(init) })
@@ -242,13 +242,13 @@ test("deleting a site keeps Delete site busy until the sites list is read again"
   const user = userEvent.setup()
   await user.click(await screen.findByRole("button", { name: "Delete site" }))
   const dialog = await screen.findByRole("alertdialog", { name: "Delete Example?" })
-  const remove = within(dialog).getByRole("button", { name: "Delete site" })
-  await user.click(remove)
-  await waitFor(() => expect(remove).toHaveAttribute("aria-busy", "true"))
-  answerList([])
+  await user.click(within(dialog).getByRole("button", { name: "Delete site" }))
   expect(await screen.findByRole("heading", { level: 1, name: "Sites" })).toBeInTheDocument()
   expect(location.pathname).toBe("/")
   expect(screen.getByText("No sites saved. Add a site to scan it.")).toBeInTheDocument()
+  expect(screen.queryByRole("link", { name: "Example" })).not.toBeInTheDocument()
+  answerList([])
+  expect(await screen.findByText("No sites saved. Add a site to scan it.")).toBeInTheDocument()
 })
 
 test("a site with a scan queued or running is kept, and the dialog says why", async () => {

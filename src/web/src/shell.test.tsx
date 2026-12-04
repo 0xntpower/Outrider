@@ -192,3 +192,23 @@ test("the page follows a change of the system colour scheme with the shell on sc
   expect(document.documentElement.classList.contains("dark")).toBe(true)
   expect(screen.getByRole("radio", { name: "System" })).toBeChecked()
 })
+
+test("a rail link opens its site while the rail's sites list is being read again", async () => {
+  let sites: Handler = json([example, shop])
+  stubApi({
+    "GET /api/v1/sites": (init) => sites(init),
+    "GET /api/v1/sites/2": json(shop),
+    "GET /api/v1/sites/2/scans": json([]),
+  })
+  render(() => <App />)
+  const nav = rail()
+  await within(nav).findByRole("link", { name: "Shop" })
+  sites = pending
+  // The owner comes back to the tab, which reads the stale list again.
+  window.dispatchEvent(new Event("visibilitychange"))
+  const user = userEvent.setup()
+  await user.click(within(nav).getByRole("link", { name: "Shop" }))
+  await waitFor(() => expect(location.pathname).toBe("/sites/2"))
+  expect(await screen.findByRole("heading", { level: 1, name: "Shop" })).toBeInTheDocument()
+  expect(screen.queryByRole("heading", { level: 1, name: "Sites" })).not.toBeInTheDocument()
+})
