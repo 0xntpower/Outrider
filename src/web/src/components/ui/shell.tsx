@@ -20,6 +20,7 @@ import { Button as PrimitiveButton } from "~/components/primitives/button"
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "~/components/primitives/sheet"
 import { Skeleton } from "~/components/primitives/skeleton"
 import { Button } from "~/components/ui/button"
+import { TrailSlot } from "~/components/ui/page-trail"
 import { ThemeControl } from "~/components/ui/theme-control"
 import { cn } from "~/lib/utils"
 import { createThemeChoice, type Theme } from "~/theme"
@@ -41,15 +42,19 @@ type CurrentSite = { id: number; ownPage: boolean }
 /**
  * The application's chrome (HRW 5.1), the Voltz dashboard's shell: from md a
  * rail beside the page with the mark, Sites and the saved sites under it,
- * and the theme control and the version at its foot, and below md a top bar
- * whose button opens the same rail in a drawer. The page region is the one
- * that scrolls, and it owns the gutter. The theme choice is held here, so
- * the rail and the drawer show the same one.
+ * and the theme control and the version at its foot, and at every width a
+ * top bar over the page, its rule level with the rail header's, holding the
+ * page's trail, and below md the button that opens the same rail in a
+ * drawer. The page region is the one that scrolls, and it owns the gutter.
+ * The theme choice is held here, so the rail and the drawer show the same
+ * one.
  */
 export function Shell(props: ParentProps) {
   const location = useLocation()
   const [theme, chooseTheme] = createThemeChoice()
   const [drawerOpen, setDrawerOpen] = createSignal(false)
+  // The list each page's PageTrail lands in, made once with the shell.
+  const trailSlot = (<ol class="flex min-w-0 items-center gap-2" />) as HTMLOListElement
   let main: HTMLElement | undefined
   // The window never scrolls in the shell, the page region does, so a new
   // page has to be taken to its top by hand.
@@ -84,7 +89,7 @@ export function Shell(props: ParentProps) {
         <Rail theme={theme()} onTheme={chooseTheme} />
       </div>
       <div class="flex min-w-0 flex-1 flex-col">
-        <header class="flex h-14 shrink-0 items-center gap-2 border-b bg-card px-4 md:hidden">
+        <header class="flex h-14 shrink-0 items-center gap-2 border-b bg-card px-4 text-data sm:px-6 md:h-16 lg:px-8">
           <Sheet open={drawerOpen()} onOpenChange={(open) => setDrawerOpen(open)}>
             <SheetTrigger
               render={(trigger) => (
@@ -92,7 +97,7 @@ export function Shell(props: ParentProps) {
                   {...trigger}
                   variant="ghost"
                   size="icon"
-                  class="-ml-2 text-muted-foreground"
+                  class="-ml-2 text-muted-foreground md:hidden"
                   aria-label="Open navigation"
                 />
               )}
@@ -104,10 +109,9 @@ export function Shell(props: ParentProps) {
               <Rail theme={theme()} onTheme={chooseTheme} onNavigate={() => setDrawerOpen(false)} />
             </SheetContent>
           </Sheet>
-          <span class="flex items-center gap-2.5 text-title font-semibold">
-            <img src={markUrl} alt="" class="size-6" />
-            Outrider
-          </span>
+          <nav aria-label="Breadcrumb" class="min-w-0 flex-1">
+            {trailSlot}
+          </nav>
         </header>
         <main
           id="main"
@@ -115,7 +119,9 @@ export function Shell(props: ParentProps) {
           tabindex="-1"
           class="relative flex-1 overflow-y-auto overscroll-contain p-4 focus-visible:-outline-offset-2 sm:p-6 lg:p-8"
         >
-          <div class="mx-auto flex w-full max-w-7xl flex-col gap-6">{props.children}</div>
+          <TrailSlot value={trailSlot}>
+            <div class="mx-auto flex w-full max-w-7xl flex-col gap-6">{props.children}</div>
+          </TrailSlot>
         </main>
       </div>
     </div>
@@ -211,7 +217,7 @@ function SiteList(props: { current: CurrentSite | undefined; onNavigate: () => v
         <div class="flex items-center justify-between gap-2 py-1 pl-10 text-data text-muted-foreground">
           <span>Sites not loaded.</span>
           <Button
-            variant="ghost"
+            variant="secondary"
             size="sm"
             aria-label="Retry loading the sites"
             busy={sites.fetchStatus === "fetching"}
@@ -262,7 +268,7 @@ function Version() {
         <span class="flex items-center justify-between gap-1 text-mini text-muted-foreground">
           Health check failed
           <Button
-            variant="ghost"
+            variant="secondary"
             size="sm"
             aria-label="Retry the health check"
             busy={health.fetchStatus === "fetching"}

@@ -12,8 +12,8 @@ import { type Component, omit } from "solid-js"
 import { Button, type ButtonProps } from "~/components/primitives/button"
 import { cn } from "~/lib/utils"
 
-// Outrider edits to the generated part (HRW 2.4): the scrim is the ground
-// colour rather than black (HRW 3.6), the surface is the Voltz dashboard's
+// Outrider edits to the generated part (HRW 2.4): the scrim is the --scrim
+// token, the Voltz modal's navy backdrop, rather than black (HRW 3.6), the surface is the Voltz dashboard's
 // modal, a card with its hairline and 24px of room, 1rem from the viewport's
 // edges and at most max-w-md wide, radii are on the ladder (HRW 3.4), the
 // title is a title-step semibold head (HRW 5.5), text sizes are the type
@@ -37,7 +37,7 @@ const AlertDialogOverlay = (props: AlertDialogOverlayProps) => (
   <SdkAlertDialogBackdrop
     {...props}
     class={cn(
-      "bg-background/70 duration-100 data-ending-style:animate-out data-ending-style:fade-out-0 data-ending-style:fill-mode-forwards supports-backdrop-filter:backdrop-blur-xs data-open:animate-in data-open:fade-in-0 fixed inset-0 isolate z-50",
+      "bg-scrim/70 duration-100 data-ending-style:animate-out data-ending-style:fade-out-0 data-ending-style:fill-mode-forwards supports-backdrop-filter:backdrop-blur-xs data-open:animate-in data-open:fade-in-0 fixed inset-0 isolate z-50",
       props.class,
     )}
   />

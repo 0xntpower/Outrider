@@ -370,13 +370,20 @@ func (s *Service) check(ctx context.Context, id int64, t *task, now time.Time) e
 	}
 	switch {
 	case !now.Before(t.deadline.Add(s.cfg.Grace)):
-		return s.stop(ctx, id, t, RunTimedOut,
-			"the scanner did not end its job by the deadline, so Outrider stopped it "+s.cfg.Grace.String()+" later")
+		return s.stop(ctx, id, t, RunTimedOut, "stopped "+span(s.cfg.Grace)+" past its deadline")
 	case now.Sub(t.changed) >= s.cfg.Stall:
-		return s.stop(ctx, id, t, RunFailed,
-			"the scanner stopped reporting for "+s.cfg.Stall.String()+", so Outrider stopped its job")
+		return s.stop(ctx, id, t, RunFailed, "stopped after "+span(s.cfg.Stall)+" without progress")
 	}
 	return nil
+}
+
+// span writes d as the owner reads it beside a run: whole minutes as
+// "4 min", anything else in whole seconds, as "90 s".
+func span(d time.Duration) string {
+	if d%time.Minute == 0 {
+		return strconv.FormatInt(int64(d/time.Minute), 10) + " min"
+	}
+	return strconv.FormatInt(int64(d.Round(time.Second)/time.Second), 10) + " s"
 }
 
 // noteReadError logs a failure to read the job's status once for each change

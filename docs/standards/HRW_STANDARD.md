@@ -182,8 +182,12 @@ Rule numbers below are written as `HRW 3.2` in text and in commit messages.
   a rule above it, rules between its rows, and no box. The chrome is the Voltz
   dashboard's shell: from `md` a 256px rail on the card surface beside the page,
   holding the mark, the navigation and, at its foot, the theme control and the
-  version, and below `md` a top bar whose button opens the same rail in a drawer
-  (the `Sheet` part) with a focus trap, Escape and a scrim. The page region is the
+  version, and at every width a top bar over the page region, 56px below `md` and
+  64px from it so its rule meets the rail header's. The bar holds the page's
+  breadcrumb trail, which each page fills with itself last, and below `sm` only
+  that last crumb, and below `md` the button that opens the same rail in a drawer
+  (the `Sheet` part) with a focus trap, Escape and a scrim. The trail is a page's
+  way back, so no page draws a back link of its own. The page region is the
   one that scrolls and owns the gutter (16, 24 and 32px), and a page sits in a
   container `max-w-7xl` wide, a form page `max-w-3xl`. Surfaces do not nest: no card
   inside a card without a reason a reviewer can read.
@@ -193,8 +197,10 @@ Rule numbers below are written as `HRW 3.2` in text and in commit messages.
   gradient text are banned.
 - **5.3 (M)** The layout works at 390px wide with no horizontal page scroll, at
   1280px with no table scrolling inside its wrapper, and at 200 percent zoom.
-  Below `md` a table's rows become a card each, every cell its label over its value,
-  so narrowing the window never costs a column.
+  Below `md` a table's rows become a card each, or a ruled row each on a sheet
+  section, so narrowing the window never costs a column. On a card every cell shows
+  its label over its value. A ruled row puts the record's name on its first line and
+  the rest after it, a label only before a value no chip names.
 - **5.4 (M)** Text never wraps mid-word. Short columns (a region, a state, a
   timestamp) are `whitespace-nowrap`, name columns carry a minimum width, and long
   values such as email addresses and branch names are allowed to wrap. A column
@@ -224,13 +230,15 @@ Rule numbers below are written as `HRW 3.2` in text and in commit messages.
   spinner, sets `aria-busy`, disables the control and keeps its label in the DOM. Icon
   buttons dim when busy the same way text buttons do.
 - **6.3 (M)** Status is a chip, the Voltz dashboard's, built on the `Badge` part: tone
-  variants `ok`, `warn`, `bad`, `info` and `muted`, radius `chip`, `mini` text at
-  medium weight, filled and never outlined. A tone is a 10% tint with the tone as
-  text, and muted is the muted surface. The word carries the meaning and the tint is
-  emphasis. Something in motion that the owner started is `info`. The application
-  maps every status, level, severity and mark to a tone in one place. Severity
-  follows the Voltz report's bands: critical is `bad`, high is `warn`, and medium, low
-  and info are `muted`.
+  variants `ok`, `warn`, `bad`, `info` and `muted`, and `neutral`, radius `chip`,
+  `mini` text at medium weight, filled and never outlined. A tone is a 10% tint with
+  the tone as text, muted is the muted surface, and neutral is the muted surface with
+  the foreground as text, for a mark that needs weight and spends no tone. The word
+  carries the meaning and the tint is emphasis. A tone means one thing on a screen,
+  so a mark never takes a severity's tone. Something in motion that the owner started
+  is `info`. The application maps every status, level, severity and mark to a tone in
+  one place. Severity follows the Voltz report's bands: critical is `bad`, high is
+  `warn`, and medium, low and info are `muted`.
 - **6.4 (M)** Forms use `Label` plus `Input`, `Select`, `Textarea` from the primitives,
   wrapped by a `Field` that wires the id, the help text and the error through
   `aria-describedby`. A placeholder never stands in for a label. Native checkbox and
@@ -281,7 +289,9 @@ Rule numbers below are written as `HRW 3.2` in text and in commit messages.
   and loaded, read from the query's own status, never from a loading flag kept by
   hand. A view that handles only the loaded state is unfinished.
 - **7.2 (M)** Loading is a skeleton shaped like the content, not a centred spinner.
-  Empty state copy says what would be here and how to put something here. Error
+  A skeleton and an empty state sit on the surface the loaded content takes: under a
+  sheet section a rule, never a card. Empty state copy says what would be here and
+  how to put something here. Error
   state always offers a retry and names what failed.
 - **7.3 (M)** Inline messaging is the `Alert` part, the Voltz dashboard's banner, in
   `info`, `warn` and `bad` tones: the `card` radius, the tone's icon, and for warn and

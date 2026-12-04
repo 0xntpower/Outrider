@@ -243,7 +243,7 @@ func checkRequest(level job.Level, confirmAttack bool, headers job.Headers) erro
 	}
 	// ValidateHeaders names a header by its position and never quotes it.
 	if err := job.ValidateHeaders(headers); err != nil {
-		return invalid("The session is not valid, " + err.Error() + ". Correct it, or start the scan without a session.")
+		return invalid("Session " + err.Error() + ", or start the scan without a session.")
 	}
 	return nil
 }

@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event"
 import { expect, test, vi } from "vitest"
 import { App } from "~/App"
 import { accepted, type Handler, json, pending, type SentRequest, stubApi } from "~/test/api"
+import { expectTrail, trail } from "~/test/trail"
 
 const example = {
   id: 1,
@@ -108,9 +109,15 @@ test("the scan page shows one row per scanner with its state, phase and version"
   expect(screen.getByText("https://www.example.com/login")).toBeInTheDocument()
 })
 
-test("the scan page goes back to the scan's site", async () => {
+test("the scan page's trail leads from Sites through the scan's site to it", async () => {
   openScan({})
-  expect(await screen.findByRole("link", { name: "Example" })).toHaveAttribute("href", "/sites/1")
+  await expectTrail(
+    [
+      ["Sites", "/"],
+      ["Example", "/sites/1"],
+    ],
+    "Attack scan",
+  )
 })
 
 test("the scan page shows a skeleton while the scan loads", async () => {
@@ -123,16 +130,11 @@ test("a scan that does not exist says so, with the way back to the sites", async
   const alert = await screen.findByRole("alert")
   expect(within(alert).getByText("Scan could not be loaded")).toBeInTheDocument()
   expect(within(alert).getByText("no such scan")).toBeInTheDocument()
-  // The page's own way back, beside the rail's Sites entry.
-  expect(within(screen.getByRole("main")).getByRole("link", { name: "Sites" })).toHaveAttribute(
-    "href",
-    "/",
-  )
+  expect(within(trail()).getByRole("link", { name: "Sites" })).toHaveAttribute("href", "/")
 })
 
 test("a scanner that failed or timed out shows why, and the scan says it may miss findings", async () => {
-  const timedOut =
-    "the scanner did not end its job by the deadline, so Outrider stopped it 4m0s later"
+  const timedOut = "stopped 4 min past its deadline"
   openScan({
     "GET /api/v1/scans/9": json({
       ...completed,
@@ -149,6 +151,7 @@ test("a scanner that failed or timed out shows why, and the scan says it may mis
   const testssl = screen.getByRole("row", { name: /testssl/ })
   expect(within(testssl).getByText("Failed")).toBeInTheDocument()
   expect(within(testssl).getByText("runner restarted")).toBeInTheDocument()
+  expect(screen.getByRole("columnheader", { name: "Details" })).toBeInTheDocument()
   expect(screen.getByText("2 of 3 scanners did not complete")).toBeInTheDocument()
   expect(
     screen.getByText("This scan may be missing findings. The scanners below say why."),
@@ -159,6 +162,14 @@ test("a scan whose scanners all completed has no missing-findings warning", asyn
   openScan({ "GET /api/v1/scans/9": json(completed) })
   await screen.findByRole("row", { name: /zap/ })
   expect(screen.queryByText(/scanners did not complete/)).not.toBeInTheDocument()
+})
+
+test("the scanners table leaves the Details column out when no run has details", async () => {
+  openScan({ "GET /api/v1/scans/9": json(completed) })
+  await screen.findByRole("row", { name: /zap/ })
+  expect(screen.getByRole("columnheader", { name: "Version" })).toBeInTheDocument()
+  expect(screen.queryByRole("columnheader", { name: "Details" })).not.toBeInTheDocument()
+  expect(within(screen.getByRole("row", { name: /zap/ })).getAllByRole("cell")).toHaveLength(4)
 })
 
 test("a failed scan says why", async () => {
@@ -187,7 +198,7 @@ test("in a session scan, zap shows no phase and says so", async () => {
   expect(within(zap).getByText("Not shown in a session scan")).toBeInTheDocument()
 })
 
-test("a stopped run says what it kept, and a stopped zap run that it kept nothing", async () => {
+test("a stopped run's findings are marked partial, and a stopped zap run says it kept none", async () => {
   openScan({
     "GET /api/v1/scans/9": json({
       ...running,
@@ -205,25 +216,22 @@ test("a stopped run says what it kept, and a stopped zap run that it kept nothin
         {
           scanner: "zap",
           state: "timed_out",
-          error: "the scanner did not end its job",
+          error: "stopped 4 min past its deadline",
           started_at: "2026-12-02T09:00:06Z",
         },
       ],
     }),
   })
   const nuclei = await screen.findByRole("row", { name: /nuclei/ })
-  expect(
-    within(nuclei).getByText(
-      "Stopped before it finished. Its findings so far are kept, marked partial.",
-    ),
-  ).toBeInTheDocument()
+  expect(within(nuclei).getByText("Partial")).toHaveAttribute("data-slot", "badge")
+  expect(within(nuclei).queryByText(/kept|marked partial/)).not.toBeInTheDocument()
   const testssl = screen.getByRole("row", { name: /testssl/ })
   expect(within(testssl).getByText("Stopped before it started.")).toBeInTheDocument()
+  expect(within(testssl).queryByText("Partial")).not.toBeInTheDocument()
   const zap = screen.getByRole("row", { name: /zap/ })
-  expect(
-    within(zap).getByText("Stopped before it finished, so it kept no findings."),
-  ).toBeInTheDocument()
-  expect(within(zap).getByText("the scanner did not end its job")).toBeInTheDocument()
+  expect(within(zap).getByText("Kept no findings.")).toBeInTheDocument()
+  expect(within(zap).queryByText("Partial")).not.toBeInTheDocument()
+  expect(within(zap).getByText("stopped 4 min past its deadline")).toBeInTheDocument()
 })
 
 test("the scan page polls every 2 s while the scan is queued or running, and stops after", async () => {
@@ -400,6 +408,11 @@ test("the coverage warning and the refused destinations show, grouped by host", 
     }),
   })
   expect(await screen.findByText("Coverage cut short")).toBeInTheDocument()
+  expect(
+    screen.getByText(
+      "Outrider refused these requests, so what they serve was not scanned. To scan another host, add a start URL on it.",
+    ),
+  ).toBeInTheDocument()
   expect(
     screen.getByRole("heading", { level: 2, name: "Refused destinations" }),
   ).toBeInTheDocument()

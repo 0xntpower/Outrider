@@ -18,7 +18,7 @@ import {
 } from "solid-js"
 import { cancelScan, exportPath, getScan, levelNames, scanEnded, scanKey } from "~/api/scans"
 import { getSite, siteKey } from "~/api/sites"
-import type { Refusal, Run, ScanView } from "~/api/types"
+import type { Refusal, Run, RunState, ScanView } from "~/api/types"
 import { Alert, AlertDescription, AlertTitle } from "~/components/primitives/alert"
 import {
   AlertDialog,
@@ -41,12 +41,12 @@ import {
   TableHeader,
   TableRow,
 } from "~/components/primitives/table"
-import { BackLink } from "~/components/ui/back-link"
 import { Button } from "~/components/ui/button"
 import { Findings } from "~/components/ui/findings"
 import { LoadError } from "~/components/ui/load-error"
 import { Fact, Facts, PageHeader, Section } from "~/components/ui/page"
-import { RunStateBadge, ScanStatusBadge } from "~/components/ui/status-badge"
+import { PageTrail, sitesCrumb } from "~/components/ui/page-trail"
+import { FindingMarkBadge, RunStateBadge, ScanStatusBadge } from "~/components/ui/status-badge"
 import { Time } from "~/components/ui/time"
 
 type CancelMutation = UseMutationResult<undefined, Error, number>
@@ -68,35 +68,45 @@ export function ScanPage() {
   return (
     <Switch>
       <Match when={scan.isPending}>
+        <PageTrail crumbs={[sitesCrumb]} />
         <div role="status" aria-label="Loading the scan" class="flex flex-col gap-6">
-          <Skeleton class="h-5 w-24" />
           <Skeleton class="h-6 w-48" />
           <Card class="gap-3 px-6">
             <Skeleton class="h-5 w-2/3" />
             <Skeleton class="h-5 w-1/2" />
           </Card>
-          <Card class="gap-4 px-6">
+          {/* Rows of the sheet the scanners take, a bar in each column. */}
+          <div class="border-t">
             <Repeat count={3}>
               {() => (
-                <div class="flex gap-6">
-                  <Skeleton class="h-5 w-20" />
-                  <Skeleton class="h-5 w-20" />
-                  <Skeleton class="h-5 flex-1" />
+                <div class="flex flex-wrap items-center gap-y-2 py-3.5 not-last:border-b">
+                  <div class="w-full px-3 md:w-auto lg:w-28">
+                    <Skeleton class="h-5 w-16" />
+                  </div>
+                  <div class="px-3 lg:w-28">
+                    <Skeleton class="h-5 w-16" />
+                  </div>
+                  <div class="px-3 lg:w-56">
+                    <Skeleton class="h-5 w-32" />
+                  </div>
+                  <div class="px-3">
+                    <Skeleton class="h-5 w-12" />
+                  </div>
                 </div>
               )}
             </Repeat>
-          </Card>
+          </div>
         </div>
       </Match>
       <Match when={scan.isLoadingError}>
-        <BackLink href="/">Sites</BackLink>
+        <PageTrail crumbs={[sitesCrumb]} />
         <LoadError title="Scan could not be loaded" query={scan} />
       </Match>
       {/* A failed background refetch keeps the scan the query holds, and the
           polling goes on while the scan it holds has not ended. The page says
           so, since its status and phases may then be out of date. */}
       <Match when={scan.isSuccess || scan.isRefetchError}>
-        <SiteBackLink siteId={scan.data.site_id} />
+        <ScanTrail scan={scan.data} />
         <Show when={scan.isRefetchError}>
           <LoadError variant="warn" title="Scan could not be refreshed" query={scan} />
         </Show>
@@ -162,18 +172,28 @@ function ScanBody(props: { scan: ScanView }) {
   )
 }
 
-/** A link back to the scan's site, named by the site once it has loaded. */
-function SiteBackLink(props: { siteId: number }) {
+/** The scan's trail: Sites, the scan's site, named once it has loaded, and
+ *  the scan. */
+function ScanTrail(props: { scan: ScanView }) {
   const site = useQuery(() => ({
-    queryKey: siteKey(props.siteId),
+    queryKey: siteKey(props.scan.site_id),
     queryFn: ({ queryKey }) => getSite(queryKey[1]),
   }))
   return (
-    <BackLink href={`/sites/${props.siteId}`}>
-      <Show when={site.isSuccess || site.isRefetchError} fallback="Site">
-        {site.data.name}
-      </Show>
-    </BackLink>
+    <PageTrail
+      crumbs={[
+        sitesCrumb,
+        {
+          label: (
+            <Show when={site.isSuccess || site.isRefetchError} fallback="Site">
+              {site.data.name}
+            </Show>
+          ),
+          href: `/sites/${props.scan.site_id}`,
+        },
+        { label: `${levelNames[props.scan.level]} scan` },
+      ]}
+    />
   )
 }
 
@@ -239,35 +259,47 @@ function ScanFacts(props: { scan: ScanView }) {
   )
 }
 
+/** Whether a run in state was stopped before its end. */
+const stopped = (state: RunState) => state === "cancelled" || state === "timed_out"
+
 /** Each scanner's run: its state, its phase and version as the scanner
- *  reports them, and why it failed or what it kept when it stopped early. */
+ *  reports them, and why it failed or what it kept when it stopped early.
+ *  The Details column shows only when a run has details. */
 function Runs(props: { scan: ScanView }) {
+  const details = () =>
+    props.scan.runs.some((run) => (run.error ?? "") !== "" || stopped(run.state))
   return (
     <Section title="Scanners">
-      {/* A sheet under the heading from md, and below md a card per run. */}
-      <div class="md:border-t">
-        <Table>
+      {/* A sheet under the heading, a ruled row per run at every width.
+          Fixed columns from lg, so a phase that changes with each poll moves
+          no column, and Details, or else Version, takes the rest. Between md
+          and lg the page is too narrow for them. */}
+      <div class="border-t">
+        <Table sheet class="lg:table-fixed">
           <TableHeader>
             <TableRow>
-              <TableHead>Scanner</TableHead>
-              <TableHead>State</TableHead>
-              <TableHead>Phase</TableHead>
-              <TableHead>Version</TableHead>
-              <TableHead>Details</TableHead>
+              <TableHead class="lg:w-28">Scanner</TableHead>
+              <TableHead class="lg:w-28">State</TableHead>
+              <TableHead class="lg:w-56">Phase</TableHead>
+              <TableHead class={details() ? "lg:w-24" : undefined}>Version</TableHead>
+              <Show when={details()}>
+                <TableHead>Details</TableHead>
+              </Show>
             </TableRow>
           </TableHeader>
           <TableBody>
             {/* A scan runs each scanner once, so the scanner names its run. */}
             <For each={props.scan.runs} keyed={(run) => run.scanner}>
               {(run) => (
-                <TableRow class="max-md:grid-cols-2">
-                  <TableCell data-label="Scanner" class="font-medium whitespace-nowrap">
-                    {run().scanner}
-                  </TableCell>
-                  <TableCell data-label="State" class="whitespace-nowrap">
+                <TableRow>
+                  <TableCell class="font-medium whitespace-nowrap">{run().scanner}</TableCell>
+                  <TableCell class="whitespace-nowrap">
                     <RunStateBadge state={run().state} />
                   </TableCell>
-                  <TableCell data-label="Phase" class="min-w-24 wrap-anywhere max-md:empty:hidden">
+                  <TableCell
+                    data-label="Phase"
+                    class="wrap-anywhere tabular-nums max-md:empty:hidden"
+                  >
                     <RunPhase run={run()} hasSession={props.scan.has_session} />
                   </TableCell>
                   <TableCell
@@ -276,12 +308,11 @@ function Runs(props: { scan: ScanView }) {
                   >
                     {run().version}
                   </TableCell>
-                  <TableCell
-                    data-label="Details"
-                    class="wrap-anywhere max-md:col-span-2 max-md:empty:hidden"
-                  >
-                    <RunDetails run={run()} />
-                  </TableCell>
+                  <Show when={details()}>
+                    <TableCell class="wrap-anywhere max-md:basis-full max-md:empty:hidden">
+                      <RunDetails run={run()} />
+                    </TableCell>
+                  </Show>
                 </TableRow>
               )}
             </For>
@@ -309,23 +340,24 @@ function RunPhase(props: { run: Run; hasSession: boolean }) {
   )
 }
 
-/** Why the run failed, as the server says it, and what a run stopped before
- *  its end kept: a stopped run keeps its findings so far, marked partial,
- *  but a stopped zap run keeps none. */
+/** Why the run failed or stopped, as the server says it, and what a run
+ *  stopped before its end kept: the Partial mark its findings carry, but a
+ *  stopped zap run keeps none, and one stopped before it started has none. */
 function RunDetails(props: { run: Run }) {
-  const stopped = () => props.run.state === "cancelled" || props.run.state === "timed_out"
-  const kept = () => {
-    if (props.run.started_at === undefined) return "Stopped before it started."
-    if (props.run.scanner === "zap") return "Stopped before it finished, so it kept no findings."
-    return "Stopped before it finished. Its findings so far are kept, marked partial."
-  }
   return (
     <>
       <Show when={props.run.error}>
         {(error) => <p class="first-letter:uppercase">{error()}</p>}
       </Show>
-      <Show when={stopped()}>
-        <p class="text-muted-foreground">{kept()}</p>
+      <Show when={stopped(props.run.state)}>
+        <Switch fallback={<FindingMarkBadge mark="partial" />}>
+          <Match when={props.run.started_at === undefined}>
+            <p class="text-muted-foreground">Stopped before it started.</p>
+          </Match>
+          <Match when={props.run.scanner === "zap"}>
+            <p class="text-muted-foreground">Kept no findings.</p>
+          </Match>
+        </Switch>
       </Show>
     </>
   )
@@ -414,14 +446,13 @@ function Refusals(props: { refusals: Refusal[] }) {
       <Alert variant="warn">
         <AlertTitle>Coverage cut short</AlertTitle>
         <AlertDescription>
-          Outrider kept the scan to the site's own hosts and refused the requests below, so what
-          they serve was not scanned. To scan another host next time, add a start URL on it to the
-          site.
+          Outrider refused these requests, so what they serve was not scanned. To scan another host,
+          add a start URL on it.
         </AlertDescription>
       </Alert>
-      {/* A sheet under the heading from md, and below md a card per host. */}
-      <div class="md:border-t">
-        <Table>
+      {/* A sheet under the heading, a ruled row per host at every width. */}
+      <div class="border-t">
+        <Table sheet>
           <TableHeader>
             <TableRow>
               <TableHead>Host</TableHead>
@@ -434,10 +465,10 @@ function Refusals(props: { refusals: Refusal[] }) {
                 <TableRow>
                   {/* wrap-anywhere: a stacked row's column grows to its
                       min-content, and a host may have no break point. */}
-                  <TableCell data-label="Host" class="min-w-40 align-top font-mono wrap-anywhere">
+                  <TableCell class="min-w-40 align-top font-mono wrap-anywhere">
                     {group().host}
                   </TableCell>
-                  <TableCell data-label="Refused">
+                  <TableCell class="max-md:basis-full">
                     <ul class="flex flex-col gap-0.5">
                       <For each={group().refused} keyed={(r) => `${r.port} ${r.reason}`}>
                         {(r) => <li class="tabular-nums">{`Port ${r().port}, ${r().reason}`}</li>}

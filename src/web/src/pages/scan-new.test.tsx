@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event"
 import { expect, test, vi } from "vitest"
 import { App } from "~/App"
 import { type Handler, json, type SentRequest, sentBody, stubApi } from "~/test/api"
+import { expectTrail } from "~/test/trail"
 
 const example = {
   id: 1,
@@ -218,7 +219,7 @@ test("a refused session is in neither cache while the form shows the refusal", a
 
 test("a refused session shows the server's message and keeps what was typed", async () => {
   const refusal =
-    "The session is not valid, header 2: the value holds #, where nuclei would cut it. Correct it, or start the scan without a session."
+    "Session header 2: remove the # from its value, since nuclei cuts a header there, or start the scan without a session."
   openNewScan({ "POST /api/v1/sites/1/scans": json({ error: refusal, fields: {} }, 400) })
   const user = userEvent.setup()
   const session = await screen.findByRole("textbox", { name: "Session (optional)" })
@@ -248,8 +249,7 @@ test("a session line without a colon is named by its number, never quoted, and n
 })
 
 test("a session line without a colon replaces an earlier refusal from the server", async () => {
-  const refusal =
-    "The session is not valid, header 1: the name is empty. Correct it, or start the scan without a session."
+  const refusal = "Session header 1: enter its name, or start the scan without a session."
   const requests = openNewScan({
     "POST /api/v1/sites/1/scans": json({ error: refusal, fields: {} }, 400),
   })
@@ -269,9 +269,15 @@ test("a session line without a colon replaces an earlier refusal from the server
   expect(starts(requests)).toHaveLength(1)
 })
 
-test("the new scan page goes back to its site", async () => {
+test("the new scan page's trail leads from Sites through its site to it", async () => {
   openNewScan({})
-  expect(await screen.findByRole("link", { name: "Example" })).toHaveAttribute("href", "/sites/1")
+  await expectTrail(
+    [
+      ["Sites", "/"],
+      ["Example", "/sites/1"],
+    ],
+    "Start a scan",
+  )
   expect(screen.getByRole("link", { name: "Cancel" })).toHaveAttribute("href", "/sites/1")
   expect(screen.getByText(/example\.com, www\.example\.com/)).toBeInTheDocument()
 })
@@ -281,10 +287,6 @@ test("a new scan of a site that does not exist says so, with the way back to the
   const alert = await screen.findByRole("alert")
   expect(within(alert).getByText("Site could not be loaded")).toBeInTheDocument()
   expect(within(alert).getByText("no such site")).toBeInTheDocument()
-  // The page's own way back, beside the rail's Sites entry.
-  expect(within(screen.getByRole("main")).getByRole("link", { name: "Sites" })).toHaveAttribute(
-    "href",
-    "/",
-  )
+  await expectTrail([["Sites", "/"]], "Start a scan")
   expect(screen.queryByRole("button", { name: "Start scan" })).not.toBeInTheDocument()
 })

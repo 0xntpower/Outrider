@@ -200,12 +200,12 @@ const (
 // and sends one header of each name. So no value may hold #, no name #, ' or `,
 // and no name may repeat an earlier one in any case.
 //
-// The error names the 1-based position of the first bad header and never
-// holds a value, or a name that failed the check, since either may hold the
+// The error names the 1-based position of the first bad header and what to
+// change in it, and never holds a value, or a name that failed the check, since either may hold the
 // session.
 func ValidateHeaders(h Headers) error {
 	if len(h) > maxHeaders {
-		return fmt.Errorf("header %d: at most %d headers are allowed", maxHeaders+1, maxHeaders)
+		return fmt.Errorf("header %d: remove it and those after it, since a session holds at most %d", maxHeaders+1, maxHeaders)
 	}
 	seen := make(map[string]int, len(h))
 	for i, hd := range h {
@@ -214,7 +214,8 @@ func ValidateHeaders(h Headers) error {
 		}
 		name := strings.ToLower(hd.Name)
 		if first, ok := seen[name]; ok {
-			return fmt.Errorf("header %d: the name repeats header %d's, and a scanner sends one header of each name", i+1, first)
+			// A scanner sends one header of each name.
+			return fmt.Errorf("header %d: remove it or rename it, since header %d has the same name", i+1, first)
 		}
 		seen[name] = i + 1
 	}
@@ -224,15 +225,15 @@ func ValidateHeaders(h Headers) error {
 func (h Header) validate() error {
 	switch {
 	case h.Name == "":
-		return errors.New("the name is empty")
+		return errors.New("enter its name")
 	case !isToken(h.Name) || strings.ContainsAny(h.Name, "#'`"):
-		return errors.New("the name may hold only letters, digits and !$%&*+-.^_|~")
+		return errors.New("use only letters, digits and !$%&*+-.^_|~ in its name")
 	case len(h.Value) > maxHeaderValue:
-		return fmt.Errorf("the value is longer than %d bytes", maxHeaderValue)
+		return fmt.Errorf("shorten its value to %d KiB or less", maxHeaderValue>>10)
 	case !isFieldValue(h.Value):
-		return errors.New("the value holds CR, LF, NUL or another control character")
+		return errors.New("remove CR, LF, NUL and any other control character from its value")
 	case strings.Contains(h.Value, "#"):
-		return errors.New("the value holds #, where nuclei would cut it")
+		return errors.New("remove the # from its value, since nuclei cuts a header there")
 	}
 	return nil
 }

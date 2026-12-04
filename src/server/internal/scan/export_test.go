@@ -16,3 +16,6 @@ func (s *Service) RunPicked(ctx context.Context, sc Scan) {
 	headers, _, _ := s.sessionOf(sc.ID)
 	s.run(ctx, sc, headers)
 }
+
+// Span is span, which writes a run's deadline grace and stall timeout.
+var Span = span

@@ -27,13 +27,12 @@ import {
   TableHeader,
   TableRow,
 } from "~/components/primitives/table"
-import { BackLink } from "~/components/ui/back-link"
 import { Button } from "~/components/ui/button"
 import { Findings } from "~/components/ui/findings"
 import { LoadError } from "~/components/ui/load-error"
 import { EmptyState, Fact, Facts, PageHeader, Section } from "~/components/ui/page"
+import { PageTrail, sitesCrumb } from "~/components/ui/page-trail"
 import { LevelBadge, ScanStatusBadge } from "~/components/ui/status-badge"
-import { TextLink } from "~/components/ui/text-link"
 import { Time } from "~/components/ui/time"
 
 /** One site: its start URLs and scope, its scans, the findings of its latest
@@ -46,48 +45,48 @@ export function SitePage() {
     queryFn: ({ queryKey }) => getSite(queryKey[1]),
   }))
   return (
-    <>
-      <BackLink href="/">Sites</BackLink>
-      <Switch>
-        <Match when={site.isPending}>
-          <div role="status" aria-label="Loading the site" class="flex flex-col gap-6">
-            <Skeleton class="h-6 w-48" />
-            <Card class="gap-3 px-6">
-              <Skeleton class="h-5 w-2/3" />
-              <Skeleton class="h-5 w-1/2" />
-            </Card>
-          </div>
-        </Match>
-        <Match when={site.isLoadingError}>
-          <LoadError title="Site could not be loaded" query={site} />
-        </Match>
-        {/* A failed background refetch keeps the site the query holds, and
-            with it the page and an open delete dialog. */}
-        <Match when={site.isSuccess || site.isRefetchError}>
-          <PageHeader
-            title={site.data.name}
-            actions={
-              <>
-                <a href={`/sites/${site.data.id}/scans/new`} class={buttonVariants()}>
-                  <Radar aria-hidden="true" />
-                  Start a scan
-                </a>
-                <a
-                  href={`/sites/${site.data.id}/edit`}
-                  class={buttonVariants({ variant: "secondary" })}
-                >
-                  <Pencil aria-hidden="true" />
-                  Edit site
-                </a>
-                <DeleteSite site={site.data} />
-              </>
-            }
-          />
-          <SiteDetails site={site.data} />
-          <SiteScans siteId={site.data.id} />
-        </Match>
-      </Switch>
-    </>
+    <Switch>
+      <Match when={site.isPending}>
+        <PageTrail crumbs={[sitesCrumb]} />
+        <div role="status" aria-label="Loading the site" class="flex flex-col gap-6">
+          <Skeleton class="h-6 w-48" />
+          <Card class="gap-3 px-6">
+            <Skeleton class="h-5 w-2/3" />
+            <Skeleton class="h-5 w-1/2" />
+          </Card>
+        </div>
+      </Match>
+      <Match when={site.isLoadingError}>
+        <PageTrail crumbs={[sitesCrumb]} />
+        <LoadError title="Site could not be loaded" query={site} />
+      </Match>
+      {/* A failed background refetch keeps the site the query holds, and
+          with it the page and an open delete dialog. */}
+      <Match when={site.isSuccess || site.isRefetchError}>
+        <PageTrail crumbs={[sitesCrumb, { label: site.data.name }]} />
+        <PageHeader
+          title={site.data.name}
+          actions={
+            <>
+              <a href={`/sites/${site.data.id}/scans/new`} class={buttonVariants()}>
+                <Radar aria-hidden="true" />
+                Start a scan
+              </a>
+              <a
+                href={`/sites/${site.data.id}/edit`}
+                class={buttonVariants({ variant: "secondary" })}
+              >
+                <Pencil aria-hidden="true" />
+                Edit site
+              </a>
+              <DeleteSite site={site.data} />
+            </>
+          }
+        />
+        <SiteDetails site={site.data} />
+        <SiteScans siteId={site.data.id} />
+      </Match>
+    </Switch>
   )
 }
 
@@ -133,17 +132,27 @@ function SiteScans(props: { siteId: number }) {
         </Show>
         <Switch>
           <Match when={scans.isPending}>
-            <Card role="status" aria-label="Loading scans" class="gap-4 px-6">
+            {/* Rows of the sheet the scans take, a bar in each column. */}
+            <div role="status" aria-label="Loading scans" class="border-t">
               <Repeat count={2}>
                 {() => (
-                  <div class="flex gap-6">
-                    <Skeleton class="h-5 w-36" />
-                    <Skeleton class="h-5 flex-1" />
-                    <Skeleton class="h-5 w-20" />
+                  <div class="flex flex-wrap items-center gap-y-2 py-3.5 not-last:border-b">
+                    <div class="w-full px-3 md:w-auto lg:w-48">
+                      <Skeleton class="h-5 w-36" />
+                    </div>
+                    <div class="px-3 lg:w-28">
+                      <Skeleton class="h-5 w-12" />
+                    </div>
+                    <div class="px-3 lg:w-24">
+                      <Skeleton class="h-5 w-8" />
+                    </div>
+                    <div class="px-3">
+                      <Skeleton class="h-5 w-20" />
+                    </div>
                   </div>
                 )}
               </Repeat>
-            </Card>
+            </div>
           </Match>
           <Match when={scans.isLoadingError}>
             <LoadError title="Scans could not be loaded" query={scans} />
@@ -152,23 +161,25 @@ function SiteScans(props: { siteId: number }) {
           <Match when={(scans.isSuccess || scans.isRefetchError) && scans.data.length === 0}>
             <EmptyState>No scans of this site yet. Start a scan to check it.</EmptyState>
           </Match>
-          {/* A sheet under the heading from md, and below md a card per scan. */}
+          {/* A sheet under the heading, a ruled row per scan at every width.
+              Fixed columns from lg, so the table sits alike on every site.
+              Between md and lg the page is too narrow for them. */}
           <Match when={scans.isSuccess || scans.isRefetchError}>
-            <div class="md:border-t">
-              <Table>
+            <div class="border-t">
+              <Table sheet class="lg:table-fixed">
                 <TableHeader>
                   <TableRow>
-                    <TableHead>Queued</TableHead>
-                    <TableHead>Level</TableHead>
-                    <TableHead>Session</TableHead>
+                    <TableHead class="lg:w-48">Queued</TableHead>
+                    <TableHead class="lg:w-28">Level</TableHead>
+                    <TableHead class="lg:w-24">Session</TableHead>
                     <TableHead>Status</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   <For each={scans.data} keyed={(scan) => scan.id}>
                     {(scan) => (
-                      <TableRow class="max-md:grid-cols-2">
-                        <TableCell data-label="Queued" class="whitespace-nowrap tabular-nums">
+                      <TableRow>
+                        <TableCell class="whitespace-nowrap tabular-nums">
                           <a
                             href={`/scans/${scan().id}`}
                             class="font-medium text-foreground underline-offset-4 hover:underline"
@@ -176,13 +187,13 @@ function SiteScans(props: { siteId: number }) {
                             <Time value={scan().queued_at} withTime />
                           </a>
                         </TableCell>
-                        <TableCell data-label="Level" class="whitespace-nowrap">
+                        <TableCell class="whitespace-nowrap">
                           <LevelBadge level={scan().level} />
                         </TableCell>
                         <TableCell data-label="Session" class="whitespace-nowrap">
                           {scan().has_session ? "Yes" : "No"}
                         </TableCell>
-                        <TableCell data-label="Status" class="whitespace-nowrap">
+                        <TableCell class="whitespace-nowrap">
                           <ScanStatusBadge status={scan().status} />
                         </TableCell>
                       </TableRow>
@@ -210,20 +221,11 @@ function SiteFindings(props: { scans: Scan[] }) {
       when={latest()}
       fallback={
         <Section title="Findings">
-          <EmptyState>
-            No scan of this site has completed yet. Its findings show here once one does.
-          </EmptyState>
+          <EmptyState>No completed scan yet.</EmptyState>
         </Section>
       }
     >
-      {(scan) => (
-        <Findings scan={scan()}>
-          <p class="text-muted-foreground">
-            From the <TextLink href={`/scans/${scan().id}`}>latest completed scan</TextLink>, queued{" "}
-            <Time value={scan().queued_at} withTime />.
-          </p>
-        </Findings>
-      )}
+      {(scan) => <Findings scan={scan()} source />}
     </Show>
   )
 }

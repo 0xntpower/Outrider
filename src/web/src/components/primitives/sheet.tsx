@@ -15,7 +15,7 @@ import { cn } from "~/lib/utils"
 
 // Outrider edits to the generated part (HRW 2.4): the close icon is Lucide's
 // X through @lucide/solid rather than an inline copy of its SVG (HRW 2.5),
-// the scrim is the ground colour rather than black (HRW 3.6), as the alert
+// the scrim is the --scrim token rather than black (HRW 3.6), as the alert
 // dialog's is, the panel is the card surface with its hairline and no deep
 // shadow (HRW 5.2), the side panels are at most max-w-xs wide, it has no
 // transition, since it defined no motion to run (HRW 9.1), and text sizes are
@@ -38,7 +38,7 @@ const SheetOverlay = (props: SheetOverlayProps) => (
   <SdkDialogBackdrop
     {...props}
     class={cn(
-      "bg-background/70 supports-backdrop-filter:backdrop-blur-xs fixed inset-0 isolate z-50",
+      "bg-scrim/70 supports-backdrop-filter:backdrop-blur-xs fixed inset-0 isolate z-50",
       props.class,
     )}
   />

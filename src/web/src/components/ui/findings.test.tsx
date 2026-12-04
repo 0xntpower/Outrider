@@ -446,6 +446,7 @@ test("the comparison line links the earlier scan, and a Fixed since section list
   renderFindings({})
   await findingButton("BREACH")
   expect(screen.getByRole("link", { name: "earlier scan" })).toHaveAttribute("href", "/scans/7")
+  expect(screen.getByText(/^Compared with/)).toHaveTextContent(/^Compared with an earlier scan\.$/)
   const fixed = screen.getByRole("region", { name: "Fixed since the earlier scan" })
   expect(within(fixed).getByText("Cookie without HttpOnly")).toBeInTheDocument()
   expect(within(fixed).getByText("Low")).toBeInTheDocument()
@@ -457,9 +458,7 @@ test("the comparison line links the earlier scan, and a Fixed since section list
 test("a Fixed since section with nothing fixed says so", async () => {
   renderFindings({ [findingsPath]: json({ ...view, fixed: [] }) })
   const fixed = await screen.findByRole("region", { name: "Fixed since the earlier scan" })
-  expect(
-    within(fixed).getByText("No finding of the scanners compared is fixed in this scan."),
-  ).toBeInTheDocument()
+  expect(within(fixed).getByText("Nothing fixed since the earlier scan.")).toBeInTheDocument()
 })
 
 test("Fixed since names no scanner, even when the page sees some did not complete", async () => {
@@ -479,12 +478,12 @@ test("Fixed since names no scanner, even when the page sees some did not complet
   )
   const fixed = await screen.findByRole("region", { name: "Fixed since the earlier scan" })
   expect(
-    within(fixed).getByText("Only scanners that completed in both scans are compared."),
+    within(fixed).getByText("Covers scanners that completed in both scans."),
   ).toBeInTheDocument()
   expect(within(fixed).queryByText(/nuclei|testssl/)).toBeNull()
 })
 
-test("Fixed since says only scanners that completed in both scans are compared", async () => {
+test("Fixed since says it covers scanners that completed in both scans", async () => {
   renderFindings(
     {
       [findingsPath]: json({
@@ -496,7 +495,7 @@ test("Fixed since says only scanners that completed in both scans are compared",
   )
   const fixed = await screen.findByRole("region", { name: "Fixed since the earlier scan" })
   expect(
-    within(fixed).getByText("Only scanners that completed in both scans are compared."),
+    within(fixed).getByText("Covers scanners that completed in both scans."),
   ).toBeInTheDocument()
 })
 
@@ -509,7 +508,7 @@ test("with no baseline the comparison line says so, and there is no Fixed since 
       dismissed_count: 0,
     }),
   })
-  expect(await screen.findByText(/^No earlier scan to compare with\./)).toBeInTheDocument()
+  expect(await screen.findByText("No earlier scan to compare with.")).toBeInTheDocument()
   expect(screen.queryByRole("region", { name: /Fixed since/ })).toBeNull()
   const user = userEvent.setup()
   await user.click(screen.getByRole("radio", { name: "New 0" }))
@@ -518,9 +517,10 @@ test("with no baseline the comparison line says so, and there is no Fixed since 
   ).toBeInTheDocument()
 })
 
-test("the findings show a skeleton while they load", async () => {
+test("the findings show a skeleton while they load, as sheet rows rather than a card", async () => {
   renderFindings({ [findingsPath]: pending })
-  expect(await screen.findByRole("status", { name: "Loading findings" })).toBeInTheDocument()
+  const skeleton = await screen.findByRole("status", { name: "Loading findings" })
+  expect(skeleton.closest('[data-slot="card"]')).toBeNull()
 })
 
 test("findings that cannot be loaded say so, and Retry loads them again", async () => {
@@ -542,7 +542,8 @@ test("a scan without findings says so", async () => {
   renderFindings({
     [findingsPath]: json({ has_baseline: false, findings: [], fixed: [], dismissed_count: 0 }),
   })
-  expect(await screen.findByText("No findings in this scan.")).toBeInTheDocument()
+  const empty = await screen.findByText("No findings in this scan.")
+  expect(empty.closest('[data-slot="card"]')).toBeNull()
 })
 
 test("a scan still running without findings says when they come", async () => {

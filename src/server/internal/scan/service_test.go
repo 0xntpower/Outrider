@@ -896,6 +896,21 @@ func TestCancelQueuedScan(t *testing.T) {
 	})
 }
 
+// TestSpan pins how a run's details write the worker's grace and stall
+// timeout: minutes when whole, seconds otherwise, never Go's 4m0s.
+func TestSpan(t *testing.T) {
+	for d, want := range map[time.Duration]string{
+		4 * time.Minute:         "4 min",
+		time.Hour:               "60 min",
+		90 * time.Second:        "90 s",
+		1500 * time.Millisecond: "2 s",
+	} {
+		if got := scan.Span(d); got != want {
+			t.Errorf("Span(%v) = %q, want %q", d, got, want)
+		}
+	}
+}
+
 func TestStalledScannerFails(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFixture(t)
@@ -918,8 +933,8 @@ func TestStalledScannerFails(t *testing.T) {
 		if c := f.dir(nuclei.Name).cancelled(); c != 1 {
 			t.Fatalf("nuclei got %d cancels %v after its job without a status, want 1", c, stall)
 		}
-		if r := wantRun(t, f.get(sc.ID), nuclei.Name, scan.RunFailed); !strings.Contains(r.Error, "stopped reporting") {
-			t.Errorf("nuclei run error = %q, want the stall named", r.Error)
+		if r := wantRun(t, f.get(sc.ID), nuclei.Name, scan.RunFailed); r.Error != "stopped after 4 min without progress" {
+			t.Errorf("nuclei run error = %q, want the stall named in minutes", r.Error)
 		}
 		if c := f.dir(zap.Name).cancelled(); c != 0 {
 			t.Fatal("zap stopped before its own status went unchanged for the stall timeout")
@@ -970,8 +985,9 @@ func TestDeadlineTimesOut(t *testing.T) {
 
 		done := f.get(sc.ID)
 		wantStatus(t, done, scan.Completed)
-		if r := wantRun(t, done, testssl.Name, scan.RunTimedOut); r.Error == "" || r.Phase != "testing ciphers" || r.Version != toolVersion {
-			t.Errorf("testssl run = %+v, want a reason, its last phase and its version", r)
+		if r := wantRun(t, done, testssl.Name, scan.RunTimedOut); r.Error != "stopped 4 min past its deadline" ||
+			r.Phase != "testing ciphers" || r.Version != toolVersion {
+			t.Errorf("testssl run = %+v, want the grace in minutes, its last phase and its version", r)
 		}
 		wantRun(t, done, nuclei.Name, scan.RunTimedOut)
 		stored := f.stored(sc.ID)
