@@ -15,6 +15,7 @@ import {
 } from "~/components/primitives/table"
 import { LoadError } from "~/components/ui/load-error"
 import { EmptyState, PageHeader } from "~/components/ui/page"
+import { PageTrail } from "~/components/ui/page-trail"
 import { Time } from "~/components/ui/time"
 
 /** The start page: every saved site, and the way to add one. */
@@ -22,9 +23,9 @@ export function SitesList() {
   const sites = useQuery(() => ({ queryKey: sitesKey, queryFn: listSites }))
   return (
     <>
+      <PageTrail crumbs={[{ label: "Sites" }]} />
       <PageHeader
         title="Sites"
-        description="A site is a name and the URLs a scan starts from. Scans reach only the hosts of those URLs."
         actions={
           <a href="/sites/new" class={buttonVariants()}>
             <Plus aria-hidden="true" />
@@ -51,7 +52,7 @@ export function SitesList() {
         </Match>
         {/* A failed background refetch keeps the sites the query holds. */}
         <Match when={(sites.isSuccess || sites.isRefetchError) && sites.data.length === 0}>
-          <EmptyState>No sites saved. Add a site to scan it.</EmptyState>
+          <EmptyState card>No sites saved. Add a site to scan it.</EmptyState>
         </Match>
         {/* A table on a card from md, and below md a card per site. */}
         <Match when={sites.isSuccess || sites.isRefetchError}>

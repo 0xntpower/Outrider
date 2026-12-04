@@ -4,6 +4,7 @@ import { expect, test } from "vitest"
 import { App } from "~/App"
 import { type Handler, json, pending, stubApi } from "~/test/api"
 import { stubColorScheme } from "~/test/media"
+import { trail } from "~/test/trail"
 import { followSystemTheme } from "~/theme"
 
 const example = {
@@ -122,6 +123,31 @@ test("the rail says when the sites could not be loaded, and retries on request",
   stubApi({ "GET /api/v1/sites": json([example]) })
   await userEvent.click(within(rail()).getByRole("button", { name: "Retry loading the sites" }))
   expect(await within(rail()).findByRole("link", { name: "Example" })).toBeInTheDocument()
+})
+
+test("the top bar holds the menu button and the page's trail, and the brand is left to the rail", async () => {
+  open("/")
+  // The shell's header, the top bar. A page's own title block is a header
+  // too, inside the page.
+  const bar = screen.getByRole("button", { name: "Open navigation" }).closest("header")
+  if (bar === null) throw new Error("the menu button is not in a header")
+  expect(screen.getByRole("main")).not.toContainElement(bar)
+  expect(bar).toContainElement(trail())
+  expect(await within(trail()).findByText("Sites")).toHaveAttribute("aria-current", "page")
+  expect(within(bar).queryByText("Outrider")).not.toBeInTheDocument()
+})
+
+test("focus runs from the menu button through the trail into the page", async () => {
+  open("/sites/1", { "GET /api/v1/sites/1": json(example), "GET /api/v1/sites/1/scans": pending })
+  const user = userEvent.setup()
+  const start = await screen.findByRole("link", { name: "Start a scan" })
+  screen.getByRole("button", { name: "Open navigation" }).focus()
+  await user.tab()
+  expect(within(trail()).getByRole("link", { name: "Sites" })).toHaveFocus()
+  // The current crumb is no link, so the next stop is the page's first
+  // control.
+  await user.tab()
+  expect(start).toHaveFocus()
 })
 
 test("the top bar opens the navigation in a drawer that holds focus and closes on Escape", async () => {

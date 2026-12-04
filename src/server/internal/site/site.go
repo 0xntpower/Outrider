@@ -64,28 +64,28 @@ var dnsName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-
 // path / where there was none and escaped as url.URL escapes it, and each
 // byte of the query that RFC 3986 does not allow there percent-encoded.
 // ParseURL of a normalized URL returns it unchanged. The error is a short
-// message fit to show the owner.
+// message fit to show the owner, saying what to change.
 func ParseURL(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	switch {
 	case raw == "":
-		return "", errors.New("the URL is empty")
+		return "", errors.New("enter a URL")
 	case strings.Contains(raw, "#"):
-		return "", errors.New("the URL has a fragment, remove the # and what follows it")
+		return "", errors.New("remove the # and what follows it")
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		// The parser's message quotes its own internals. The owner needs only
 		// to know this URL is the one to fix.
-		return "", errors.New("the URL is not a valid URL")
+		return "", errors.New("check the URL for spaces and stray characters")
 	}
 	switch {
 	case u.Scheme != "http" && u.Scheme != "https":
-		return "", errors.New("the URL does not start with http:// or https://")
+		return "", errors.New("start the URL with http:// or https://")
 	case u.Host == "":
-		return "", errors.New("the URL has no host")
+		return "", errors.New("add the host, as in https://example.com/")
 	case u.User != nil:
-		return "", errors.New("the URL holds a user name or password, which a scan cannot use")
+		return "", errors.New("remove the user name and password, which a scan cannot use")
 	}
 	host, err := parseHost(u.Hostname())
 	if err != nil {
@@ -144,18 +144,18 @@ func isHex(c byte) bool {
 func parseHost(host string) (string, error) {
 	for i := range len(host) {
 		if host[i] >= utf8.RuneSelf {
-			return "", errors.New("the host has characters outside ASCII, enter it in its xn-- form")
+			return "", errors.New("enter the host in its xn-- form")
 		}
 	}
 	host = finding.NormalizeHost(host)
 	if addr, err := netip.ParseAddr(host); err == nil {
 		if addr.Zone() != "" {
-			return "", errors.New("the host is an IPv6 address with a zone, which a scan cannot reach")
+			return "", errors.New("remove the zone from the IPv6 address")
 		}
 		return addr.String(), nil
 	}
 	if len(host) > maxHostLen || !dnsName.MatchString(host) {
-		return "", errors.New("the host is not a DNS name or an IP address")
+		return "", errors.New("enter the host as a DNS name or an IP address")
 	}
 	return host, nil
 }
@@ -168,7 +168,7 @@ func parsePort(port, scheme string) (string, error) {
 	}
 	n, err := strconv.ParseUint(port, 10, 16)
 	if err != nil || n == 0 {
-		return "", errors.New("the port is not a number from 1 to 65535")
+		return "", errors.New("enter a port from 1 to 65535")
 	}
 	port = strconv.FormatUint(n, 10)
 	if port == defaultPorts[scheme] {
@@ -239,9 +239,9 @@ func validate(name string, urls []string) (string, []string, error) {
 	clean := make([]string, 0, len(urls))
 	switch {
 	case len(urls) == 0:
-		fields["urls"] = "the site has no URL, add at least one"
+		fields["urls"] = "add at least one start URL"
 	case len(urls) > maxURLs:
-		fields["urls"] = "the site has more than " + strconv.Itoa(maxURLs) + " URLs"
+		fields["urls"] = "enter " + strconv.Itoa(maxURLs) + " start URLs or fewer"
 	default:
 		for i, raw := range urls {
 			u, err := ParseURL(raw)
@@ -260,17 +260,17 @@ func validate(name string, urls []string) (string, []string, error) {
 	return name, clean, nil
 }
 
-// checkName returns what is wrong with name, trimmed already, or "" when
-// nothing is. A name is 1 to 100 characters, counted in runes, with no
+// checkName returns what to change in name, trimmed already, or "" when
+// nothing is wrong. A name is 1 to 100 characters, counted in runes, with no
 // control character.
 func checkName(name string) string {
 	switch {
 	case name == "":
-		return "the name is empty"
+		return "enter a name"
 	case utf8.RuneCountInString(name) > maxNameRunes:
-		return "the name is longer than " + strconv.Itoa(maxNameRunes) + " characters"
+		return "shorten the name to " + strconv.Itoa(maxNameRunes) + " characters or fewer"
 	case strings.ContainsFunc(name, unicode.IsControl):
-		return "the name holds a control character, such as a line break"
+		return "remove line breaks and other control characters from the name"
 	}
 	return ""
 }

@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event"
 import { expect, test, vi } from "vitest"
 import { App } from "~/App"
 import { type Handler, json, pending, type SentRequest, sentBody, stubApi } from "~/test/api"
+import { expectTrail, trail } from "~/test/trail"
 
 const example = {
   id: 1,
@@ -56,9 +57,9 @@ test("a refused site shows each error next to its field, a URL's by its line", a
       {
         error: "the site is not valid",
         fields: {
-          name: "the name is empty",
-          "urls[0]": "the URL does not start with http:// or https://",
-          "urls[1]": "the URL has no host",
+          name: "enter a name",
+          "urls[0]": "start the URL with http:// or https://",
+          "urls[1]": "add the host, as in https://example.com/",
         },
       },
       400,
@@ -74,18 +75,16 @@ test("a refused site shows each error next to its field, a URL's by its line", a
   await user.click(screen.getByRole("button", { name: "Add site" }))
   const name = screen.getByRole("textbox", { name: "Name" })
   await waitFor(() =>
-    expect(name).toHaveAccessibleDescription(expect.stringContaining("the name is empty")),
+    expect(name).toHaveAccessibleDescription(expect.stringContaining("enter a name")),
   )
   expect(name).toBeInvalid()
   const urls = screen.getByRole("textbox", { name: "Start URLs" })
   expect(urls).toBeInvalid()
   expect(urls).toHaveAccessibleDescription(
-    expect.stringContaining(
-      "Line 1, ftp://example.com: the URL does not start with http:// or https://",
-    ),
+    expect.stringContaining("Line 1, ftp://example.com: start the URL with http:// or https://"),
   )
   expect(urls).toHaveAccessibleDescription(
-    expect.stringContaining("Line 3, https://: the URL has no host"),
+    expect.stringContaining("Line 3, https://: add the host, as in https://example.com/"),
   )
   // The owner fixes the lines in place, so what they typed stays.
   expect(urls).toHaveValue("ftp://example.com\n\nhttps://")
@@ -96,7 +95,7 @@ test("a refused site shows each error next to its field, a URL's by its line", a
 test("a problem with the URL list as a whole shows under the URLs", async () => {
   stubApi({
     "POST /api/v1/sites": json(
-      { error: "the site is not valid", fields: { urls: "the site has no URL, add at least one" } },
+      { error: "the site is not valid", fields: { urls: "add at least one start URL" } },
       400,
     ),
   })
@@ -106,9 +105,7 @@ test("a problem with the URL list as a whole shows under the URLs", async () => 
   await user.click(screen.getByRole("button", { name: "Add site" }))
   const urls = screen.getByRole("textbox", { name: "Start URLs" })
   await waitFor(() =>
-    expect(urls).toHaveAccessibleDescription(
-      expect.stringContaining("the site has no URL, add at least one"),
-    ),
+    expect(urls).toHaveAccessibleDescription(expect.stringContaining("add at least one start URL")),
   )
 })
 
@@ -194,19 +191,34 @@ test("a failed background refetch of the site keeps the edit form and what was t
   expect(screen.queryByText("Site could not be loaded")).not.toBeInTheDocument()
 })
 
+test("the add site page's trail leads from Sites to it", async () => {
+  openNewSite()
+  await expectTrail([["Sites", "/"]], "Add site")
+})
+
+test("the edit page's trail leads from Sites through the site to it", async () => {
+  stubApi({ "GET /api/v1/sites/1": json(example) })
+  history.pushState(null, "", "/sites/1/edit")
+  render(() => <App />)
+  await screen.findByRole("textbox", { name: "Name" })
+  await expectTrail(
+    [
+      ["Sites", "/"],
+      ["Example", "/sites/1"],
+    ],
+    "Edit site",
+  )
+})
+
 test("an edit page for a site that does not exist offers the way back", async () => {
   stubApi({ "GET /api/v1/sites/9": json({ error: "no such site", fields: {} }, 404) })
   history.pushState(null, "", "/sites/9/edit")
   render(() => <App />)
   const alert = await screen.findByRole("alert")
   expect(within(alert).getByText("Site could not be loaded")).toBeInTheDocument()
-  // What was not found is the message, and the page's own link is the way back.
   expect(within(alert).getByText("no such site")).toBeInTheDocument()
-  // The page's own way back, beside the rail's Sites entry.
-  expect(within(screen.getByRole("main")).getByRole("link", { name: "Sites" })).toHaveAttribute(
-    "href",
-    "/",
-  )
+  await expectTrail([["Sites", "/"]], "Edit site")
+  expect(within(trail()).getByRole("link", { name: "Sites" })).toHaveAttribute("href", "/")
 })
 
 /** Waits for the rail to show the sites list, then leaves every later read

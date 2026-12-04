@@ -42,10 +42,11 @@ const severities: Record<Severity, { label: string; tone: Tone }> = {
  *  complete in one of the two scans. */
 export type FindingMark = "new" | "partial" | "unknown"
 
-// New is warn, a state the owner has to act on. Partial and unknown are
-// facts about the comparison.
+// New is the neutral chip, stronger than the muted ones without spending a
+// tone: amber is high severity's, and a new high finding carries both.
+// Partial and unknown are facts about the comparison.
 const marks: Record<FindingMark, { label: string; tone: Tone }> = {
-  new: { label: "New", tone: "warn" },
+  new: { label: "New", tone: "neutral" },
   partial: { label: "Partial", tone: "muted" },
   unknown: { label: "Unknown", tone: "muted" },
 }

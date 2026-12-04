@@ -165,24 +165,25 @@ func TestValidateHeadersRejectsInjection(t *testing.T) {
 		name     string
 		headers  job.Headers
 		position int
+		says     string
 	}{
-		{"empty name", job.Headers{good, {Name: "", Value: "tok3n"}}, 2},
-		{"space in name", job.Headers{{Name: "X Session", Value: "tok3n"}}, 1},
-		{"colon in name", job.Headers{good, {Name: "Authorization: Bearer tok3n", Value: ""}}, 2},
-		{"non-ASCII name", job.Headers{{Name: "X-Sessión", Value: "tok3n"}}, 1},
-		{"CR in value", job.Headers{good, {Name: "X-Two", Value: "b"}, {Name: "X-Three", Value: "tok3n\rX: y"}}, 3},
-		{"LF in value", job.Headers{{Name: "Cookie", Value: "tok3n\nSet-Cookie: y"}}, 1},
-		{"NUL in value", job.Headers{good, {Name: "Cookie", Value: "tok3n\x00"}}, 2},
-		{"more than 10 headers", eleven, 11},
-		{"value over 8 KiB", job.Headers{{Name: "Cookie", Value: "tok3n" + strings.Repeat("a", 8*1024)}}, 1},
+		{"empty name", job.Headers{good, {Name: "", Value: "tok3n"}}, 2, "enter its name"},
+		{"space in name", job.Headers{{Name: "X Session", Value: "tok3n"}}, 1, "use only letters, digits and !$%&*+-.^_|~ in its name"},
+		{"colon in name", job.Headers{good, {Name: "Authorization: Bearer tok3n", Value: ""}}, 2, "use only letters, digits and !$%&*+-.^_|~ in its name"},
+		{"non-ASCII name", job.Headers{{Name: "X-Sessión", Value: "tok3n"}}, 1, "use only letters, digits and !$%&*+-.^_|~ in its name"},
+		{"CR in value", job.Headers{good, {Name: "X-Two", Value: "b"}, {Name: "X-Three", Value: "tok3n\rX: y"}}, 3, "remove CR, LF, NUL and any other control character from its value"},
+		{"LF in value", job.Headers{{Name: "Cookie", Value: "tok3n\nSet-Cookie: y"}}, 1, "remove CR, LF, NUL and any other control character from its value"},
+		{"NUL in value", job.Headers{good, {Name: "Cookie", Value: "tok3n\x00"}}, 2, "remove CR, LF, NUL and any other control character from its value"},
+		{"more than 10 headers", eleven, 11, "remove it and those after it, since a session holds at most 10"},
+		{"value over 8 KiB", job.Headers{{Name: "Cookie", Value: "tok3n" + strings.Repeat("a", 8*1024)}}, 1, "shorten its value to 8 KiB or less"},
 		// nuclei cuts a header at its first #, reads ' and ` in a name as
 		// quotes, and sends one header of each name.
-		{"# in value", job.Headers{good, {Name: "Cookie2", Value: "a=tok3n#frag"}}, 2},
-		{"# in name", job.Headers{{Name: "X-A#B", Value: "tok3n"}}, 1},
-		{"' in name", job.Headers{{Name: "X-A'B", Value: "tok3n"}}, 1},
-		{"` in name", job.Headers{good, {Name: "X-A`B", Value: "tok3n"}}, 2},
-		{"repeated name", job.Headers{good, {Name: "Cookie", Value: "tok3n"}}, 2},
-		{"repeated name in another case", job.Headers{good, {Name: "X-Token", Value: "x"}, {Name: "cookie", Value: "tok3n"}}, 3},
+		{"# in value", job.Headers{good, {Name: "Cookie2", Value: "a=tok3n#frag"}}, 2, "remove the # from its value, since nuclei cuts a header there"},
+		{"# in name", job.Headers{{Name: "X-A#B", Value: "tok3n"}}, 1, "use only letters, digits and !$%&*+-.^_|~ in its name"},
+		{"' in name", job.Headers{{Name: "X-A'B", Value: "tok3n"}}, 1, "use only letters, digits and !$%&*+-.^_|~ in its name"},
+		{"` in name", job.Headers{good, {Name: "X-A`B", Value: "tok3n"}}, 2, "use only letters, digits and !$%&*+-.^_|~ in its name"},
+		{"repeated name", job.Headers{good, {Name: "Cookie", Value: "tok3n"}}, 2, "remove it or rename it, since header 1 has the same name"},
+		{"repeated name in another case", job.Headers{good, {Name: "X-Token", Value: "x"}, {Name: "cookie", Value: "tok3n"}}, 3, "remove it or rename it, since header 1 has the same name"},
 	}
 	for _, c := range refused {
 		t.Run(c.name, func(t *testing.T) {
@@ -190,8 +191,8 @@ func TestValidateHeadersRejectsInjection(t *testing.T) {
 			if err == nil {
 				t.Fatal("ValidateHeaders succeeded")
 			}
-			if want := "header " + strconv.Itoa(c.position) + ":"; !strings.Contains(err.Error(), want) {
-				t.Fatalf("error %q does not name %q", err, want)
+			if want := "header " + strconv.Itoa(c.position) + ": " + c.says; err.Error() != want {
+				t.Fatalf("error %q, want %q", err, want)
 			}
 			if strings.Contains(err.Error(), "tok3n") {
 				t.Fatalf("error %q shows the session", err)

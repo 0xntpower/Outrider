@@ -18,11 +18,11 @@ import {
 import { RadioGroup, RadioGroupItem } from "~/components/primitives/radio-group"
 import { Skeleton } from "~/components/primitives/skeleton"
 import { Textarea } from "~/components/primitives/textarea"
-import { BackLink } from "~/components/ui/back-link"
 import { Button } from "~/components/ui/button"
 import { FormField } from "~/components/ui/form-field"
 import { LoadError } from "~/components/ui/load-error"
 import { PageHeader } from "~/components/ui/page"
+import { PageTrail, sitesCrumb } from "~/components/ui/page-trail"
 
 /** The form that starts a scan of a site, in the narrow column a form
  *  takes. */
@@ -37,24 +37,30 @@ export function NewScanPage() {
     <div class="mx-auto flex w-full max-w-3xl flex-col gap-6">
       <Switch>
         <Match when={site.isPending}>
+          <PageTrail crumbs={[sitesCrumb]} />
           <div role="status" aria-label="Loading the site" class="flex flex-col gap-6">
-            <Skeleton class="h-5 w-24" />
             <Skeleton class="h-6 w-48" />
-            <Card class="gap-5 px-6">
+            <Card class="gap-5 px-6 max-sm:[--card-spacing:--spacing(4)]">
               <Skeleton class="h-20 w-full" />
               <Skeleton class="h-24 w-full" />
             </Card>
           </div>
         </Match>
         <Match when={site.isLoadingError}>
-          <BackLink href="/">Sites</BackLink>
+          <PageTrail crumbs={[sitesCrumb, { label: "Start a scan" }]} />
           <PageHeader title="Start a scan" />
           <LoadError title="Site could not be loaded" query={site} />
         </Match>
         {/* A failed background refetch keeps the site the query holds, so the
             form, and what the owner typed in it, stays. */}
         <Match when={site.isSuccess || site.isRefetchError}>
-          <BackLink href={`/sites/${site.data.id}`}>{site.data.name}</BackLink>
+          <PageTrail
+            crumbs={[
+              sitesCrumb,
+              { label: site.data.name, href: `/sites/${site.data.id}` },
+              { label: "Start a scan" },
+            ]}
+          />
           <PageHeader
             title="Start a scan"
             description={
@@ -156,7 +162,9 @@ function ScanForm(props: { site: Site }) {
   }
 
   return (
-    <Card>
+    // The card's dense padding below sm, so a phone gives the attack warning
+    // and the fields their width.
+    <Card class="max-sm:[--card-spacing:--spacing(4)]">
       <CardContent>
         <form class="flex flex-col gap-5" onSubmit={submit} novalidate>
           <div class="flex flex-col gap-2">

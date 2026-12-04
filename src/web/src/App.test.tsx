@@ -2,6 +2,7 @@ import { render, screen } from "@solidjs/testing-library"
 import userEvent from "@testing-library/user-event"
 import { expect, test, vi } from "vitest"
 import { json, pending, stubApi } from "~/test/api"
+import { expectTrail } from "~/test/trail"
 import { App } from "./App"
 
 test("the rail shows the running version", async () => {
@@ -45,5 +46,6 @@ test("an unknown address says there is no page there", async () => {
   history.pushState(null, "", "/no-such-page")
   render(() => <App />)
   expect(await screen.findByRole("heading", { name: "Page not found" })).toBeInTheDocument()
+  await expectTrail([], "Page not found")
   expect(screen.getByRole("link", { name: "Go to the sites list" })).toHaveAttribute("href", "/")
 })

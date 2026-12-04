@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event"
 import { expect, test, vi } from "vitest"
 import { App } from "~/App"
 import { type Handler, json, noContent, pending, stubApi } from "~/test/api"
+import { expectTrail, trail } from "~/test/trail"
 
 const example = {
   id: 1,
@@ -111,7 +112,9 @@ test("the scans poll every 5 s while one is queued or running, and stop when non
 
 test("the site page shows a skeleton while its scans load", async () => {
   openSite({ "GET /api/v1/sites/1/scans": pending })
-  expect(await screen.findByRole("status", { name: "Loading scans" })).toBeInTheDocument()
+  const skeleton = await screen.findByRole("status", { name: "Loading scans" })
+  // Sheet rows, as the loaded scans are, not a card.
+  expect(skeleton.closest('[data-slot="card"]')).toBeNull()
 })
 
 test("a poll of the scans that fails says so above the scans it last loaded", async () => {
@@ -142,17 +145,26 @@ test("a poll of the scans that fails says so above the scans it last loaded", as
   expect(screen.queryByRole("row", { name: /Attack/ })).not.toBeInTheDocument()
 })
 
-test("a site that does not exist says so", async () => {
+test("the top bar's trail leads from Sites to the site", async () => {
+  openSite({})
+  await expectTrail([["Sites", "/"]], "Example")
+})
+
+test("a site that does not exist says so, and the trail leads back to the sites", async () => {
   openSite({ "GET /api/v1/sites/1": json({ error: "no such site", fields: {} }, 404) })
   const alert = await screen.findByRole("alert")
   expect(within(alert).getByText("Site could not be loaded")).toBeInTheDocument()
-  // What was not found is the message, and the page's own link is the way back.
   expect(within(alert).getByText("no such site")).toBeInTheDocument()
-  // The page's own way back, beside the rail's Sites entry.
-  expect(within(screen.getByRole("main")).getByRole("link", { name: "Sites" })).toHaveAttribute(
-    "href",
-    "/",
+  expect(within(trail()).getByRole("link", { name: "Sites" })).toHaveAttribute("href", "/")
+})
+
+test("a site with no scans says so on the sheet the scans would take, not on a card", async () => {
+  openSite({ "GET /api/v1/sites/1/scans": json([]) })
+  const scans = await screen.findByRole("region", { name: "Scans" })
+  const empty = await within(scans).findByText(
+    "No scans of this site yet. Start a scan to check it.",
   )
+  expect(empty.closest('[data-slot="card"]')).toBeNull()
 })
 
 test("a failed refetch keeps the site, its scans and an open delete dialog", async () => {
@@ -304,10 +316,14 @@ test("the site page shows the findings of its latest completed scan", async () =
   expect(
     await within(section).findByRole("button", { name: /Exposed Git configuration/ }),
   ).toBeInTheDocument()
-  expect(within(section).getByRole("link", { name: "latest completed scan" })).toHaveAttribute(
+  // One line: the scan the findings are from, its date linked, and the lack
+  // of an earlier scan to compare with.
+  const from = within(section).getByText(/^From the scan of /)
+  expect(from.querySelector('time[datetime="2026-12-01T09:00:00Z"]')?.closest("a")).toHaveAttribute(
     "href",
     "/scans/8",
   )
+  expect(from).toHaveTextContent(/^From the scan of .+\. No earlier scan to compare with\.$/)
   // The running scan, newer, has no findings read for the site page.
   expect(requests.map((r) => r.path)).not.toContain("/api/v1/scans/9/findings")
 })
@@ -315,9 +331,6 @@ test("the site page shows the findings of its latest completed scan", async () =
 test("a site with no completed scan says where its findings will show", async () => {
   openSite({ "GET /api/v1/sites/1/scans": json([running]) })
   const section = await screen.findByRole("region", { name: "Findings" })
-  expect(
-    within(section).getByText(
-      "No scan of this site has completed yet. Its findings show here once one does.",
-    ),
-  ).toBeInTheDocument()
+  const empty = within(section).getByText("No completed scan yet.")
+  expect(empty.closest('[data-slot="card"]')).toBeNull()
 })

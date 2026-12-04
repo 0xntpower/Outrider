@@ -138,12 +138,12 @@ func TestCreateScanValidates(t *testing.T) {
 			http.StatusBadRequest, unconfirm},
 		{"CR and LF in a header", sitePath(secure.ID),
 			`{"level":"safe","headers":[{"name":"Cookie","value":"sid=` + secret + `\r\nX-Admin: 1"}]}`,
-			http.StatusBadRequest, "The session is not valid, header 1: the value holds CR, LF, NUL or another control " +
-				"character. Correct it, or start the scan without a session."},
+			http.StatusBadRequest, "Session header 1: remove CR, LF, NUL and any other control character from its value, " +
+				"or start the scan without a session."},
 		{"LF in the second header", sitePath(secure.ID),
 			`{"level":"safe","headers":[{"name":"Cookie","value":"sid=1"},{"name":"X-Token","value":"` + secret + `\nX: 1"}]}`,
-			http.StatusBadRequest, "The session is not valid, header 2: the value holds CR, LF, NUL or another control " +
-				"character. Correct it, or start the scan without a session."},
+			http.StatusBadRequest, "Session header 2: remove CR, LF, NUL and any other control character from its value, " +
+				"or start the scan without a session."},
 		{"a session on a site with an http URL", sitePath(mixed.ID),
 			`{"level":"safe","headers":[{"name":"Cookie","value":"sid=` + secret + `"}]}`,
 			http.StatusBadRequest, "A scan with a session runs over HTTPS only, and the site has plain HTTP URLs: " +
@@ -380,8 +380,8 @@ func TestScanResponsesNeverContainSessionValue(t *testing.T) {
 		}
 		wantError(t, clean(a.do(http.MethodPost, sitePath(shop.ID),
 			`{"level":"safe","headers":[{"name":"Cookie","value":"sid=`+secret+`\r\n"}]}`)), http.StatusBadRequest,
-			"The session is not valid, header 1: the value holds CR, LF, NUL or another control character. "+
-				"Correct it, or start the scan without a session.")
+			"Session header 1: remove CR, LF, NUL and any other control character from its value, "+
+				"or start the scan without a session.")
 		synctest.Wait()
 
 		// While it runs, with the session in its jobs.

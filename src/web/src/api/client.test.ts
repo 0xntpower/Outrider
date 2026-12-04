@@ -88,7 +88,7 @@ test("apiFetch says when the server cannot be reached", async () => {
 test("apiFetch builds an ApiError from the error body", async () => {
   stubApi({
     "POST /api/v1/sites": json(
-      { error: "the site is not valid", fields: { name: "the name is empty" } },
+      { error: "the site is not valid", fields: { name: "enter a name" } },
       400,
     ),
   })
@@ -99,7 +99,7 @@ test("apiFetch builds an ApiError from the error body", async () => {
   expect(error).toMatchObject({
     status: 400,
     message: "the site is not valid",
-    fields: { name: "the name is empty" },
+    fields: { name: "enter a name" },
   })
 })
 

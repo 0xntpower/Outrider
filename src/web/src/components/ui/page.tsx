@@ -59,13 +59,24 @@ export function Section(
   )
 }
 
-/** What a view would hold and how to put something there, in a card, for a
- *  list or a page with nothing to show (HRW 7.2). */
-export function EmptyState(props: ParentProps) {
+/** What a view would hold and how to put something there (HRW 7.2), on the
+ *  surface its content takes once loaded, so nothing changes shape when data
+ *  lands: under a sheet section a rule over the centred line, and with card,
+ *  for a list that is a card, a card. */
+export function EmptyState(props: ParentProps<{ card?: boolean }>) {
   return (
-    <Card class="items-center px-6 py-10 text-center">
-      <p class="max-w-md text-muted-foreground">{props.children}</p>
-    </Card>
+    <Show
+      when={props.card}
+      fallback={
+        <p class="border-t px-3 py-10 text-center text-balance text-muted-foreground">
+          {props.children}
+        </p>
+      }
+    >
+      <Card class="items-center px-6 py-10 text-center">
+        <p class="max-w-md text-balance text-muted-foreground">{props.children}</p>
+      </Card>
+    </Show>
   )
 }
 

@@ -10,16 +10,17 @@ import { Card, CardContent } from "~/components/primitives/card"
 import { Input } from "~/components/primitives/input"
 import { Skeleton } from "~/components/primitives/skeleton"
 import { Textarea } from "~/components/primitives/textarea"
-import { BackLink } from "~/components/ui/back-link"
 import { Button } from "~/components/ui/button"
 import { FormField } from "~/components/ui/form-field"
 import { LoadError } from "~/components/ui/load-error"
 import { PageHeader } from "~/components/ui/page"
+import { PageTrail, sitesCrumb } from "~/components/ui/page-trail"
 
 /** The form that adds a site, in the narrow column a form takes. */
 export function NewSitePage() {
   return (
     <div class="mx-auto flex w-full max-w-3xl flex-col gap-6">
+      <PageTrail crumbs={[sitesCrumb, { label: "Add site" }]} />
       <PageHeader title="Add site" />
       <SiteForm />
     </div>
@@ -36,21 +37,33 @@ export function EditSitePage() {
   }))
   return (
     <div class="mx-auto flex w-full max-w-3xl flex-col gap-6">
-      <BackLink href="/">Sites</BackLink>
       <PageHeader title="Edit site" />
       <Switch>
         <Match when={site.isPending}>
-          <Card role="status" aria-label="Loading the site" class="gap-5 px-6">
+          <PageTrail crumbs={[sitesCrumb, { label: "Edit site" }]} />
+          <Card
+            role="status"
+            aria-label="Loading the site"
+            class="gap-5 px-6 max-sm:[--card-spacing:--spacing(4)]"
+          >
             <Skeleton class="h-14 w-full" />
             <Skeleton class="h-32 w-full" />
           </Card>
         </Match>
         <Match when={site.isLoadingError}>
+          <PageTrail crumbs={[sitesCrumb, { label: "Edit site" }]} />
           <LoadError title="Site could not be loaded" query={site} />
         </Match>
         {/* A failed background refetch keeps the site the query holds, so
             the form, and what the owner typed in it, stays. */}
         <Match when={site.isSuccess || site.isRefetchError}>
+          <PageTrail
+            crumbs={[
+              sitesCrumb,
+              { label: site.data.name, href: `/sites/${site.data.id}` },
+              { label: "Edit site" },
+            ]}
+          />
           <SiteForm site={site.data} />
         </Match>
       </Switch>
@@ -143,7 +156,8 @@ function SiteForm(props: { site?: Site }) {
   }
 
   return (
-    <Card>
+    // The card's dense padding below sm, so a phone keeps the field's width.
+    <Card class="max-sm:[--card-spacing:--spacing(4)]">
       <CardContent>
         <form class="flex flex-col gap-5" onSubmit={submit} novalidate>
           <FormField label="Name" help="Up to 100 characters." errors={nameErrors()}>

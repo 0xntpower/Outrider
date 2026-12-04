@@ -161,6 +161,34 @@ func TestCreateValidates(t *testing.T) {
 	create(t, s, strings.Repeat("é", 100), urlsOf(20)...)
 }
 
+// TestValidationSaysWhatToDo pins the messages the owner reads beside the
+// form's fields. Each says what to change, not what is wrong.
+func TestValidationSaysWhatToDo(t *testing.T) {
+	cases := []struct {
+		site        string
+		urls        []string
+		field, want string
+	}{
+		{"", []string{"https://example.com/"}, "name", "enter a name"},
+		{strings.Repeat("é", 101), []string{"https://example.com/"}, "name", "shorten the name to 100 characters or fewer"},
+		{"Shop\nOther", []string{"https://example.com/"}, "name", "remove line breaks and other control characters from the name"},
+		{"Shop", nil, "urls", "add at least one start URL"},
+		{"Shop", urlsOf(21), "urls", "enter 20 start URLs or fewer"},
+		{"Shop", []string{"https://example.com/", "ftp://example.com/"}, "urls[1]", "start the URL with http:// or https://"},
+	}
+	s, _, _ := newStore(t)
+	for _, tc := range cases {
+		_, err := s.Create(t.Context(), tc.site, tc.urls)
+		invalid, ok := errors.AsType[*site.ValidationError](err)
+		if !ok {
+			t.Fatalf("Create(%q) = %v, want a *site.ValidationError", tc.site, err)
+		}
+		if got := invalid.Fields[tc.field]; got != tc.want {
+			t.Errorf("Create(%q) fields[%s] = %q, want %q", tc.site, tc.field, got, tc.want)
+		}
+	}
+}
+
 func TestNameTakenIsCaseInsensitive(t *testing.T) {
 	s, _, _ := newStore(t)
 	shop := create(t, s, "Shop", "https://shop.example/")

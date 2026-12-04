@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event"
 import { expect, test, vi } from "vitest"
 import { App } from "~/App"
 import { type Handler, json, pending, stubApi } from "~/test/api"
+import { expectTrail } from "~/test/trail"
 
 const example = {
   id: 1,
@@ -27,10 +28,17 @@ test("the sites list shows a skeleton while it loads", async () => {
   expect(screen.queryByRole("table")).not.toBeInTheDocument()
 })
 
-test("an empty sites list says how to add a site", async () => {
+test("the top bar's trail is Sites alone, the current page", async () => {
+  stubApi({ "GET /api/v1/sites": json([example]) })
+  render(() => <App />)
+  await expectTrail([], "Sites")
+})
+
+test("an empty sites list says how to add a site, on a card as the list would be", async () => {
   stubApi({ "GET /api/v1/sites": json([]) })
   render(() => <App />)
-  expect(await screen.findByText("No sites saved. Add a site to scan it.")).toBeInTheDocument()
+  const empty = await screen.findByText("No sites saved. Add a site to scan it.")
+  expect(empty.closest('[data-slot="card"]')).not.toBeNull()
   expect(screen.getByRole("link", { name: "Add site" })).toHaveAttribute("href", "/sites/new")
   expect(screen.queryByRole("table")).not.toBeInTheDocument()
 })

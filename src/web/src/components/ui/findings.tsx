@@ -28,7 +28,6 @@ import {
   AccordionTrigger,
 } from "~/components/primitives/accordion"
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "~/components/primitives/alert"
-import { Card } from "~/components/primitives/card"
 import { RadioGroup, RadioGroupSegment } from "~/components/primitives/radio-group"
 import { Skeleton } from "~/components/primitives/skeleton"
 import { Textarea } from "~/components/primitives/textarea"
@@ -38,6 +37,7 @@ import { LoadError } from "~/components/ui/load-error"
 import { EmptyState, Section } from "~/components/ui/page"
 import { FindingMarkBadge, SeverityBadge } from "~/components/ui/status-badge"
 import { TextLink } from "~/components/ui/text-link"
+import { Time } from "~/components/ui/time"
 import { cn } from "~/lib/utils"
 
 /** Which findings the list shows: all but the dismissed ones, the new ones
@@ -65,14 +65,15 @@ function earlierFindings(queryClient: QueryClient, scanId: number): FindingsView
 /**
  * A scan's findings: the comparison with its baseline, a filter for all, new
  * and dismissed, each finding opening to its details and its dismissal, and
- * what the scan no longer finds. children go under the heading.
+ * what the scan no longer finds. With source, for a page that is not the
+ * scan's own, the comparison line opens with the scan they are from.
  *
  * The findings are not polled. A scanner's findings are stored once when its
  * run ends, so the query's key counts the scan's ended runs, which the scan
  * page's own poll keeps current, and the findings are read again exactly
  * when a run ends. A dismissal reads every scan's findings again.
  */
-export function Findings(props: ParentProps<{ scan: Scan }>) {
+export function Findings(props: { scan: Scan; source?: boolean }) {
   const ended = () => props.scan.runs.filter((run) => runEnded(run.state)).length
   const queryClient = useQueryClient()
   const findings = useQuery(() => {
@@ -95,19 +96,23 @@ export function Findings(props: ParentProps<{ scan: Scan }>) {
   return (
     <>
       <Section title="Findings">
-        {props.children}
         <Switch>
           <Match when={findings.isPending}>
-            <Card role="status" aria-label="Loading findings" class="gap-4 px-6">
+            {/* Rows of the sheet the findings take: a severity chip, then a
+                title over its facts. */}
+            <div role="status" aria-label="Loading findings" class="border-t">
               <Repeat count={3}>
                 {() => (
-                  <div class="flex gap-3">
+                  <div class="flex items-start gap-3 px-3 py-3 not-last:border-b">
                     <Skeleton class="h-5 w-16" />
-                    <Skeleton class="h-5 flex-1" />
+                    <div class="flex flex-1 flex-col gap-1.5">
+                      <Skeleton class="h-5 w-2/3" />
+                      <Skeleton class="h-4 w-1/3" />
+                    </div>
                   </div>
                 )}
               </Repeat>
-            </Card>
+            </div>
           </Match>
           <Match when={findings.isLoadingError}>
             <LoadError title="Findings could not be loaded" query={findings} />
@@ -118,7 +123,7 @@ export function Findings(props: ParentProps<{ scan: Scan }>) {
             <Show when={findings.isRefetchError}>
               <LoadError variant="warn" title="Findings could not be refreshed" query={findings} />
             </Show>
-            <FindingsList view={findings.data} scan={props.scan} />
+            <FindingsList view={findings.data} scan={props.scan} source={props.source === true} />
           </Match>
         </Switch>
       </Section>
@@ -131,7 +136,7 @@ export function Findings(props: ParentProps<{ scan: Scan }>) {
 
 /** The comparison line, the filter, the notice of the last dismissal change
  *  and the findings the filter shows. */
-function FindingsList(props: { view: FindingsView; scan: Scan }) {
+function FindingsList(props: { view: FindingsView; scan: Scan; source: boolean }) {
   const noticeId = createUniqueId()
   const [filter, setFilter] = createSignal<Filter>("all")
   const [change, setChange] = createSignal<Change>()
@@ -151,7 +156,7 @@ function FindingsList(props: { view: FindingsView; scan: Scan }) {
   }
   return (
     <>
-      <Comparison view={props.view} />
+      <Comparison view={props.view} from={props.source ? props.scan : undefined} />
       <Show when={props.view.findings.length > 0}>
         <RadioGroup
           aria-label="Findings to show"
@@ -214,26 +219,35 @@ function emptyText(filter: Filter, view: FindingsView, ended: boolean): string {
   return "Every finding is dismissed. Choose Dismissed to list them."
 }
 
-/** What new and fixed are measured against: the baseline, linked, or the
- *  lack of one and what would make one. */
-function Comparison(props: { view: FindingsView }) {
+/** What new and fixed are measured against, in one line: the baseline,
+ *  linked, or the lack of one. With from, the line opens with that scan,
+ *  the one the findings are from, its date linked. */
+function Comparison(props: { view: FindingsView; from: Scan | undefined }) {
+  const baseline = () => (props.view.has_baseline ? props.view.baseline_scan_id : undefined)
+  const earlier = (id: number) => <TextLink href={`/scans/${id}`}>earlier scan</TextLink>
   return (
-    <Show
-      when={props.view.has_baseline ? props.view.baseline_scan_id : undefined}
-      fallback={
-        <p class="text-muted-foreground">
-          No earlier scan to compare with. The next completed scan of the same level, session and
-          hosts marks what is new and fixed.
-        </p>
-      }
-    >
-      {(id) => (
-        <p class="text-muted-foreground">
-          Compared with an <TextLink href={`/scans/${id()}`}>earlier scan</TextLink> of the same
-          level, session and hosts.
-        </p>
-      )}
-    </Show>
+    <p class="text-muted-foreground">
+      <Show
+        when={props.from}
+        fallback={
+          <Show when={baseline()} fallback="No earlier scan to compare with.">
+            {(id) => <>Compared with an {earlier(id())}.</>}
+          </Show>
+        }
+      >
+        {(scan) => (
+          <>
+            From the scan of{" "}
+            <TextLink href={`/scans/${scan().id}`}>
+              <Time value={scan().queued_at} withTime />
+            </TextLink>
+            <Show when={baseline()} fallback=". No earlier scan to compare with.">
+              {(id) => <>, compared with an {earlier(id())}.</>}
+            </Show>
+          </>
+        )}
+      </Show>
+    </p>
   )
 }
 
@@ -323,7 +337,7 @@ function FindingItem(props: {
     <AccordionItem value={String(props.finding.id)}>
       {/* min-w-0: a flex item keeps its min-content width, which a title
           with no break point would hold wider than a phone. */}
-      <AccordionTrigger class="min-w-0 gap-3 px-2">
+      <AccordionTrigger class="min-w-0 gap-3 px-3">
         <FindingSummary finding={props.finding}>
           <Show when={props.finding.new}>
             <FindingMarkBadge mark="new" />
@@ -336,9 +350,9 @@ function FindingItem(props: {
           </Show>
         </FindingSummary>
       </AccordionTrigger>
-      {/* From md the details start under the title: the trigger's px-2, the
+      {/* From md the details start under the title: the trigger's px-3, the
           severity badge's w-16 and the gap-3 after it. */}
-      <AccordionContent class="px-2 md:pl-21">
+      <AccordionContent class="px-3 md:pl-22">
         <FindingDetails
           finding={props.finding}
           siteId={props.siteId}
@@ -437,7 +451,7 @@ function FindingDetails(props: {
                       when={isWebAddress(reference)}
                       fallback={<span class="font-mono">{reference}</span>}
                     >
-                      <TextLink href={reference} target="_blank" rel="noreferrer">
+                      <TextLink href={reference} target="_blank" rel="noreferrer" class="font-mono">
                         {reference}
                       </TextLink>
                     </Show>
@@ -478,7 +492,7 @@ function FindingDetails(props: {
 function Detail(props: ParentProps<{ label: string; wide?: boolean; class?: string }>) {
   return (
     <div class={cn("flex min-w-0 flex-col gap-1", props.wide === true && "md:col-span-3")}>
-      <dt class="text-mini text-muted-foreground">{props.label}</dt>
+      <dt class="text-muted-foreground">{props.label}</dt>
       <dd class={props.class}>{props.children}</dd>
     </div>
   )
@@ -613,7 +627,7 @@ function Dismissal(props: {
   return (
     <div class="flex flex-col items-start gap-3 border-t pt-4">
       <dl class="flex flex-col gap-1">
-        <dt class="text-mini text-muted-foreground">Dismissal reason</dt>
+        <dt class="text-muted-foreground">Dismissal reason</dt>
         <dd class="whitespace-pre-line wrap-break-word">
           <Show
             when={props.finding.dismissal_reason !== ""}
@@ -643,25 +657,24 @@ function Dismissal(props: {
 }
 
 /** The baseline's findings this scan no longer has. The server lists only
- *  those of scanners that completed in both scans, which the section says.
+ *  those of scanners that completed in both scans, which the section says,
+ *  as what the list covers.
  *  It names no scanner: the view holds only this scan's runs, and a scanner
  *  that failed in the baseline but completed now with nothing found leaves
  *  no trace in it, so a list would read as complete when it may not be. */
 function Fixed(props: { findings: Finding[] }) {
   return (
     <Section title="Fixed since the earlier scan">
-      <p class="text-muted-foreground">Only scanners that completed in both scans are compared.</p>
+      <p class="text-muted-foreground">Covers scanners that completed in both scans.</p>
       <Show
         when={props.findings.length > 0}
-        fallback={
-          <EmptyState>No finding of the scanners compared is fixed in this scan.</EmptyState>
-        }
+        fallback={<EmptyState>Nothing fixed since the earlier scan.</EmptyState>}
       >
         {/* A sheet under the heading, as the findings list is. */}
         <ul class="border-t">
           <For each={props.findings} keyed={(finding) => finding.id}>
             {(finding) => (
-              <li class="flex px-2 py-3 text-data not-last:border-b">
+              <li class="flex px-3 py-3 text-data not-last:border-b">
                 <FindingSummary finding={finding()} />
               </li>
             )}

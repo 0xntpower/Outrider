@@ -140,6 +140,20 @@ describe.each(Object.entries(themes))("the %s theme", (name, colours) => {
   })
 })
 
+// A dialog's scrim is one dark navy in both themes, as the reference modal's
+// backdrop is, so in light the white dialog stands off a darkened page
+// rather than a white wash of it.
+test("the scrim darkens the light page so a dialog's card stands off it", () => {
+  const scrim = themes.light.get("scrim")
+  const page = themes.light.get("background")
+  const card = themes.light.get("card")
+  if (scrim === undefined || page === undefined || card === undefined) {
+    throw new Error("missing scrim, background or card")
+  }
+  expect(themes.dark.get("scrim")).toEqual(scrim)
+  expect(contrast(toRgb(card), over(toRgb(scrim), toRgb(page), 0.7))).toBeGreaterThanOrEqual(3)
+})
+
 // The card sits a step above the page in dark, and the page is darker, so
 // a card reads as raised with its hairline (HRW 5.1).
 test("the dark page is darker than the dark card", () => {
