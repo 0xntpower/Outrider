@@ -217,6 +217,26 @@ test("a refused session is in neither cache while the form shows the refusal", a
   expect(cached(mountedClient(mount))).not.toContain("secretvalue")
 })
 
+// A refused start stays in the mutation cache for minutes after the form
+// goes, and its mutationFn reads the session from the field, so leaving the
+// form empties the field.
+test("leaving the form after a refused start empties the session field", async () => {
+  const refusal = "Session header 1: enter its name, or start the scan without a session."
+  openNewScan({
+    "POST /api/v1/sites/1/scans": json({ error: refusal, fields: {} }, 400),
+    "GET /api/v1/sites/1/scans": json([]),
+  })
+  const user = userEvent.setup()
+  const session = await screen.findByRole("textbox", { name: "Session (optional)" })
+  await user.type(session, "Cookie: secretvalue")
+  await user.click(screen.getByRole("button", { name: "Start scan" }))
+  expect(await screen.findByText(refusal)).toBeInTheDocument()
+  await user.click(screen.getByRole("link", { name: "Cancel" }))
+  expect(await screen.findByRole("heading", { level: 1, name: "Example" })).toBeInTheDocument()
+  expect(session).not.toBeInTheDocument()
+  expect(session).toHaveValue("")
+})
+
 test("a refused session shows the server's message and keeps what was typed", async () => {
   const refusal =
     "Session header 2: remove the # from its value, since nuclei cuts a header there, or start the scan without a session."

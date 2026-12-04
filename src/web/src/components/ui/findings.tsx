@@ -19,7 +19,7 @@ import {
   getFindings,
   restoreFinding,
 } from "~/api/findings"
-import { scanEnded } from "~/api/scans"
+import { levelNames, scanEnded } from "~/api/scans"
 import type { Finding, FindingsView, MarkedFinding, RunState, Scan } from "~/api/types"
 import {
   Accordion,
@@ -66,14 +66,16 @@ function earlierFindings(queryClient: QueryClient, scanId: number): FindingsView
  * A scan's findings: the comparison with its baseline, a filter for all, new
  * and dismissed, each finding opening to its details and its dismissal, and
  * what the scan no longer finds. With source, for a page that is not the
- * scan's own, the comparison line opens with the scan they are from.
+ * scan's own, the comparison line opens with the scan they are from, and
+ * children, what that page says about the scan, come first under the
+ * heading.
  *
  * The findings are not polled. A scanner's findings are stored once when its
  * run ends, so the query's key counts the scan's ended runs, which the scan
  * page's own poll keeps current, and the findings are read again exactly
  * when a run ends. A dismissal reads every scan's findings again.
  */
-export function Findings(props: { scan: Scan; source?: boolean }) {
+export function Findings(props: ParentProps<{ scan: Scan; source?: boolean }>) {
   const ended = () => props.scan.runs.filter((run) => runEnded(run.state)).length
   const queryClient = useQueryClient()
   const findings = useQuery(() => {
@@ -96,6 +98,7 @@ export function Findings(props: { scan: Scan; source?: boolean }) {
   return (
     <>
       <Section title="Findings">
+        {props.children}
         <Switch>
           <Match when={findings.isPending}>
             {/* Rows of the sheet the findings take: a severity chip, then a
@@ -221,7 +224,7 @@ function emptyText(filter: Filter, view: FindingsView, ended: boolean): string {
 
 /** What new and fixed are measured against, in one line: the baseline,
  *  linked, or the lack of one. With from, the line opens with that scan,
- *  the one the findings are from, its date linked. */
+ *  the one the findings are from, its level and its date linked. */
 function Comparison(props: { view: FindingsView; from: Scan | undefined }) {
   const baseline = () => (props.view.has_baseline ? props.view.baseline_scan_id : undefined)
   const earlier = (id: number) => <TextLink href={`/scans/${id}`}>earlier scan</TextLink>
@@ -237,7 +240,7 @@ function Comparison(props: { view: FindingsView; from: Scan | undefined }) {
       >
         {(scan) => (
           <>
-            From the scan of{" "}
+            From the {levelNames[scan().level]} scan of{" "}
             <TextLink href={`/scans/${scan().id}`}>
               <Time value={scan().queued_at} withTime />
             </TextLink>
@@ -277,7 +280,9 @@ function ChangeNotice(props: {
       ?.title ?? "The finding"
   return (
     <>
-      <Alert id={props.id} tabindex={-1}>
+      {/* A status, not the part's alert: focus moves here, and a screen
+          reader would read an alert a second time. */}
+      <Alert id={props.id} tabindex={-1} role="status">
         <Switch>
           <Match when={props.change.kind === "dismissed"}>
             <AlertTitle>Finding dismissed</AlertTitle>

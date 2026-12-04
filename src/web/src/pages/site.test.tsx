@@ -39,8 +39,10 @@ const completed = {
 
 const noFindings = { has_baseline: false, findings: [], fixed: [], dismissed_count: 0 }
 
-// Every scan's findings, for the site page's latest completed scan.
-const findingsRoutes = {
+// The site page's latest completed scan as its own page reads it, and every
+// scan's findings.
+const scanRoutes = {
+  "GET /api/v1/scans/8": json({ ...completed, refusals: [], coverage_warning: false }),
   "GET /api/v1/scans/8/findings": json(noFindings),
   "GET /api/v1/scans/9/findings": json(noFindings),
 }
@@ -49,7 +51,7 @@ function openSite(routes: Record<string, Handler>) {
   const requests = stubApi({
     "GET /api/v1/sites/1": json(example),
     "GET /api/v1/sites/1/scans": json([running, completed]),
-    ...findingsRoutes,
+    ...scanRoutes,
     ...routes,
   })
   history.pushState(null, "", "/sites/1")
@@ -87,7 +89,7 @@ test("the scans poll every 5 s while one is queued or running, and stop when non
   const requests = stubApi({
     "GET /api/v1/sites/1": json(example),
     "GET /api/v1/sites/1/scans": (init) => scans(init),
-    ...findingsRoutes,
+    ...scanRoutes,
   })
   history.pushState(null, "", "/sites/1")
   render(() => <App />)
@@ -123,7 +125,7 @@ test("a poll of the scans that fails says so above the scans it last loaded", as
   stubApi({
     "GET /api/v1/sites/1": json(example),
     "GET /api/v1/sites/1/scans": (init) => scans(init),
-    ...findingsRoutes,
+    ...scanRoutes,
   })
   history.pushState(null, "", "/sites/1")
   render(() => <App />)
@@ -174,7 +176,7 @@ test("a failed refetch keeps the site, its scans and an open delete dialog", asy
   stubApi({
     "GET /api/v1/sites/1": (init) => site(init),
     "GET /api/v1/sites/1/scans": (init) => scans(init),
-    ...findingsRoutes,
+    ...scanRoutes,
   })
   history.pushState(null, "", "/sites/1")
   render(() => <App />)
@@ -316,21 +318,75 @@ test("the site page shows the findings of its latest completed scan", async () =
   expect(
     await within(section).findByRole("button", { name: /Exposed Git configuration/ }),
   ).toBeInTheDocument()
-  // One line: the scan the findings are from, its date linked, and the lack
-  // of an earlier scan to compare with.
-  const from = within(section).getByText(/^From the scan of /)
+  // One line: the scan the findings are from, its level, its date linked,
+  // and the lack of an earlier scan to compare with.
+  const from = within(section).getByText(/^From the Safe scan of /)
   expect(from.querySelector('time[datetime="2026-12-01T09:00:00Z"]')?.closest("a")).toHaveAttribute(
     "href",
     "/scans/8",
   )
-  expect(from).toHaveTextContent(/^From the scan of .+\. No earlier scan to compare with\.$/)
+  expect(from).toHaveTextContent(/^From the Safe scan of .+\. No earlier scan to compare with\.$/)
+  // Every run completed and egress refused nothing, so nothing is missing.
+  await waitFor(() => expect(requests.map((r) => r.path)).toContain("/api/v1/scans/8"))
+  expect(within(section).queryByText("Findings may be missing")).not.toBeInTheDocument()
   // The running scan, newer, has no findings read for the site page.
   expect(requests.map((r) => r.path)).not.toContain("/api/v1/scans/9/findings")
+})
+
+// A completed scan may have runs that failed or timed out, and coverage cut
+// short. Its empty list must not read as a clean site.
+test("the site page says what its latest completed scan may have missed", async () => {
+  const partly = {
+    ...completed,
+    runs: [
+      { scanner: "nuclei", state: "completed" },
+      {
+        scanner: "testssl",
+        state: "failed",
+        error: "testssl.sh left no results for example.com:443",
+      },
+      { scanner: "zap", state: "timed_out" },
+    ],
+  }
+  openSite({
+    "GET /api/v1/sites/1/scans": json([partly]),
+    "GET /api/v1/scans/8": json({
+      ...partly,
+      refusals: [{ host: "example.com", port: 80, reason: "unreachable" }],
+      coverage_warning: true,
+    }),
+  })
+  const section = await screen.findByRole("region", { name: "Findings" })
+  expect(await within(section).findByText("No findings in this scan.")).toBeInTheDocument()
+  const notice = (await within(section).findByText("Findings may be missing")).closest<HTMLElement>(
+    "[role=alert]",
+  )
+  if (notice === null) throw new Error("the notice is not an alert")
+  await waitFor(() =>
+    expect(notice).toHaveTextContent(
+      "In this scan, testssl failed and zap timed out. Outrider also refused or could not reach some destinations, so coverage was cut short. Open the scan to see why.",
+    ),
+  )
+  expect(within(notice).getByRole("link", { name: "Open the scan" })).toHaveAttribute(
+    "href",
+    "/scans/8",
+  )
+  expect(within(section).getByText(/^From the Safe scan of /)).toBeInTheDocument()
+})
+
+test("the site page says when its latest completed scan's coverage cannot be read", async () => {
+  // A 4xx, which the query does not retry.
+  openSite({ "GET /api/v1/scans/8": json({ error: "no such scan", fields: {} }, 404) })
+  const section = await screen.findByRole("region", { name: "Findings" })
+  const failed = await within(section).findByText("Coverage of this scan could not be loaded")
+  expect(failed.closest("[role=alert]")).toHaveTextContent("no such scan")
 })
 
 test("a site with no completed scan says where its findings will show", async () => {
   openSite({ "GET /api/v1/sites/1/scans": json([running]) })
   const section = await screen.findByRole("region", { name: "Findings" })
-  const empty = within(section).getByText("No completed scan yet.")
+  const empty = within(section).getByText(
+    "No completed scan yet. Start a scan to see its findings here.",
+  )
   expect(empty.closest('[data-slot="card"]')).toBeNull()
 })

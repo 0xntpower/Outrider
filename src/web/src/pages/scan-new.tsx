@@ -1,6 +1,6 @@
 import { useNavigate, useParams } from "@solidjs/router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/solid-query"
-import { createSignal, createUniqueId, Match, Show, Switch } from "solid-js"
+import { createSignal, createUniqueId, Match, onCleanup, Show, Switch } from "solid-js"
 import { levelNames, type SessionHeader, startScan } from "~/api/scans"
 import { getSite, siteKey, siteScansKey } from "~/api/sites"
 import type { Level, Scan, Site } from "~/api/types"
@@ -106,7 +106,9 @@ function parseSession(text: string): { headers: SessionHeader[] } | { error: str
  * has no name, so no form submission carries it. The submit checks its lines,
  * and the start's mutationFn reads it from the field to send it, so it is
  * never the mutation's variables, which the mutation cache keeps. Once the
- * scan has started the field is cleared.
+ * scan has started the field is cleared, and so it is when the form goes,
+ * since a refused start's mutation stays cached for minutes, and its
+ * mutationFn with it, which holds the field.
  */
 function ScanForm(props: { site: Site }) {
   const queryClient = useQueryClient()
@@ -123,6 +125,9 @@ function ScanForm(props: { site: Site }) {
     return error === undefined ? [] : [error]
   }
   let sessionField: HTMLTextAreaElement | undefined
+  onCleanup(() => {
+    if (sessionField !== undefined) sessionField.value = ""
+  })
   const start = useMutation(() => ({
     mutationFn: (request: { siteId: number; level: Level; confirmAttack: boolean }) => {
       // The submit checked these lines a moment ago, so this throws only if

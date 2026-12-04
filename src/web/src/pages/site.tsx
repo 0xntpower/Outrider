@@ -2,9 +2,9 @@ import { Pencil, Radar, Trash2 } from "@lucide/solid"
 import { useNavigate, useParams } from "@solidjs/router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/solid-query"
 import { For, Match, Repeat, Show, Switch } from "solid-js"
-import { listSiteScans, scanEnded } from "~/api/scans"
+import { getScan, listSiteScans, scanEnded, scanKey } from "~/api/scans"
 import { deleteSite, getSite, siteKey, siteScansKey, sitesKey } from "~/api/sites"
-import type { Scan, Site } from "~/api/types"
+import type { RunState, Scan, Site } from "~/api/types"
 import { Alert, AlertDescription, AlertTitle } from "~/components/primitives/alert"
 import {
   AlertDialog,
@@ -33,6 +33,7 @@ import { LoadError } from "~/components/ui/load-error"
 import { EmptyState, Fact, Facts, PageHeader, Section } from "~/components/ui/page"
 import { PageTrail, sitesCrumb } from "~/components/ui/page-trail"
 import { LevelBadge, ScanStatusBadge } from "~/components/ui/status-badge"
+import { TextLink } from "~/components/ui/text-link"
 import { Time } from "~/components/ui/time"
 
 /** One site: its start URLs and scope, its scans, the findings of its latest
@@ -213,7 +214,8 @@ function SiteScans(props: { siteId: number }) {
 }
 
 /** The findings of the latest completed scan in scans, the site's scans
- *  newest first, or where they will show while no scan has completed. */
+ *  newest first, under what that scan may have missed, or where they will
+ *  show while no scan has completed. */
 function SiteFindings(props: { scans: Scan[] }) {
   const latest = () => props.scans.find((scan) => scan.status === "completed")
   return (
@@ -221,12 +223,64 @@ function SiteFindings(props: { scans: Scan[] }) {
       when={latest()}
       fallback={
         <Section title="Findings">
-          <EmptyState>No completed scan yet.</EmptyState>
+          <EmptyState>No completed scan yet. Start a scan to see its findings here.</EmptyState>
         </Section>
       }
     >
-      {(scan) => <Findings scan={scan()} source />}
+      {(scan) => (
+        <Findings scan={scan()} source>
+          <ScanGaps scan={scan()} />
+        </Findings>
+      )}
     </Show>
+  )
+}
+
+/** How a run that did not complete is named in ScanGaps' notice. */
+const notCompleted: Record<Exclude<RunState, "completed">, string> = {
+  pending: "did not start",
+  running: "did not finish",
+  failed: "failed",
+  cancelled: "was cancelled",
+  timed_out: "timed out",
+}
+
+/** What a scan that has ended may have missed, so its findings never read as
+ *  the whole site when a scanner failed or timed out, or when egress refused
+ *  or could not reach a destination: each run that did not complete, from
+ *  scan, and whether coverage was cut short, from the scan's own view, read
+ *  once since the scan has ended. Nothing when it missed nothing. */
+function ScanGaps(props: { scan: Scan }) {
+  const view = useQuery(() => ({
+    queryKey: scanKey(props.scan.id),
+    queryFn: ({ queryKey }) => getScan(queryKey[1]),
+  }))
+  const incomplete = () =>
+    props.scan.runs.flatMap((run) =>
+      run.state === "completed" ? [] : [`${run.scanner} ${notCompleted[run.state]}`],
+    )
+  const cutShort = () => (view.isSuccess || view.isRefetchError) && view.data.coverage_warning
+  return (
+    <>
+      <Show when={view.isLoadingError}>
+        <LoadError variant="warn" title="Coverage of this scan could not be loaded" query={view} />
+      </Show>
+      <Show when={incomplete().length > 0 || cutShort()}>
+        <Alert variant="warn">
+          <AlertTitle>Findings may be missing</AlertTitle>
+          <AlertDescription>
+            <Show when={incomplete().length > 0}>
+              {`In this scan, ${new Intl.ListFormat("en", { type: "conjunction" }).format(incomplete())}. `}
+            </Show>
+            <Show when={cutShort()}>
+              {incomplete().length > 0 ? "Outrider also refused" : "In this scan, Outrider refused"}{" "}
+              or could not reach some destinations, so coverage was cut short.{" "}
+            </Show>
+            <TextLink href={`/scans/${props.scan.id}`}>Open the scan</TextLink> to see why.
+          </AlertDescription>
+        </Alert>
+      </Show>
+    </>
   )
 }
 
