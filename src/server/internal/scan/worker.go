@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"outrider/internal/egress"
+	"outrider/internal/finding"
 	"outrider/internal/scanner/job"
 )
 
@@ -331,7 +332,7 @@ func (s *Service) supervise(ctx context.Context, r *running) error {
 			if r.cancelled {
 				s.cancelJob(ctx, r.scan.ID, t)
 			}
-			if err := s.check(ctx, r.scan.ID, t, now); err != nil {
+			if err := s.check(ctx, r.scan.ID, r.scan.Hosts, t, now); err != nil {
 				return err
 			}
 		}
@@ -355,14 +356,15 @@ func (s *Service) cancelJob(ctx context.Context, id int64, t *task) {
 // check reads the job's status. A status of the job's own that the worker has
 // not seen shows the job alive: its progress goes to the store, and a final
 // one ends the run (R14). A job whose status has not changed for Stall, or
-// that has not ended Grace past its deadline, is stopped.
-func (s *Service) check(ctx context.Context, id int64, t *task, now time.Time) error {
+// that has not ended Grace past its deadline, is stopped. hosts are the
+// scan's.
+func (s *Service) check(ctx context.Context, id int64, hosts []string, t *task, now time.Time) error {
 	st, ok, err := t.scanner.Status()
 	noteReadError(ctx, id, t, err)
 	if err == nil && ok && st.JobID == t.jobID && changed(st, t.last) {
 		t.last, t.changed = st, now
 		if st.State.Terminal() {
-			return s.settle(ctx, id, t, st)
+			return s.settle(ctx, id, hosts, t, st)
 		}
 		if err := s.progress(ctx, id, t, st); err != nil {
 			return err
@@ -420,16 +422,21 @@ func (s *Service) progress(ctx context.Context, id int64, t *task, st job.Status
 }
 
 // settle ends the run the scanner ended, as the scanner reported it, and
-// stores the run's findings in one Save (R38), the partial findings of a run
-// that did not complete too. A completed run whose findings cannot be read
-// fails. A Save that fails ends the scan, and the scan's end tells a failure
-// from a scan that vanished.
-func (s *Service) settle(ctx context.Context, id int64, t *task, st job.Status) error {
+// stores the run's findings on hosts, the scan's, in one Save (R38), the
+// partial findings of a run that did not complete too. A completed run whose
+// findings cannot be read fails. A Save that fails ends the scan, and the
+// scan's end tells a failure from a scan that vanished.
+func (s *Service) settle(ctx context.Context, id int64, hosts []string, t *task, st job.Status) error {
 	t.run.State = runStates[st.State]
 	t.run.Phase, t.run.Version, t.run.Error = st.Phase, cmp.Or(st.Version, t.run.Version), st.Error
 	found, err := t.scanner.Findings()
 	switch {
 	case err == nil:
+		var dropped int
+		if found, dropped = onHosts(found, hosts); dropped > 0 {
+			slog.WarnContext(ctx, "dropped findings on hosts outside the scan", "scan_id", id, "scanner", t.run.Scanner,
+				"dropped", dropped)
+		}
 		if err := s.findings.Save(ctx, id, found); err != nil {
 			return &failure{reason: "Outrider could not store the findings of " + t.run.Scanner, err: err}
 		}
@@ -444,6 +451,22 @@ func (s *Service) settle(ctx context.Context, id int64, t *task, st job.Status) 
 	slog.InfoContext(ctx, "run ended", "scan_id", id, "scanner", t.run.Scanner, "state", t.run.State.String(),
 		"findings", len(found), "error", t.run.Error)
 	return s.record(ctx, id, t)
+}
+
+// onHosts returns found less each finding on a host that is not one of hosts,
+// the scan's, and how many it left out. Egress lets the scanners reach no
+// other host, so such a finding came from egress's own refusal or error page,
+// which a scanner read as the site's, or from a scanner that lies. nuclei's
+// out-of-band findings name the target they were sent to, so none of those is
+// left out.
+func onHosts(found []finding.Finding, hosts []string) (kept []finding.Finding, dropped int) {
+	kept = make([]finding.Finding, 0, len(found))
+	for i := range found {
+		if slices.Contains(hosts, finding.NormalizeHost(found[i].Host)) {
+			kept = append(kept, found[i])
+		}
+	}
+	return kept, len(found) - len(kept)
 }
 
 // stop ends a job its scanner did not end: it writes the job's cancel file

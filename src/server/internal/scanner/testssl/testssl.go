@@ -186,18 +186,23 @@ func (Adapter) ExitOK(code int) bool {
 }
 
 // Findings reads the results testssl.sh left in work, one JSON file per host.
-// It returns the findings of every entry it read, with an error for each host
-// testssl.sh did not test in full: one it could not reach, one whose run
-// stopped early, and one whose results file ends early, as a run that was
-// killed leaves it.
-func (Adapter) Findings(ctx context.Context, _ job.Job, work string) ([]finding.Finding, error) {
+// It returns the findings of every entry it read, with an error for each of
+// the job's targets testssl.sh did not test in full: one it could not reach,
+// one whose run stopped early, one whose results file ends early, as a run
+// that was killed leaves it, and one it left no results for at all.
+func (Adapter) Findings(ctx context.Context, j job.Job, work string) ([]finding.Finding, error) {
+	targets, err := tlsTargets(j.URLs)
+	if err != nil {
+		return nil, err
+	}
 	files, err := os.ReadDir(work)
 	if err != nil {
 		return nil, fmt.Errorf("list the results: %w", err)
 	}
 	var (
-		found []finding.Finding
-		errs  []error
+		found  []finding.Finding
+		errs   []error
+		tested = make(map[string]bool, len(targets))
 	)
 	for _, f := range files {
 		if !f.Type().IsRegular() || filepath.Ext(f.Name()) != ".json" {
@@ -207,6 +212,16 @@ func (Adapter) Findings(ctx context.Context, _ job.Job, work string) ([]finding.
 		hostFound, hostErr := hostFindings(ctx, entries)
 		found = append(found, hostFound...)
 		errs = append(errs, readErr, hostErr)
+		for _, e := range entries {
+			if host, port, err := e.target(); err == nil {
+				tested[net.JoinHostPort(host, port)] = true
+			}
+		}
+	}
+	for _, target := range targets {
+		if !tested[target] {
+			errs = append(errs, fmt.Errorf("testssl.sh left no results for %s", target))
+		}
 	}
 	return found, errors.Join(errs...)
 }

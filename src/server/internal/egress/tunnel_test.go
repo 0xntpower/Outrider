@@ -47,6 +47,79 @@ func TestCloseTunnelsEndsEveryTunnel(t *testing.T) {
 	}
 }
 
+// A tool may keep a tunnel it opened for one scan, so the tunnel closes once
+// egress reads a scope that names another scan, or none. Until then a request
+// that reads the same scope leaves it open.
+func TestTunnelClosesWhenTheScopeMovesOn(t *testing.T) {
+	for name, move := range map[string]func(*fixture){
+		"to another scan": func(f *fixture) {
+			f.scope(egress.Scope{ScanID: 8, Hosts: []string{"site.example"}, Ports: []int{443}})
+		},
+		"to no scan": func(f *fixture) {
+			if err := egress.ClearScope(f.scopePath); err != nil {
+				f.t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.scope(siteScope)
+			f.answer("site.example", "93.184.216.34")
+			code, conn, br := f.connect("site.example:443")
+			wantStatus(t, code, http.StatusOK)
+			code, _, _ = f.connect("elsewhere.example:443")
+			wantStatus(t, code, http.StatusForbidden)
+			fmt.Fprint(conn, "GET /through HTTP/1.1\r\nHost: site.example\r\n\r\n")
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("the tunnel of the scope's own scan: %v", err)
+			}
+			if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+
+			move(f)
+			// Any request reads the scope.
+			code, _, _ = f.connect("elsewhere.example:443")
+			wantStatus(t, code, http.StatusForbidden)
+			if _, err := br.ReadByte(); !errors.Is(err, io.EOF) {
+				t.Fatalf("read from scan 7's tunnel = %v, want EOF", err)
+			}
+		})
+	}
+}
+
+// A tunnel admitted for one scan whose dial outlasts the scope's move to
+// another never opens.
+func TestTunnelAdmittedBeforeTheScopeMovedNeverOpens(t *testing.T) {
+	f := newFixture(t)
+	f.scope(siteScope)
+	f.answer("site.example", "93.184.216.34")
+	dial := f.proxy.Dial
+	f.proxy.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+		f.scope(egress.Scope{ScanID: 8, Hosts: []string{"other.example"}, Ports: []int{443}})
+		rec := httptest.NewRecorder()
+		f.proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodConnect, "elsewhere.example:443", nil))
+		wantStatus(t, rec.Code, http.StatusForbidden)
+		return dial(ctx, network, address)
+	}
+
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", f.proxyAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprint(conn, "CONNECT site.example:443 HTTP/1.1\r\nHost: site.example:443\r\n\r\n")
+	if resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect}); err == nil {
+		resp.Body.Close()
+		t.Fatalf("CONNECT admitted for scan 7 answered %s under scan 8's scope, want the connection closed", resp.Status)
+	}
+}
+
 // hijackWriter is a ResponseWriter whose Hijack hands over conn, so a test
 // can run a tunnel over a net.Pipe inside a synctest bubble.
 type hijackWriter struct {

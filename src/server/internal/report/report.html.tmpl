@@ -95,7 +95,7 @@ tbody th { font-weight: 600 }
 </section>
 {{if .CoverageWarning}}<section>
 <h2>Coverage cut short</h2>
-<p class="notice">Outrider kept the scan to the site's own hosts and refused requests to the destinations below, so what they serve was not scanned.</p>
+<p class="notice">Outrider kept the scan to the site's own hosts, and refused or could not reach the destinations below, so what they serve was not scanned.</p>
 <table>
 <thead><tr><th scope="col">Host</th><th scope="col">Port</th><th scope="col">Reason</th></tr></thead>
 <tbody>
@@ -122,7 +122,7 @@ tbody th { font-weight: 600 }
 {{end}}{{with unlisted .}}<p>{{.}} more {{if eq . 1}}location{{else}}locations{{end}} not listed.</p>
 {{end}}{{with .References}}<h4>References</h4>
 <ul class="plain">
-{{range .}}<li class="url"><a href="{{.}}" rel="noopener noreferrer">{{.}}</a></li>
+{{range .}}<li class="url">{{if webAddress .}}<a href="{{.}}" rel="noopener noreferrer">{{.}}</a>{{else}}{{.}}{{end}}</li>
 {{end}}</ul>
 {{end}}</article>
 {{end}}</section>

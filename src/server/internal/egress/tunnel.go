@@ -34,27 +34,53 @@ func (p *Proxy) CloseTunnels() {
 	}
 }
 
+// otherTunnels returns the open tunnels of every scan but scanID, for the
+// caller to close once it has let go of p.mu, which it holds.
+func (p *Proxy) otherTunnels(scanID int64) []*tunnel {
+	var other []*tunnel
+	for t := range p.tunnels {
+		if t.scanID != scanID {
+			other = append(other, t)
+		}
+	}
+	return other
+}
+
+// closeStale closes stale, the tunnels of scans the scope no longer names.
+func (p *Proxy) closeStale(ctx context.Context, stale []*tunnel) {
+	if len(stale) == 0 {
+		return
+	}
+	p.Logger.InfoContext(ctx, "closing the tunnels of a scan the scope no longer names", "tunnels", len(stale))
+	for _, t := range stale {
+		t.close()
+	}
+}
+
 // tunnel hijacks the client's connection, answers 200 and copies bytes both
 // ways between it and upstream until either side closes, the tunnel moves no
-// byte for tunnelIdle, or CloseTunnels runs. It closes both connections
-// before it returns.
-func (p *Proxy) tunnel(ctx context.Context, w http.ResponseWriter, d destination, upstream net.Conn) {
+// byte for tunnelIdle, egress reads a scope that names a scan other than
+// scanID, the one whose scope admitted it, or CloseTunnels runs. It closes
+// both connections before it returns.
+func (p *Proxy) tunnel(ctx context.Context, w http.ResponseWriter, scanID int64, d destination, upstream net.Conn) {
 	client, brw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
+		// The tunnel never opened, so a failed close leaves nothing behind.
 		upstream.Close()
 		p.Logger.ErrorContext(ctx, "cannot take over the client's connection", "host", d.host, "port", d.port, "error", err)
 		http.Error(w, "egress cannot open a tunnel", http.StatusInternalServerError)
 		return
 	}
-	t := &tunnel{client: client, upstream: upstream, start: time.Now()}
+	t := &tunnel{scanID: scanID, client: client, upstream: upstream, start: time.Now()}
 	defer t.close()
-	if !p.track(t) {
-		p.Logger.InfoContext(ctx, "egress is shutting down, closing a new tunnel", "host", d.host, "port", d.port)
+	if why := p.track(t); why != "" {
+		p.Logger.InfoContext(ctx, "closing a new tunnel", "host", d.host, "port", d.port, "scan_id", scanID, "reason", why)
 		return
 	}
 	defer p.untrack(t)
-	// A hijacked connection keeps the read and write deadlines the server set
-	// for the request.
+	// Hijacker leaves the deadlines the server set for the request to the
+	// caller. net/http clears them on a hijack today, and this does not
+	// depend on it.
 	if err := client.SetDeadline(time.Time{}); err != nil {
 		p.Logger.WarnContext(ctx, "cannot clear the client's deadlines, closing the tunnel", "host", d.host, "port", d.port, "error", err)
 		return
@@ -69,18 +95,23 @@ func (p *Proxy) tunnel(ctx context.Context, w http.ResponseWriter, d destination
 	p.Logger.DebugContext(ctx, "tunnel closed", "host", d.host, "port", d.port, "error", ended)
 }
 
-// track adds t to the open tunnels, unless CloseTunnels has run.
-func (p *Proxy) track(t *tunnel) bool {
+// track adds t to the open tunnels, and says why not when it may not open:
+// CloseTunnels has run, or since t's request read the scope, egress has read
+// one that names another scan or none.
+func (p *Proxy) track(t *tunnel) (refused string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed {
-		return false
+	switch {
+	case p.closed:
+		return "egress is shutting down"
+	case t.scanID != p.scanID:
+		return "the scope has moved on from the tunnel's scan"
 	}
 	if p.tunnels == nil {
 		p.tunnels = make(map[*tunnel]struct{})
 	}
 	p.tunnels[t] = struct{}{}
-	return true
+	return ""
 }
 
 func (p *Proxy) untrack(t *tunnel) {
@@ -90,8 +121,10 @@ func (p *Proxy) untrack(t *tunnel) {
 }
 
 // tunnel is one CONNECT tunnel: the client's connection and the one egress
-// opened upstream. Its methods are safe for concurrent use.
+// opened upstream, for the scan whose scope admitted it. Its methods are safe
+// for concurrent use.
 type tunnel struct {
+	scanID           int64
 	client, upstream net.Conn
 	start            time.Time
 	// last is when a byte last moved either way, as time since start.

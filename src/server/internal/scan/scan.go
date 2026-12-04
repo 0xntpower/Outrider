@@ -215,8 +215,8 @@ type Scan struct {
 	Runs       []Run     `json:"runs"`
 }
 
-// Refused is one destination egress refused during a scan, once per host,
-// port and reason (egress logs each at most once per scan).
+// Refused is one destination egress refused or could not reach during a scan,
+// once per host, port and reason (egress logs each at most once per scan).
 type Refused struct {
 	Host   string `json:"host"`
 	Port   int    `json:"port"`

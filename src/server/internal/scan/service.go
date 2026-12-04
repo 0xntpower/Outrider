@@ -338,6 +338,11 @@ func (s *Service) Delete(ctx context.Context, id int64) error {
 // job directory is cleared, so each runner abandons the job it holds, and the
 // scope is cleared, so egress refuses everything until the next scan. The
 // service forgets the session of each queued scan the store failed.
+//
+// A scope it cannot clear is an error, since egress would keep admitting the
+// interrupted scan's hosts. A job directory it cannot clear is logged: the
+// scanner side can leave one the server cannot empty, a restart would meet it
+// again, and the scanner's runs fail with reasonClear until it clears.
 func (s *Service) Recover(ctx context.Context) error {
 	failed, err := s.store.Recover(ctx)
 	if err != nil {
@@ -347,17 +352,14 @@ func (s *Service) Recover(ctx context.Context) error {
 		s.forget(id)
 		slog.WarnContext(ctx, "failed a queued scan whose session a restart lost", "scan_id", id)
 	}
-	var errs []error
 	for _, d := range s.dirs {
 		if err := d.scanner.Clear(); err != nil {
-			errs = append(errs, fmt.Errorf("clear the %s job directory: %w", d.name, err))
+			slog.ErrorContext(ctx, "cannot clear a job directory, its scanner's runs fail until it clears",
+				"scanner", d.name, "error", err)
 		}
 	}
 	if err := s.scope.Clear(); err != nil {
-		errs = append(errs, fmt.Errorf("clear the scope: %w", err))
-	}
-	if err := errors.Join(errs...); err != nil {
-		return fmt.Errorf("recover the scan service: %w", err)
+		return fmt.Errorf("recover the scan service: clear the scope: %w", err)
 	}
 	return nil
 }

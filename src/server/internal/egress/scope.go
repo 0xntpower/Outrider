@@ -22,14 +22,18 @@ import (
 	"outrider/internal/finding"
 )
 
-// Reasons a connection is refused, as logged and stored.
+// Reasons a destination goes into a scan's refusal log, as logged and stored.
+// Each but ReasonUnreachable is a refusal. ReasonUnreachable is a host egress
+// admitted and could not connect to, which cuts the scan's coverage as a
+// refusal does.
 const (
-	ReasonNoScan     = "no scan running"
-	ReasonOutOfScope = "host out of scope"
-	ReasonPort       = "port not allowed"
-	ReasonPlainHTTP  = "plain http refused in a session scan"
-	ReasonPrivate    = "not a public address"
-	ReasonResolve    = "cannot resolve"
+	ReasonNoScan      = "no scan running"
+	ReasonOutOfScope  = "host out of scope"
+	ReasonPort        = "port not allowed"
+	ReasonPlainHTTP   = "plain http refused in a session scan"
+	ReasonPrivate     = "not a public address"
+	ReasonResolve     = "cannot resolve"
+	ReasonUnreachable = "unreachable"
 )
 
 // OOBDomains are the out-of-band interaction servers nuclei uses: the

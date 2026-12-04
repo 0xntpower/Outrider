@@ -11,7 +11,8 @@
 // A Safe job leaves out the intrusive, dos and fuzz templates and every
 // out-of-band check. An Attack job runs the intrusive templates and the
 // out-of-band checks, which reach nuclei's interactsh servers through egress,
-// since egress admits them for an attack scan alone.
+// since egress admits them for an attack scan alone. Neither runs the few
+// templates that reach outside every scan's scope (offScopeTemplates).
 package nuclei
 
 import (
@@ -71,6 +72,35 @@ var excludedTags = map[job.Level]string{
 	job.Attack: "dos,fuzz",
 }
 
+// offScopeTemplates are the templates, by id, that send a request to a host
+// or port no start URL names, whatever the target: to the target on a fixed
+// port of their own, or to a third party with the target's name in it.
+// Egress refuses such a request unless a start URL names that host and port,
+// so each would cut nearly every scan's coverage short and the warning would
+// mean nothing. Neither level runs them, and the few of them that also check
+// a path on the target's own port lose that check. smoke fails on any
+// refusal in its scan of the test target, which is how a templates release
+// that adds one shows it. The Attack-only ones were found by reading the
+// templates, since smoke scans at Safe.
+var offScopeTemplates = []string{
+	// The target on a port of the template's own.
+	"CVE-2018-8024",               // 4040
+	"CVE-2024-6396",               // 43800, after two requests on the target's port
+	"apache-mesos-panel",          // 5050
+	"apachespark-ui-exposed",      // 4040
+	"hpe-autopass-panel",          // 5814
+	"milvus-detect",               // 9091
+	"novnc-login-panel",           // 6080
+	"openshift-oauth-proxy-panel", // 9001
+	"unifi-nfc-credentials",       // 9780
+	"versa-director-api",          // 9182
+	"unifi-create-user",           // 9780, Attack only
+	// A third party, sent the target's name or the scanner's address.
+	"azure-domain-tenant", // login.microsoftonline.com
+	"rdap-whois",          // www.rdap.net
+	"CVE-2023-34362",      // checkip.amazonaws.com, Attack only
+}
+
 // severities maps nuclei's severities onto finding's. A template of unknown
 // severity, or none, is information.
 var severities = map[string]finding.Severity{
@@ -125,6 +155,7 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 		"-t", templatesDir,
 		"-pt", "http",
 		"-etags", tags,
+		"-eid", strings.Join(offScopeTemplates, ","),
 		// Every request goes through egress, interactsh's included.
 		"-p", "http://" + net.JoinHostPort(proxyHost, proxyPort),
 		"-pi",

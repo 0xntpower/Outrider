@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	beast = "beast.tailf3a2aa.ts.net:8730"
+	tailnet = "outrider.example.ts.net:8730"
 	// reachedBody is what next writes, so a body holding it proves the guard
 	// passed the request on.
 	reachedBody = "reached"
@@ -74,29 +74,29 @@ func TestHostAllowlist(t *testing.T) {
 		{"", "[::1]", http.StatusOK},
 		{"", "[::1]:8730", http.StatusOK},
 		{"", "[0:0:0:0:0:0:0:1]:8730", http.StatusOK},
-		{beast, "127.0.0.1:8730", http.StatusOK},
-		{beast, "localhost:8730", http.StatusOK},
-		{beast, "[::1]:8730", http.StatusOK},
+		{tailnet, "127.0.0.1:8730", http.StatusOK},
+		{tailnet, "localhost:8730", http.StatusOK},
+		{tailnet, "[::1]:8730", http.StatusOK},
 
 		// Anything else needs an entry.
 		{"", "evil.example:8730", http.StatusForbidden},
 		{"", "evil.example", http.StatusForbidden},
-		{beast, "evil.example:8730", http.StatusForbidden},
+		{tailnet, "evil.example:8730", http.StatusForbidden},
 		{"", "127.0.0.2:8730", http.StatusForbidden},
 		{"", "127.0.0.1.evil.example:8730", http.StatusForbidden},
 		{"", "localhost.evil.example:8730", http.StatusForbidden},
-		{"", "beast.tailf3a2aa.ts.net:8730", http.StatusForbidden},
+		{"", "outrider.example.ts.net:8730", http.StatusForbidden},
 
 		// An entry with a port admits that exact host and port.
-		{beast, beast, http.StatusOK},
-		{beast, "BEAST.tailf3a2aa.TS.NET:8730", http.StatusOK},
-		{"Beast.TailF3A2AA.ts.net:8730", beast, http.StatusOK},
-		{beast, "beast.tailf3a2aa.ts.net:8731", http.StatusForbidden},
-		{beast, "x.beast.tailf3a2aa.ts.net:8730", http.StatusForbidden},
+		{tailnet, tailnet, http.StatusOK},
+		{tailnet, "OUTRIDER.example.TS.NET:8730", http.StatusOK},
+		{"Outrider.Example.ts.net:8730", tailnet, http.StatusOK},
+		{tailnet, "outrider.example.ts.net:8731", http.StatusForbidden},
+		{tailnet, "x.outrider.example.ts.net:8730", http.StatusForbidden},
 		// A Host without a port, which is what a browser sends on its
 		// scheme's default port, matches only an entry without a port.
-		{beast, "beast.tailf3a2aa.ts.net", http.StatusForbidden},
-		{"beast.tailf3a2aa.ts.net:443", "beast.tailf3a2aa.ts.net", http.StatusForbidden},
+		{tailnet, "outrider.example.ts.net", http.StatusForbidden},
+		{"outrider.example.ts.net:443", "outrider.example.ts.net", http.StatusForbidden},
 
 		// An entry without a port admits its host on any port or none.
 		{"outrider", "outrider:8730", http.StatusOK},
@@ -241,9 +241,9 @@ func TestStateChangingRequests(t *testing.T) {
 
 func TestParseHostsRejectsJunk(t *testing.T) {
 	for _, s := range []string{
-		"http://beast.tailf3a2aa.ts.net:8730",
-		"beast.tailf3a2aa.ts.net:8730/",
-		"beast.tailf3a2aa.ts.net/api",
+		"http://outrider.example.ts.net:8730",
+		"outrider.example.ts.net:8730/",
+		"outrider.example.ts.net/api",
 		"a.example,,b.example",
 		"a.example,",
 		",",
@@ -270,7 +270,7 @@ func TestParseHostsRejectsJunk(t *testing.T) {
 		}
 	}
 	// A pasted URL is the likeliest mistake, and the error says what is wrong.
-	_, err := httpguard.ParseHosts("https://beast.tailf3a2aa.ts.net:8730")
+	_, err := httpguard.ParseHosts("https://outrider.example.ts.net:8730")
 	if err == nil || !strings.Contains(err.Error(), "scheme or a path") {
 		t.Fatalf("ParseHosts of a URL: error %v, want one naming the scheme or path", err)
 	}
@@ -279,8 +279,8 @@ func TestParseHostsRejectsJunk(t *testing.T) {
 func TestParseHostsNormalizes(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"", ""},
-		{beast, beast},
-		{" Beast.TailF3A2AA.ts.net:08730 , outrider ", "beast.tailf3a2aa.ts.net:8730,outrider"},
+		{tailnet, tailnet},
+		{" Outrider.Example.ts.net:08730 , outrider ", "outrider.example.ts.net:8730,outrider"},
 		{"[FD7A:115C:A1E0:0:0:0:0:1]:8730,[::1]", "[fd7a:115c:a1e0::1]:8730,[::1]"},
 		{"10.0.0.1:8730,svc_name", "10.0.0.1:8730,svc_name"},
 	}
