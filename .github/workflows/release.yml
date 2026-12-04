@@ -25,7 +25,7 @@ jobs:
   release:
     name: release
     runs-on: [self-hosted, beast-outrider]
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       # make.py labels every container it starts with the run, so the last
       # steps can remove what a cancelled run leaves behind.
@@ -113,6 +113,10 @@ jobs:
         run: |
           version="$(cat VERSION)"
           docker push "ghcr.io/0xntpower/outrider:$version"
+          docker push "ghcr.io/0xntpower/outrider-egress:$version"
+          docker push "ghcr.io/0xntpower/outrider-nuclei:$version"
+          docker push "ghcr.io/0xntpower/outrider-testssl:$version"
+          docker push "ghcr.io/0xntpower/outrider-zap:$version"
 
       # latest moves in the registry alone, once every version is pushed.
       # Nothing tags latest on this daemon, so the live install here changes
@@ -125,6 +129,10 @@ jobs:
         run: |
           version="$(cat VERSION)"
           docker buildx imagetools create --prefer-index=false --tag "ghcr.io/0xntpower/outrider:latest" "ghcr.io/0xntpower/outrider:$version"
+          docker buildx imagetools create --prefer-index=false --tag "ghcr.io/0xntpower/outrider-egress:latest" "ghcr.io/0xntpower/outrider-egress:$version"
+          docker buildx imagetools create --prefer-index=false --tag "ghcr.io/0xntpower/outrider-nuclei:latest" "ghcr.io/0xntpower/outrider-nuclei:$version"
+          docker buildx imagetools create --prefer-index=false --tag "ghcr.io/0xntpower/outrider-testssl:latest" "ghcr.io/0xntpower/outrider-testssl:$version"
+          docker buildx imagetools create --prefer-index=false --tag "ghcr.io/0xntpower/outrider-zap:latest" "ghcr.io/0xntpower/outrider-zap:$version"
 
       - name: Log out of GHCR
         if: always()
@@ -176,3 +184,7 @@ jobs:
           }
           version="$(cat VERSION)"
           untag "ghcr.io/0xntpower/outrider:$version"
+          untag "ghcr.io/0xntpower/outrider-egress:$version"
+          untag "ghcr.io/0xntpower/outrider-nuclei:$version"
+          untag "ghcr.io/0xntpower/outrider-testssl:$version"
+          untag "ghcr.io/0xntpower/outrider-zap:$version"

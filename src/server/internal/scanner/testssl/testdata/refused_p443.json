@@ -1,0 +1,16 @@
+[
+         {
+              "id"           : "scanProblem",
+              "ip"           : "outside.example/outside.example",
+              "port"         : "443",
+              "severity"     : "FATAL",
+              "finding"      : "You're sure outrider-egress:3128 allows tunneling here? Can't connect to 'outside.example:443'"
+          }
+,         {
+              "id"           : "scanTime",
+              "ip"           : "outside.example/outside.example",
+              "port"         : "443",
+              "severity"     : "WARN",
+              "finding"      : "Scan interrupted"
+          }
+]

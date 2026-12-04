@@ -1,10 +1,16 @@
 /*
  * The token layer (HRW 3.8): Tailwind, the two theme blocks, the @theme inline
  * colour mapping, the @theme block that replaces Tailwind's radius and type
- * scales, the dark variant and the one focus rule. The solid-ui.css that
- * solidui-cli writes is folded in here: its theme is rewritten to the HSL
- * variable set of HRW 3.1, and only the state variants the generated parts use
- * are kept.
+ * scales, the dark variant and the one focus rule.
+ *
+ * The values are the reference dashboard's (HRW 1.1, 1.2): its panel palette, the
+ * one its shell wears in both themes, kept here in the HSL channel form of
+ * HRW 3.1, its five type steps, its radius steps and IBM Plex with the
+ * stylistic sets it turns on. Its token test's pairs are tokens.test.ts.
+ *
+ * The solid-ui.css that solidui-cli writes is folded in here: its theme is
+ * rewritten to the variable set of HRW 3.1, and only the state variants the
+ * generated parts use are kept.
  */
 @layer ui-sdk;
 
@@ -26,41 +32,55 @@
 @custom-variant data-horizontal (&:where([data-orientation="horizontal"]));
 @custom-variant data-vertical (&:where([data-orientation="vertical"]));
 
+/* Neutrals are zinc. The page and the card are both white in light, where
+   the card's hairline is its edge, and in dark the page is a step below the
+   card. --primary is darkened in light so white text on it holds 4.5:1, and
+   lifted in dark so it reads on near-black, with dark text there. The three
+   status tones share destructive's shape: the tone is text, icon and edge,
+   and the fill of a 10% tint, and its -foreground is text on the solid tone.
+   --boundary is a control's edge, 3:1 against the card, the page and a
+   focused field's muted fill. --input is the strong rule, a surface's own
+   boundary, and never a control's edge. --scrim is the reference modal's
+   backdrop, one dark navy in both themes, so a dialog stands off the page
+   in light as in dark. */
 :root {
-  --radius: 0.5rem;
-  --background: 240 5% 98%;
+  color-scheme: light;
+  --background: 0 0% 100%;
   --foreground: 240 10% 3.9%;
   --card: 0 0% 100%;
   --card-foreground: 240 10% 3.9%;
   --popover: 0 0% 100%;
   --popover-foreground: 240 10% 3.9%;
-  --primary: 221.2 83.2% 53.3%;
+  --primary: 211 70% 42%;
   --primary-foreground: 0 0% 100%;
   --secondary: 240 4.8% 95.9%;
   --secondary-foreground: 240 5.9% 10%;
   --muted: 240 4.8% 95.9%;
-  --muted-foreground: 240 3.8% 43%;
+  --muted-foreground: 240 3.8% 42%;
   --accent: 240 4.8% 95.9%;
   --accent-foreground: 240 5.9% 10%;
-  --destructive: 0 72.2% 50.6%;
-  --destructive-foreground: 0 0% 100%;
-  --success: 141 79% 93%;
-  --success-foreground: 144 61% 20%;
-  --warning: 48 96% 89%;
-  --warning-foreground: 23 83% 31%;
-  --border: 240 5.9% 88%;
-  --input: 240 5% 56%;
-  --ring: 221.2 83.2% 53.3%;
+  --destructive: 0 72% 45%;
+  --destructive-foreground: 0 0% 98%;
+  --success: 142 72% 27%;
+  --success-foreground: 0 0% 100%;
+  --warning: 28 92% 32%;
+  --warning-foreground: 0 0% 100%;
+  --border: 240 5.9% 90%;
+  --input: 240 4.9% 83.9%;
+  --boundary: 240 4% 56%;
+  --scrim: 222 48% 5%;
+  --ring: 211 70% 42%;
 }
 
 .dark {
+  color-scheme: dark;
   --background: 240 10% 3.9%;
   --foreground: 0 0% 98%;
-  --card: 240 6% 7%;
+  --card: 240 6% 6.5%;
   --card-foreground: 0 0% 98%;
-  --popover: 240 6% 7%;
+  --popover: 240 6% 6.5%;
   --popover-foreground: 0 0% 98%;
-  --primary: 217.2 91.2% 59.8%;
+  --primary: 211 85% 60%;
   --primary-foreground: 240 10% 3.9%;
   --secondary: 240 3.7% 15.9%;
   --secondary-foreground: 0 0% 98%;
@@ -68,15 +88,17 @@
   --muted-foreground: 240 5% 64.9%;
   --accent: 240 3.7% 15.9%;
   --accent-foreground: 0 0% 98%;
-  --destructive: 0 84.2% 60.2%;
+  --destructive: 0 80% 66%;
   --destructive-foreground: 240 10% 3.9%;
-  --success: 145 80% 10%;
-  --success-foreground: 142 77% 73%;
-  --warning: 26 83% 14%;
-  --warning-foreground: 46 97% 65%;
-  --border: 240 3.7% 17%;
-  --input: 240 4% 42%;
-  --ring: 217.2 91.2% 59.8%;
+  --success: 142 65% 55%;
+  --success-foreground: 240 10% 3.9%;
+  --warning: 38 92% 55%;
+  --warning-foreground: 240 10% 3.9%;
+  --border: 240 3.7% 15.9%;
+  --input: 240 5.3% 26.1%;
+  --boundary: 240 4% 46%;
+  --scrim: 222 48% 5%;
+  --ring: 211 85% 60%;
 }
 
 @theme inline {
@@ -102,30 +124,39 @@
   --color-warning-foreground: hsl(var(--warning-foreground));
   --color-border: hsl(var(--border));
   --color-input: hsl(var(--input));
+  --color-boundary: hsl(var(--boundary));
+  --color-scrim: hsl(var(--scrim));
   --color-ring: hsl(var(--ring));
 }
 
 /* Tailwind's own radius and type scales are cleared, so an off-ladder radius
-   or a default text size compiles to nothing (HRW 3.4, 3.5). */
+   or a default text size compiles to nothing (HRW 3.4, 3.5). The steps are
+   the reference dashboard's: a chip at 4px, a small control at 6px, a control at
+   8px and a card at 14px, and five type steps, each with its own leading and
+   tracking, so a size is chosen by role. The stylistic sets the reference panel
+   turns on ride on the sans face. */
 @theme {
   --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans--font-feature-settings: "ss01", "ss03", "cv11";
   --font-mono: "IBM Plex Mono", ui-monospace, monospace;
-  /* biome-ignore lint/correctness/noMissingVarFunction: a Tailwind theme namespace reset, not a read of --radius */
   --radius-*: initial;
-  --radius-sm: calc(var(--radius) - 4px);
-  --radius-md: calc(var(--radius) - 2px);
-  --radius-lg: var(--radius);
+  --radius-chip: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-card: 14px;
   --text-*: initial;
-  --text-mini: 0.75rem;
+  --text-mini: 0.6875rem;
   --text-mini--line-height: 1rem;
   --text-data: 0.8125rem;
   --text-data--line-height: 1.25rem;
-  --text-prose: 0.9375rem;
-  --text-prose--line-height: 1.5rem;
-  --text-title: 1.125rem;
-  --text-title--line-height: 1.75rem;
-  --text-display: 1.5rem;
-  --text-display--line-height: 2rem;
+  --text-prose: 0.875rem;
+  --text-prose--line-height: 1.375rem;
+  --text-title: 1rem;
+  --text-title--line-height: 1.25rem;
+  --text-title--letter-spacing: -0.02em;
+  --text-display: 1.375rem;
+  --text-display--line-height: 1.5rem;
+  --text-display--letter-spacing: -0.03em;
 }
 
 @layer base {
@@ -133,6 +164,18 @@
   ::before,
   ::after {
     @apply border-border;
+  }
+
+  /* The scrollbars and the selection, the reference panel's way: the muted
+     foreground at 40% on no track, and the primary at 25%. */
+  * {
+    scrollbar-color: --alpha(var(--color-muted-foreground) / 40%) transparent;
+    scrollbar-width: thin;
+  }
+
+  ::selection {
+    background-color: --alpha(var(--color-primary) / 25%);
+    color: var(--color-foreground);
   }
 
   body {

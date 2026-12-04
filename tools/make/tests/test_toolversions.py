@@ -141,3 +141,108 @@ def test_check_versions_missing_manifest_is_a_problem(tmp_path: Path) -> None:
 def test_load_tool_versions_skips_comments_and_blank_lines(tmp_path: Path) -> None:
     write(tmp_path / "tools/make/tool-versions.env", "# a comment\n\nGO_VERSION=1.99.1\n")
     assert toolversions.load_tool_versions(tmp_path) == {"GO_VERSION": "1.99.1"}
+
+
+SCANNERS_TOML = "deploy/scanners/scanners.toml"
+NUCLEI_DOCKERFILE = "deploy/scanners/nuclei/Dockerfile"
+NUCLEI_REF = "projectdiscovery/nuclei:v9.9.9@sha256:aaa"
+NUCLEI_ENTRY = """
+[[scanner]]
+name = "nuclei"
+image = "projectdiscovery/nuclei:v9.9.9"
+releases = "github:projectdiscovery/nuclei"
+channel = "stable"
+version = "9.9.9"
+digest = "sha256:aaa"
+templates_version = "v1.2.3"
+templates_sha256 = "ccc"
+"""
+
+
+def nuclei_dockerfile(ref: str = NUCLEI_REF, version: str = "v1.2.3", sha: str = "ccc") -> str:
+    return (
+        f"ARG GO_IMAGE={GO_IMAGE}\n"
+        f"ARG SCANNER_IMAGE={ref}\n"
+        f"ARG TEMPLATES_VERSION={version}\n"
+        f"ARG TEMPLATES_SHA256={sha}\n"
+        "FROM ${GO_IMAGE} AS runner\n"
+        "FROM ${SCANNER_IMAGE}\n"
+        # A stage brings a global ARG into scope by naming it without a
+        # default, which pins nothing.
+        "ARG TEMPLATES_VERSION\n"
+    )
+
+
+def write_scanner_tree(root: Path, entries: str, dockerfiles: dict[str, str]) -> None:
+    write(root / MANIFEST, f"GO_IMAGE={GO_IMAGE}\n")
+    write(root / SCANNERS_TOML, f"# No scanner is bundled yet.\n{entries}")
+    for rel, text in dockerfiles.items():
+        write(root / rel, text)
+
+
+def test_scanner_image_arg_needs_no_manifest_key(tmp_path: Path) -> None:
+    write_scanner_tree(tmp_path, NUCLEI_ENTRY, {NUCLEI_DOCKERFILE: nuclei_dockerfile()})
+    assert toolversions.check_versions(tmp_path) == []
+
+
+def test_scanner_image_arg_elsewhere_needs_a_manifest_key(tmp_path: Path) -> None:
+    write_scanner_tree(tmp_path, "", {"deploy/x/Dockerfile": nuclei_dockerfile()})
+    problems = toolversions.check_versions(tmp_path)
+    assert any("deploy/x/Dockerfile:2" in p and "SCANNER_IMAGE" in p for p in problems)
+
+
+def test_scanner_dockerfile_must_match_its_entry(tmp_path: Path) -> None:
+    stale = "projectdiscovery/nuclei:v9.9.8@sha256:bbb"
+    write_scanner_tree(tmp_path, NUCLEI_ENTRY, {NUCLEI_DOCKERFILE: nuclei_dockerfile(ref=stale)})
+    [problem] = toolversions.check_versions(tmp_path)
+    assert f"{NUCLEI_DOCKERFILE}:2" in problem
+    assert stale in problem
+    assert NUCLEI_REF in problem
+
+
+@pytest.mark.parametrize(
+    ("dockerfile", "where", "key"),
+    [
+        (nuclei_dockerfile(version="v1.2.2"), ":3", "TEMPLATES_VERSION"),
+        (nuclei_dockerfile(sha="ddd"), ":4", "TEMPLATES_SHA256"),
+        (nuclei_dockerfile().replace("ARG TEMPLATES_SHA256=ccc\n", ""), "", "TEMPLATES_SHA256"),
+    ],
+    ids=["version", "sha256", "missing"],
+)
+def test_scanner_templates_args_must_match(
+    tmp_path: Path, dockerfile: str, where: str, key: str
+) -> None:
+    write_scanner_tree(tmp_path, NUCLEI_ENTRY, {NUCLEI_DOCKERFILE: dockerfile})
+    [problem] = toolversions.check_versions(tmp_path)
+    assert f"{NUCLEI_DOCKERFILE}{where}" in problem
+    assert key in problem
+
+
+def test_scanner_templates_arg_without_an_entry_field_fails(tmp_path: Path) -> None:
+    entry = NUCLEI_ENTRY.replace('templates_version = "v1.2.3"\n', "").replace(
+        'templates_sha256 = "ccc"\n', ""
+    )
+    write_scanner_tree(tmp_path, entry, {NUCLEI_DOCKERFILE: nuclei_dockerfile()})
+    version, sha256 = toolversions.check_versions(tmp_path)
+    assert "nuclei has no templates_version" in version
+    assert "nuclei has no templates_sha256" in sha256
+
+
+def test_scanner_dockerfile_without_entry_fails(tmp_path: Path) -> None:
+    write_scanner_tree(tmp_path, "", {NUCLEI_DOCKERFILE: nuclei_dockerfile()})
+    [problem] = toolversions.check_versions(tmp_path)
+    assert NUCLEI_DOCKERFILE in problem
+    assert "nuclei" in problem
+
+
+def test_scanner_entry_without_dockerfile_fails(tmp_path: Path) -> None:
+    write_scanner_tree(tmp_path, NUCLEI_ENTRY, {})
+    [problem] = toolversions.check_versions(tmp_path)
+    assert NUCLEI_DOCKERFILE in problem
+    assert SCANNERS_TOML in problem
+
+
+def test_unreadable_scanners_manifest_is_a_problem(tmp_path: Path) -> None:
+    write_scanner_tree(tmp_path, "[[scanner]]\nname = 'nuclei'\n", {})
+    [problem] = toolversions.check_versions(tmp_path)
+    assert SCANNERS_TOML in problem
