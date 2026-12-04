@@ -174,6 +174,16 @@ async function findAlert(title: string): Promise<HTMLElement> {
   return alert
 }
 
+/** The notice of a dismissal change titled title, found as findAlert finds
+ *  an alert. It is a status, not an alert: focus moves to it, and a screen
+ *  reader would read an alert a second time. */
+async function findNotice(title: string): Promise<HTMLElement> {
+  const heading = await screen.findByText(title)
+  const notice = heading.closest<HTMLElement>("[role=status]")
+  if (notice === null) throw new Error(`${title} is not in a status`)
+  return notice
+}
+
 test("findings are listed by severity, most severe first, each with its severity", async () => {
   renderFindings({})
   const git = await findingButton("Exposed Git configuration")
@@ -327,7 +337,7 @@ test("dismissing sends the reason, and the finding moves under Dismissed", async
   )
   await user.click(screen.getByRole("button", { name: "Dismiss" }))
 
-  const notice = await findAlert("Finding dismissed")
+  const notice = await findNotice("Finding dismissed")
   expect(
     within(notice).getByText("Cross Site Scripting (Reflected) is now listed under Dismissed."),
   ).toBeInTheDocument()
@@ -351,7 +361,7 @@ test("dismissing without a reason sends an empty one", async () => {
   const user = userEvent.setup()
   await user.click(await findingButton("Exposed Git configuration"))
   await user.click(await screen.findByRole("button", { name: "Dismiss" }))
-  await findAlert("Finding dismissed")
+  await findNotice("Finding dismissed")
   expect(sentBody(writes(requests)[0])).toEqual({ fingerprint: exposedGit.fingerprint, reason: "" })
 })
 
@@ -376,10 +386,10 @@ test("Undo lifts the dismissal just made, and the finding is back", async () => 
   const user = userEvent.setup()
   await user.click(await findingButton("Cross Site Scripting"))
   await user.click(await screen.findByRole("button", { name: "Dismiss" }))
-  const notice = await findAlert("Finding dismissed")
+  const notice = await findNotice("Finding dismissed")
   await user.click(within(notice).getByRole("button", { name: "Undo" }))
 
-  const restored = await findAlert("Finding restored")
+  const restored = await findNotice("Finding restored")
   expect(
     within(restored).getByText("Cross Site Scripting (Reflected) is back under All."),
   ).toBeInTheDocument()
@@ -402,7 +412,7 @@ test("a dismissed finding can be restored from under Dismissed", async () => {
   await user.click(screen.getByRole("radio", { name: "Dismissed 1" }))
   await user.click(await findingButton("Missing Content-Security-Policy"))
   await user.click(await screen.findByRole("button", { name: "Restore" }))
-  expect(await findAlert("Finding restored")).toBeInTheDocument()
+  expect(await findNotice("Finding restored")).toBeInTheDocument()
   expect(writes(requests).map((r) => `${r.method} ${r.path}`)).toEqual([
     `DELETE /api/v1/sites/1/dismissals/${noCsp.fingerprint}`,
   ])
@@ -594,7 +604,7 @@ test("an Undo that fails says the finding was not restored, and keeps Undo", asy
   const user = userEvent.setup()
   await user.click(await findingButton("Cross Site Scripting"))
   await user.click(await screen.findByRole("button", { name: "Dismiss" }))
-  const notice = await findAlert("Finding dismissed")
+  const notice = await findNotice("Finding dismissed")
   await user.click(within(notice).getByRole("button", { name: "Undo" }))
   const refused = await findAlert("Finding not restored")
   expect(

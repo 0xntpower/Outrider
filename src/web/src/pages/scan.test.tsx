@@ -337,9 +337,12 @@ test("a confirmed cancel goes out as JSON with no body, and the page says the sc
   // A second cancel would do nothing, so its trigger is gone, and focus
   // goes to what the first one did.
   expect(screen.queryByRole("button", { name: "Cancel scan" })).not.toBeInTheDocument()
+  // A status, not an alert: focus moves to it, and a screen reader would
+  // read an alert a second time.
   const notice = screen
-    .getAllByRole("alert")
-    .find((alert) => within(alert).queryByText("Cancel requested") !== null)
+    .getAllByRole("status")
+    .find((status) => within(status).queryByText("Cancel requested") !== null)
+  expect(notice).toBeDefined()
   await waitFor(() => expect(notice).toHaveFocus())
   const cancel = writes(requests)
   expect(cancel.map((r) => `${r.method} ${r.path}`)).toEqual(["POST /api/v1/scans/9/cancel"])
@@ -395,13 +398,16 @@ test("a scan that has ended cannot be cancelled", async () => {
   expect(screen.queryByRole("button", { name: "Cancel scan" })).not.toBeInTheDocument()
 })
 
-test("the coverage warning and the refused destinations show, grouped by host", async () => {
+// A host egress could not connect to is listed with the refusals, as
+// unreachable, and the copy does not call it refused.
+test("the coverage warning and the destinations not reached show, grouped by host", async () => {
   openScan({
     "GET /api/v1/scans/9": json({
       ...completed,
       refusals: [
         { host: "cdn.example.net", port: 80, reason: "host out of scope" },
         { host: "cdn.example.net", port: 443, reason: "host out of scope" },
+        { host: "example.com", port: 80, reason: "unreachable" },
         { host: "intranet.example.com", port: 443, reason: "not a public address" },
       ],
       coverage_warning: true,
@@ -410,12 +416,15 @@ test("the coverage warning and the refused destinations show, grouped by host", 
   expect(await screen.findByText("Coverage cut short")).toBeInTheDocument()
   expect(
     screen.getByText(
-      "Outrider refused these requests, so what they serve was not scanned. To scan another host, add a start URL on it.",
+      "Outrider refused or could not reach these destinations, so what they serve was not scanned. To scan another host, add a start URL on it.",
     ),
   ).toBeInTheDocument()
   expect(
-    screen.getByRole("heading", { level: 2, name: "Refused destinations" }),
+    screen.getByRole("heading", { level: 2, name: "Destinations not reached" }),
   ).toBeInTheDocument()
+  expect(screen.getByRole("columnheader", { name: "Reason" })).toBeInTheDocument()
+  const site = screen.getByRole("row", { name: /^example[.]com/ })
+  expect(within(site).getByText("Port 80, unreachable")).toBeInTheDocument()
   const cdn = screen.getByRole("row", { name: /cdn\.example\.net/ })
   expect(within(cdn).getByText("Port 80, host out of scope")).toBeInTheDocument()
   expect(within(cdn).getByText("Port 443, host out of scope")).toBeInTheDocument()
@@ -427,7 +436,9 @@ test("a scan with no refused destinations shows no coverage warning", async () =
   openScan({ "GET /api/v1/scans/9": json(completed) })
   await screen.findByRole("row", { name: /zap/ })
   expect(screen.queryByText("Coverage cut short")).not.toBeInTheDocument()
-  expect(screen.queryByRole("heading", { name: "Refused destinations" })).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole("heading", { name: "Destinations not reached" }),
+  ).not.toBeInTheDocument()
 })
 
 test("the scan page lists the scan's findings", async () => {

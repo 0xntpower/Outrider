@@ -155,8 +155,10 @@ function ScanBody(props: { scan: ScanView }) {
         }
       />
       <Show when={cancel.isSuccess && !scanEnded(props.scan.status)}>
-        {/* Focus comes here from the cancel's dialog, whose trigger is gone. */}
-        <Alert id={noticeId} tabindex={-1}>
+        {/* Focus comes here from the cancel's dialog, whose trigger is gone,
+            so it is a status, not the part's alert, which a screen reader
+            would read a second time. */}
+        <Alert id={noticeId} tabindex={-1} role="status">
           <AlertTitle>Cancel requested</AlertTitle>
           <AlertDescription>The scan ends once its scanners have stopped.</AlertDescription>
         </Alert>
@@ -437,17 +439,18 @@ function byHost(refused: Refusal[]): HostRefusals[] {
   return groups
 }
 
-/** The destinations egress refused, grouped by host, so the owner sees what
- *  the site depends on that the scan could not reach. */
+/** The destinations egress refused or could not reach, grouped by host, so
+ *  the owner sees what the site depends on that the scan could not reach. A
+ *  host egress could not connect to has the reason unreachable. */
 function Refusals(props: { refusals: Refusal[] }) {
   const groups = createMemo(() => byHost(props.refusals))
   return (
-    <Section title="Refused destinations">
+    <Section title="Destinations not reached">
       <Alert variant="warn">
         <AlertTitle>Coverage cut short</AlertTitle>
         <AlertDescription>
-          Outrider refused these requests, so what they serve was not scanned. To scan another host,
-          add a start URL on it.
+          Outrider refused or could not reach these destinations, so what they serve was not
+          scanned. To scan another host, add a start URL on it.
         </AlertDescription>
       </Alert>
       {/* A sheet under the heading, a ruled row per host at every width. */}
@@ -456,7 +459,7 @@ function Refusals(props: { refusals: Refusal[] }) {
           <TableHeader>
             <TableRow>
               <TableHead>Host</TableHead>
-              <TableHead>Refused</TableHead>
+              <TableHead>Reason</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
