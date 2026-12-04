@@ -2,7 +2,7 @@
 #
 # make.py builds it and re-executes inside it on every OS, with the repo
 # bind-mounted at /workspace. Only the commands that need the host's daemon
-# (images, smoke, pin-images) also get its Docker socket. By hand:
+# (images, smoke, scanners, pin-images) also get its Docker socket. By hand:
 #
 #   docker build -f deploy/build/Dockerfile -t outrider-build:local .
 #

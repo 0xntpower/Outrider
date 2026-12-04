@@ -8,8 +8,8 @@ deviate.
 
 Scope. HRW applies to every surface of Outrider's web UI in `src/web`: its pages, its
 settings and any tool it grows. Outrider's owner chose the look this standard writes
-down as the product's direction (1.1), so the palette, type, radius and surface rules
-below are that decision in writing.
+down as the product's direction (1.1), the Voltz dashboard's design language, so the
+palette, type, radius and surface rules below are that decision in writing.
 
 Motivating findings (2026-09-30). This standard grew out of the rebuild of a private
 admin panel (Appendix A). The first build copied a marketing site's palette and its
@@ -20,6 +20,12 @@ parts, moved the palette to a neutral token set with a light and a dark theme, a
 accepted. Two lessons carry into every rule here: a marketing site is a reference for
 quality, never a source of values, and the element layer is generated, never
 hand-rolled.
+
+A second rejection (2026-12-03) came after Outrider's pages were built on shadcn's stock
+zinc theme and parts: every section a bordered box, saturated round pills, mono mixed
+into sans rows and meta strings joined by middle dots. The owner compared them with the
+Voltz dashboard and chose its design language, which 1.1 names. The rebuild changed the
+tokens, the parts and the shell and kept every page flow (12.4).
 
 Rule numbers below are written as `HRW 3.2` in text and in commit messages.
 
@@ -32,13 +38,20 @@ Rule numbers below are written as `HRW 3.2` in text and in commit messages.
   (palette family, density, tone) is chosen with that owner from two or three named
   reference products or screenshots before any component is written. A direction
   inferred from an existing surface is not a decision, it is a copy. Inside Outrider
-  the direction is already chosen (Scope), so a new surface's brief names the
-  audience, the jobs and the owner, and inherits the look.
-- **1.2 (M)** No product surface, ours or anyone's, is a source of token values. Copying
-  another surface's colour ramp, class names or component CSS is banned. Outrider's own
-  marks are its name, its logo and its icon. Its typeface is IBM Plex Sans and Mono and
-  its primary action colour is blue (3.3). No other product's name, wordmark or logo
-  appears in the UI.
+  the direction is already chosen: the Voltz dashboard, the owner's own product, as
+  its shell wears it (Appendix A). Its palette, type scale, radius steps, surfaces,
+  buttons, chips, tables and shell are Outrider's, and where its design standard
+  decides how something looks, that decision binds here and this standard is amended
+  to match. A new surface's brief names the audience, the jobs and the owner, and
+  inherits the look.
+- **1.2 (M)** The Voltz dashboard is the one product surface that is a source of token
+  values. It is the owner's own product, so its design rules, its token values and its
+  component CSS may be reused, ported to this stack (section 2) rather than copied as
+  code. Copying any other product's colour ramp, class names or component CSS is
+  banned. Outrider's own marks are its name, its logo and its icon. Its typeface is IBM
+  Plex Sans and Mono, with the stylistic sets the Voltz dashboard turns on, and its
+  primary action colour is blue (3.3). No other product's name, wordmark or logo
+  appears in the UI, the Voltz dashboard's included.
 - **1.3 (M)** Acceptance is the product owner's look at the live or fake-API build in
   both themes. A review, a gate and a screenshot matrix are evidence for that look,
   not a substitute for it. A surface the owner has not looked at is not done.
@@ -89,28 +102,39 @@ Rule numbers below are written as `HRW 3.2` in text and in commit messages.
   `--primary`, `--primary-foreground`, `--secondary`, `--secondary-foreground`,
   `--muted`, `--muted-foreground`, `--accent`, `--accent-foreground`,
   `--destructive`, `--destructive-foreground`, `--border`, `--input`, `--ring`,
-  plus two status pairs of the same shape, `--success` and `--warning`, each with a
-  `-foreground`. Tailwind maps each one in an `@theme inline` block as
+  plus `--boundary`, a control's edge (8.4), and two status tones of destructive's
+  shape, `--success` and `--warning`, each with a `-foreground`. A tone is text, icon
+  and edge on the ground and the fill of a tint (`bg-success/10`), and its
+  `-foreground` is text on the solid tone. These are the Voltz panel palette's names
+  and values. Tailwind maps each one in an `@theme inline` block as
   `--color-<name>: hsl(var(--<name>))`, so every colour utility and opacity modifier
   works.
 - **3.2 (M)** Both theme blocks, `:root` for light and `.dark` for dark, define the
   same set of colour keys. A key present in one block and absent in the other is a
   defect. A test pins the key parity.
-- **3.3 (M)** Neutrals are a cool grey scale (shadcn's zinc base). Warm or tinted
-  page grounds are banned: the ground is white or near-white in light and near-black
-  in dark. `--primary` is blue, tuned per theme so that `--primary-foreground` holds
-  4.5:1 on it.
-- **3.4 (M)** One `--radius` variable drives the ladder `sm`, `md`, `lg` as shadcn
-  derives them, plus `full` for badges. No other radius exists. Tailwind's default
+- **3.3 (M)** Neutrals are a cool grey scale (zinc, as the Voltz panel palette's are).
+  Warm or tinted page grounds are banned. In light the ground and the card are both
+  white, and the card's hairline is its edge. In dark the ground is near-black and the
+  card a step above it. `--primary` is blue, darkened in light so white text holds
+  4.5:1 on it and lifted in dark, where dark text sits on it.
+- **3.4 (M)** The radius ladder is the Voltz dashboard's, and a radius steps with the
+  size of the thing: `chip` 4px (chips, tags, checkboxes, skeletons), `md` 6px (small
+  controls: a `sm` button, an icon button, a segment), `lg` 8px (buttons, fields, nav
+  entries, choice cards), `card` 14px (cards, alerts, dialogs, a table row's card below
+  md), plus `full` for the radio and dots. No other radius exists. Tailwind's default
   radius scale is replaced, not extended: the `@theme` block clears it with
-  `--radius-*: initial` and then declares `--radius-sm`, `--radius-md` and
-  `--radius-lg`. `rounded-full` is built into Tailwind and needs no variable.
-- **3.5 (M)** Type is five steps that replace Tailwind's default sizes: `mini`
-  (labels and table heads), `data` (cells, controls, body in dense views), `prose`
-  (running text), `title` (section heads), `display` (page titles). The `@theme` block
-  clears the defaults with `--text-*: initial` and declares the five steps as
-  `--text-<step>`, so Tailwind's `text-sm`, `text-base`, `text-lg` and the rest
+  `--radius-*: initial` and then declares the four steps. `rounded-full` is built into
+  Tailwind and needs no variable.
+- **3.5 (M)** Type is the Voltz dashboard's five steps, which replace Tailwind's
+  default sizes, each with its own leading and tracking so a size is chosen by role:
+  `mini` 11/16px (table heads, chips, a row's secondary facts), `data` 13/20px (cells,
+  rows, nav entries, help and error text), `prose` 14/22px (running text, labels,
+  buttons, fields), `title` 16/20px (section heads), `display` 22/24px (page titles).
+  The `@theme` block clears the defaults with `--text-*: initial` and declares the five
+  steps as `--text-<step>`, so Tailwind's `text-sm`, `text-base`, `text-lg` and the rest
   compile to nothing in the project and a stray default size is visible in review.
+  Where the Voltz form layer uses Tailwind's 14px and 12px, Outrider uses `prose` for
+  labels and controls and `data` for help and errors.
 - **3.6 (M)** No colour value appears outside the two theme blocks and the
   `@theme inline` mapping that wraps them: no hex, no `rgb()`, no `hsl()` in TSX, in
   Tailwind arbitrary values or in a `style` attribute. The two permitted exceptions
@@ -151,38 +175,70 @@ Rule numbers below are written as `HRW 3.2` in text and in commit messages.
 
 ## 5 Layout and surfaces
 
-- **5.1 (M)** Content sits in bordered `bg-card` surfaces on the `bg-background`
-  ground: a table, a form, a list, a log pane each gets one surface. The chrome (a
-  left rail on wide screens, a top bar and a drawer below `md`) sits on the ground
-  with a hairline border. Surfaces do not nest without a reason a reviewer can read.
-- **5.2 (M)** Borders separate, shadows do not. Light mode may carry a faint shadow on
-  a card, dark mode carries none. Gradients, glass effects, blurred backdrops (other
-  than a dialog scrim), decorative blobs and gradient text are banned.
+- **5.1 (M)** The surfaces are the Voltz dashboard's. Content that is read (a form, a
+  record's facts, a table that heads a page) sits in a card: `bg-card` on the
+  `bg-background` ground, the `card` radius, a `--border` hairline at full strength
+  and a flat shadow. A table or list scanned under a section's heading sits on a sheet:
+  a rule above it, rules between its rows, and no box. The chrome is the Voltz
+  dashboard's shell: from `md` a 256px rail on the card surface beside the page,
+  holding the mark, the navigation and, at its foot, the theme control and the
+  version, and at every width a top bar over the page region, 56px below `md` and
+  64px from it so its rule meets the rail header's. The bar holds the page's
+  breadcrumb trail, which each page fills with itself last, and below `sm` only
+  that last crumb, and below `md` the button that opens the same rail in a drawer
+  (the `Sheet` part) with a focus trap, Escape and a scrim. The trail is a page's
+  way back, so no page draws a back link of its own. The page region is the
+  one that scrolls and owns the gutter (16, 24 and 32px), and a page sits in a
+  container `max-w-7xl` wide, a form page `max-w-3xl`. Surfaces do not nest: no card
+  inside a card without a reason a reviewer can read.
+- **5.2 (M)** Borders separate, shadows do not. A card carries Tailwind's `shadow-xs`,
+  the Voltz panel's flat 1px shadow, in both themes, and nothing deeper. Gradients,
+  glass effects, blurred backdrops (other than a dialog scrim), decorative blobs and
+  gradient text are banned.
 - **5.3 (M)** The layout works at 390px wide with no horizontal page scroll, at
   1280px with no table scrolling inside its wrapper, and at 200 percent zoom.
-  Tables stack into label and value rows below `md`.
+  Below `md` a table's rows become a card each, or a ruled row each on a sheet
+  section, so narrowing the window never costs a column. On a card every cell shows
+  its label over its value. A ruled row puts the record's name on its first line and
+  the rest after it, a label only before a value no chip names.
 - **5.4 (M)** Text never wraps mid-word. Short columns (a region, a state, a
   timestamp) are `whitespace-nowrap`, name columns carry a minimum width, and long
   values such as email addresses and branch names are allowed to wrap. A column
   that is not short is never `nowrap`.
 - **5.5 (M)** Hierarchy comes from weight and size, not from more boxes: page title in
-  `display` semibold, section heads in `title` semibold, labels in `mini` muted,
-  values regular. A page where every value sits at one weight is unfinished.
+  `display` semibold, section heads in `title` semibold, table heads in `mini` muted,
+  a fact's label muted beside or above its value, values regular. A page where every
+  value sits at one weight is unfinished.
 - **5.6 (R)** Line length for running text stays under 80 characters. Dense data views
   may exceed it in tables, never in running text.
+- **5.7 (M)** A row's facts are separate facts or columns, never one string joined by
+  middle dots. Mono is only for code-like values (a URL, a host, a fingerprint, a rule
+  id, a version), never a whole row. Numbers and times in a column are
+  `tabular-nums`. No label is uppercase.
 
 ## 6 Elements and components
 
-- **6.1 (M)** Buttons have exactly five variants, `default` (the primary action, blue),
-  `secondary`, `ghost`, `destructive` and `outline`, and the sizes `sm`, default,
-  `icon` and `icon-sm`. One primary action per view. A destructive action is
-  `destructive` and sits behind a confirmation.
+- **6.1 (M)** Buttons are the Voltz dashboard's four variants: `default` (the primary
+  action, blue), `secondary` (a real alternative beside it, the muted fill), `ghost`
+  (Cancel, dismiss and low-weight inline actions) and `destructive` (its danger
+  button, a 10% destructive tint inside a 40% edge). Every text variant shares one
+  box, so buttons placed side by side line up. The sizes are default, `sm` (the one
+  size modifier), `icon` (36px) and `icon-sm` (28px), and every size grows to 44px
+  under a coarse pointer. One primary action per view and one per dialog. A
+  destructive action is `destructive` and sits behind a confirmation.
 - **6.2 (M)** A control that starts slow work shows it: a `busy` state renders a
   spinner, sets `aria-busy`, disables the control and keeps its label in the DOM. Icon
   buttons dim when busy the same way text buttons do.
-- **6.3 (M)** Status is a filled `Badge` with tone variants `ok`, `warn`, `bad` and
-  `muted`, radius `full`, `mini` text. The application maps its states to those four
-  tones in one place.
+- **6.3 (M)** Status is a chip, the Voltz dashboard's, built on the `Badge` part: tone
+  variants `ok`, `warn`, `bad`, `info` and `muted`, and `neutral`, radius `chip`,
+  `mini` text at medium weight, filled and never outlined. A tone is a 10% tint with
+  the tone as text, muted is the muted surface, and neutral is the muted surface with
+  the foreground as text, for a mark that needs weight and spends no tone. The word
+  carries the meaning and the tint is emphasis. A tone means one thing on a screen,
+  so a mark never takes a severity's tone. Something in motion that the owner started
+  is `info`. The application maps every status, level, severity and mark to a tone in
+  one place. Severity follows the Voltz report's bands: critical is `bad`, high is
+  `warn`, and medium, low and info are `muted`.
 - **6.4 (M)** Forms use `Label` plus `Input`, `Select`, `Textarea` from the primitives,
   wrapped by a `Field` that wires the id, the help text and the error through
   `aria-describedby`. A placeholder never stands in for a label. Native checkbox and
@@ -233,9 +289,13 @@ Rule numbers below are written as `HRW 3.2` in text and in commit messages.
   and loaded, read from the query's own status, never from a loading flag kept by
   hand. A view that handles only the loaded state is unfinished.
 - **7.2 (M)** Loading is a skeleton shaped like the content, not a centred spinner.
-  Empty state copy says what would be here and how to put something here. Error
+  A skeleton and an empty state sit on the surface the loaded content takes: under a
+  sheet section a rule, never a card. Empty state copy says what would be here and
+  how to put something here. Error
   state always offers a retry and names what failed.
-- **7.3 (M)** Inline messaging is the `Alert` part in `info`, `warn` and `bad` tones.
+- **7.3 (M)** Inline messaging is the `Alert` part, the Voltz dashboard's banner, in
+  `info`, `warn` and `bad` tones: the `card` radius, the tone's icon, and for warn and
+  bad a 6% tint of the tone inside its edge at 40%.
   A message about an action the user just took may be a toast, anything that must
   persist is an alert in the page.
 
@@ -249,13 +309,20 @@ Rule numbers below are written as `HRW 3.2` in text and in commit messages.
   follows the reading order. Roles and names are what tests query, so a change of
   part that changes a role (see 6.5) is a contract change and is reviewed as one.
 - **8.3 (M)** Contrast floors, measured on the shipped values in both themes by the
-  token test (11.1): `--foreground` on `--background` and on `--card` 7:1,
-  `--muted-foreground` on both 4.5:1, `--primary-foreground` on `--primary` 4.5:1,
-  each status foreground on its tint 4.5:1, `--destructive-foreground` on
-  `--destructive` 4.5:1, `--border` against `--background` at least 1.25:1 so
-  hairlines show.
-- **8.4 (R)** `--input` against `--background` reaches 3:1, the non-text floor.
-  shadcn's stock value does not, and a project that keeps it records the deviation.
+  token test (11.1). They are the pairs the Voltz panel palette's own token test
+  measures, plus the tints Outrider's parts draw. Text: `--foreground` on the ground,
+  the card, the popover and `--muted` 7:1, `--muted-foreground` on the ground, the
+  card and `--muted` 4.5:1, `--secondary-foreground` and `--accent-foreground` on
+  theirs 4.5:1, `--primary-foreground` on `--primary` and on its hover 4.5:1,
+  `--primary` on the ground, the card and its 10% and 15% tints 4.5:1, each tone's
+  `-foreground` on the tone 4.5:1, each tone on the ground, the card and its 10% chip
+  4.5:1, `--foreground` on each chip 7:1, and `--foreground` and `--muted-foreground`
+  on each 6% alert tint 7:1 and 4.5:1. Edges: `--ring` on the ground and the card 3:1,
+  `--boundary` against the card, the ground and `--muted` 3:1, `--border` against the
+  ground and the card 1.25:1 so hairlines show.
+- **8.4 (M)** A control's edge (a field, a checkbox, a radio) is `--boundary`, which
+  holds the 3:1 non-text floor (8.3). `--input` is the strong rule, a surface's own
+  boundary, and never a control's edge.
 - **8.5 (M)** Text is never absolute black on absolute white in light mode. Links in
   running text are underlined at rest.
 
@@ -281,9 +348,9 @@ Rule numbers below are written as `HRW 3.2` in text and in commit messages.
 ## 11 Tests and gates
 
 - **11.1 (M)** A token test parses both theme blocks from the stylesheet, converts
-  HSL to sRGB, asserts the floors in 8.3 for both themes, and asserts key parity
-  between the blocks. It runs in the unit suite so a palette change that breaks a
-  floor fails the gate.
+  HSL to sRGB, asserts the floors in 8.3 for both themes, a tint composed over the
+  card and over the ground, and asserts key parity between the blocks. It runs in the
+  unit suite so a palette change that breaks a floor fails the gate.
 - **11.2 (M)** A style guard test reads the source tree and fails on: a radius off the
   ladder, a transition without named properties, a Tailwind default type size, a
   hex or `rgb()` or `hsl()` value outside the theme blocks and the `@theme inline`
@@ -338,6 +405,8 @@ The checklist reviewers run. Any item present blocks the change.
 - A card inside a card without a written reason (5.1)
 - Text wrapping mid-word, or `nowrap` on a long column (5.4)
 - A page where every value sits at one weight (5.5)
+- Facts joined by middle dots, mono on a value that is not code-like, an uppercase
+  label (5.7)
 - A native checkbox or radio (6.4)
 - A `ToggleGroup` standing in for an exclusive choice (6.5)
 - A dialog without a name, focus containment, Escape or focus return (6.6)
@@ -362,11 +431,17 @@ The checklist reviewers run. Any item present blocks the change.
 
 ## Appendix A, private visual reference
 
-The look this standard writes down was first built in the Voltz Deployment Panel
-(`src/deploypanel/web`, commit 9206f1567, 2026-09-30), a private React application on
-Tailwind 3. Nobody outside its owner can open it, so it is a visual reference only: it
-shows what a dense operator UI built to these rules looks like in both themes. Its
-code is not a starting point for Outrider, which builds on the stack in section 2.
+The look this standard writes down is the Voltz dashboard's (`src/frontend` in the
+Voltz monorepo): its design standard (`docs/Frontend/Design-Standards.md`), the panel
+palette its shell wears (`html[data-surface='panel']` in `src/index.css`), its type
+scale and radius steps (`tailwind.config.ts`), its card, sheet, button, field, label
+and banner classes (`src/index.css`), its shell (`components/AppLayout.tsx`) and its
+`PageHeader`, `Section`, `Chip`, `EmptyState` and `ResponsiveTable`
+(`components/ui`). The panel palette is the Voltz Deployment Panel's own
+(`src/deploypanel/web`, commit 9206f1567, 2026-09-30), which first carried this look.
+Both are private React applications on Tailwind 3, so Outrider ports their values,
+rules and layout to the stack in section 2 and never their code. Nobody outside the
+owner can open them, so they are a reference only.
 
 ## Appendix B, what HRW does not decide
 

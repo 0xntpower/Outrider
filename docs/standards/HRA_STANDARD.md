@@ -162,17 +162,41 @@ relative to that root.
 
 ```
 cmd/
-  outrider/          # composition root (1.4): env parsing, construction, wiring,
-                     # lifecycle, plus the healthcheck subcommand the image runs
+  outrider/          # the server's composition root
+  outrider-egress/   # the egress proxy's composition root
+  outrider-runner/   # the scanner runner's composition root
 internal/
-  <subsystem>/       # one per subsystem (1.1), named in product vocabulary, created
-                     # by the first feature that needs it
-  platform/          # mechanisms (1.2): buildinfo now, db and config when a feature
-                     # first needs them
-    buildinfo/       #   version, commit and build time, set through ldflags
-  webui/             # serves the embedded Solid build in dist/, with the SPA fallback
-  health/            # GET /healthz
+  site/              # sites and their start URLs
+  scan/              # scan lifecycle owner: states, queue, worker, scan API
+  finding/           # normalized findings, collapse, compare, dismissals
+  scanner/           # the scanner side
+    job/             #   the job contract shared by the server and the runner
+    runner/          #   the runner loop
+    zap/ nuclei/ testssl/   # one adapter per scanner
+  egress/            # scope file, address policy, refusal log, proxy
+  report/            # the HTML export
+  platform/          # buildinfo, db, httpguard, httpjson, httpserve, logging, safego
+  webui/ health/     # thin HTTP packages, unchanged
 ```
+
+What each subsystem owns:
+
+- `site`: the saved sites, each a name and its start URLs. The hosts of those URLs are the
+  site's scope.
+- `scan`: the scan and scanner-run state machines (2.1), the queue that runs one scan at a
+  time, the worker that hands jobs to the scanners and stores what they return, and the
+  scan API.
+- `finding`: the normalized finding and its fingerprint, the collapse of one rule's hits
+  into one finding, the comparison with an earlier scan, and dismissals.
+- `scanner`: the scanner side. `job` is the job directory contract that the server and
+  the runner both import, `runner` runs one job at a time in a scanner container, and each
+  adapter starts its tool and turns the tool's output into findings.
+- `egress`: the scope file, the policy that refuses non-public addresses, the log of
+  refused destinations, and the forward proxy that `outrider-egress` runs.
+- `report`: the HTML export of a scan.
+
+Each binary under `cmd/` is a composition root (1.4): env parsing, construction, wiring
+and lifecycle. `cmd/outrider` also carries the healthcheck subcommand the image runs.
 
 `webui` and `health` hold no domain logic. They are thin HTTP packages (1.3) that
 `cmd/outrider` mounts. A subsystem that brings its own routes registers its own

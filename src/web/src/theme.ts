@@ -1,3 +1,5 @@
+import { type Accessor, createSignal } from "solid-js"
+
 /** A theme choice. "system" follows the browser's prefers-color-scheme. */
 export type Theme = "light" | "dark" | "system"
 
@@ -37,6 +39,19 @@ export function setTheme(theme: Theme): void {
     // switches.
   }
   applyTheme(theme)
+}
+
+/** The theme choice as a signal and the way to change it, for the chrome to
+ *  hand every theme control it draws, so the rail's and the drawer's show the
+ *  same choice. It starts on the stored one, and choosing stores and applies
+ *  the choice as setTheme does. */
+export function createThemeChoice(): [theme: Accessor<Theme>, choose: (theme: Theme) => void] {
+  const [theme, setChoice] = createSignal(readTheme())
+  const choose = (next: Theme) => {
+    setTheme(next)
+    setChoice(next)
+  }
+  return [theme, choose]
 }
 
 /** Re-applies the system theme when the browser's colour scheme changes,

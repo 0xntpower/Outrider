@@ -1,0 +1,380 @@
+package report_test
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"outrider/internal/finding"
+	"outrider/internal/report"
+)
+
+var (
+	started  = time.Date(2026, 12, 3, 9, 30, 0, 0, time.UTC)
+	finished = started.Add(42 * time.Minute)
+	made     = finished.Add(5 * time.Minute)
+)
+
+// sample is a completed Safe scan without a session, by three scanners that
+// all completed, with two findings, most severe first.
+func sample() report.Report {
+	return report.Report{
+		SiteName:   "Shop",
+		URLs:       []string{"https://shop.example/", "https://shop.example/account"},
+		Level:      "safe",
+		Status:     "completed",
+		StartedAt:  started,
+		FinishedAt: finished,
+		Runs: []report.Run{
+			{Scanner: "nuclei", Version: "3.4.10", State: "completed"},
+			{Scanner: "testssl", Version: "3.2.1", State: "completed"},
+			{Scanner: "zap", Version: "2.16.1", State: "completed"},
+		},
+		Findings: []finding.Stored{
+			{
+				ID: 2, Fingerprint: strings.Repeat("b", 64),
+				Scanner: "nuclei", RuleID: "git-config", Host: "shop.example", Title: "Git config exposed",
+				Severity: finding.High, Partial: true, LocationCount: 1,
+				Locations: []finding.Location{{
+					URL: "https://shop.example/.git/config", Method: "GET",
+					Evidence: "[core]\n\trepositoryformatversion = 0",
+				}},
+			},
+			{
+				ID: 1, Fingerprint: strings.Repeat("a", 64),
+				Scanner: "zap", RuleID: "10038", Host: "shop.example", Title: "Content Security Policy header not set",
+				Severity: finding.Medium, Confidence: "high", CWE: 693,
+				Description: "The page sets no Content-Security-Policy header.\nBrowsers then apply no policy.",
+				Solution:    "Send a Content-Security-Policy header.",
+				References:  []string{"https://developer.mozilla.org/en-US/docs/Web/HTTP/CSP"},
+				Locations: []finding.Location{
+					{URL: "https://shop.example/", Method: "GET"},
+					{URL: "https://shop.example/account", Method: "GET", Param: "next"},
+				},
+				LocationCount: 140,
+			},
+		},
+		OutriderVersion: "0.2.0",
+		GeneratedAt:     made,
+	}
+}
+
+func render(t *testing.T, r report.Report) string {
+	t.Helper()
+	var b strings.Builder
+	if err := report.Render(&b, r); err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	return b.String()
+}
+
+// top is the part of the report before its findings, what a reader sees
+// first.
+func top(t *testing.T, out string) string {
+	t.Helper()
+	head, _, ok := strings.Cut(out, `<h2 id="findings">`)
+	if !ok {
+		t.Fatalf("the report has no findings section:\n%s", out)
+	}
+	return head
+}
+
+// rowOf is the scanners table's row for scanner, from its header cell on.
+func rowOf(t *testing.T, html, scanner string) string {
+	t.Helper()
+	start := strings.Index(html, `<th scope="row">`+scanner+`</th>`)
+	if start < 0 {
+		t.Fatalf("no row for %s before the findings:\n%s", scanner, html)
+	}
+	end := strings.Index(html[start:], "</tr>")
+	if end < 0 {
+		t.Fatalf("the row for %s does not end", scanner)
+	}
+	return html[start : start+end]
+}
+
+func TestRenderIsSelfContained(t *testing.T) {
+	const policy = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+	if report.ContentSecurityPolicy != policy {
+		t.Fatalf("ContentSecurityPolicy = %q, want %q", report.ContentSecurityPolicy, policy)
+	}
+	out := render(t, sample())
+	lower := strings.ToLower(out)
+	for _, banned := range []string{"<script", "<link", "src=", "@import", "url(", "<iframe", "<object", "<embed"} {
+		if strings.Contains(lower, banned) {
+			t.Errorf("the report holds %q, which loads or runs something", banned)
+		}
+	}
+	meta := `<meta http-equiv="Content-Security-Policy" content="` + policy + `">`
+	csp, style := strings.Index(out, meta), strings.Index(out, "<style>")
+	if csp < 0 || style < 0 || csp > style {
+		t.Errorf("the report must declare %s ahead of its inline <style>:\n%s", meta, out)
+	}
+	// A finding's references are links, the one kind of outside address the
+	// report holds, and following one loads nothing into the report.
+	link := `<a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/CSP" rel="noopener noreferrer">`
+	if !strings.Contains(out, link) {
+		t.Errorf("the report has no %s", link)
+	}
+}
+
+func TestRenderListsEveryScannerAndMarksFailures(t *testing.T) {
+	r := sample()
+	r.Runs = []report.Run{
+		{Scanner: "nuclei", Version: "3.4.10", State: "failed", Error: "nuclei exited with status 2"},
+		{Scanner: "testssl", Version: "3.2.1", State: "timed_out"},
+		{Scanner: "zap", Version: "2.16.1", State: "completed"},
+	}
+	head := top(t, render(t, r))
+	want := map[string][]string{
+		"nuclei":  {"<td>3.4.10</td>", ">Failed<", "<td>nuclei exited with status 2</td>"},
+		"testssl": {"<td>3.2.1</td>", ">Timed out<"},
+		"zap":     {"<td>2.16.1</td>", ">Completed<"},
+	}
+	for scanner, parts := range want {
+		row := rowOf(t, head, scanner)
+		for _, p := range parts {
+			if !strings.Contains(row, p) {
+				t.Errorf("the row for %s, %s, lacks %s", scanner, row, p)
+			}
+		}
+	}
+	const notice = "2 of 3 scanners did not complete, so this report may be missing findings."
+	if !strings.Contains(head, notice) {
+		t.Errorf("the top of the report does not say %q:\n%s", notice, head)
+	}
+}
+
+func TestRenderCountsDismissed(t *testing.T) {
+	cases := []struct {
+		n    int
+		want string
+	}{
+		{0, ""},
+		{1, "1 dismissed finding is not listed."},
+		{3, "3 dismissed findings are not listed."},
+	}
+	for _, tc := range cases {
+		r := sample()
+		r.DismissedCount = tc.n
+		out := render(t, r)
+		switch {
+		case tc.want == "" && strings.Contains(out, "dismissed"):
+			t.Errorf("with none dismissed the report mentions dismissals:\n%s", out)
+		case tc.want != "" && !strings.Contains(out, tc.want):
+			t.Errorf("with %d dismissed the report does not say %q:\n%s", tc.n, tc.want, out)
+		}
+	}
+}
+
+func TestRenderShowsCoverageWarning(t *testing.T) {
+	const warning = "Coverage cut short"
+	if out := render(t, sample()); strings.Contains(out, warning) {
+		t.Errorf("a scan egress refused nothing for warns of coverage:\n%s", out)
+	}
+	r := sample()
+	r.CoverageWarning = true
+	r.Refusals = []report.Refusal{
+		{Host: "cdn.example.net", Port: 443, Reason: "host out of scope"},
+		{Host: "shop.example", Port: 80, Reason: "unreachable"},
+		{Host: "www.shop.example", Port: 80, Reason: "port not allowed"},
+	}
+	head := top(t, render(t, r))
+	if !strings.Contains(head, "<h2>"+warning+"</h2>") {
+		t.Errorf("the top of the report has no %q section:\n%s", warning, head)
+	}
+	// An unreachable host is no refusal, and the notice does not call it one.
+	if !strings.Contains(head, "refused or could not reach the destinations below") {
+		t.Errorf("the coverage notice does not say Outrider could not reach some:\n%s", head)
+	}
+	for _, row := range []string{
+		`<td class="url">cdn.example.net</td><td>443</td><td>host out of scope</td>`,
+		`<td class="url">shop.example</td><td>80</td><td>unreachable</td>`,
+		`<td class="url">www.shop.example</td><td>80</td><td>port not allowed</td>`,
+	} {
+		if !strings.Contains(head, row) {
+			t.Errorf("the coverage warning does not list %s:\n%s", row, head)
+		}
+	}
+}
+
+func TestRenderPrintsLevelAndSession(t *testing.T) {
+	cases := []struct {
+		level, levelText string
+		hasSession       bool
+		sessionText      string
+	}{
+		{
+			"safe", "Safe: crawling, passive checks, the nuclei templates not tagged intrusive, and the TLS setup.",
+			false, "No, the scan ran logged out.",
+		},
+		{
+			"attack", "Attack: everything in Safe, plus active attack payloads such as injection and XSS.",
+			true, "Yes, the scan ran logged in. The session itself is not in this report.",
+		},
+	}
+	for _, tc := range cases {
+		r := sample()
+		r.Level, r.HasSession = tc.level, tc.hasSession
+		head := top(t, render(t, r))
+		for _, want := range []string{
+			"<dt>Level</dt><dd>" + tc.levelText + "</dd>",
+			"<dt>Session</dt><dd>" + tc.sessionText + "</dd>",
+		} {
+			if !strings.Contains(head, want) {
+				t.Errorf("a %s scan with session %v does not say %s:\n%s", tc.level, tc.hasSession, want, head)
+			}
+		}
+	}
+}
+
+func TestRenderSaysWhenTheScanIsUnfinished(t *testing.T) {
+	runs := func(state string) []report.Run {
+		return []report.Run{
+			{Scanner: "nuclei", State: state}, {Scanner: "testssl", State: state}, {Scanner: "zap", State: state},
+		}
+	}
+	cases := []struct {
+		status string
+		runs   []report.Run
+		notice string
+	}{
+		{"queued", runs("pending"), "This scan had not started when this report was made, so it has no findings yet."},
+		{"running", runs("running"), "This scan was still running when this report was made, so its findings are incomplete."},
+		{"completed", runs("completed"), ""},
+	}
+	for _, tc := range cases {
+		r := sample()
+		r.Status, r.Runs = tc.status, tc.runs
+		if tc.status == "queued" {
+			r.StartedAt, r.FinishedAt, r.Findings = time.Time{}, time.Time{}, nil
+		}
+		out := render(t, r)
+		if tc.notice == "" {
+			if strings.Contains(out, `class="notice"`) {
+				t.Errorf("a %s scan whose scanners all completed carries a notice:\n%s", tc.status, out)
+			}
+			continue
+		}
+		at, scanners := strings.Index(out, tc.notice), strings.Index(out, "<h2>Scanners</h2>")
+		if at < 0 || scanners < 0 || at > scanners {
+			t.Errorf("a %s scan's report does not open with %q:\n%s", tc.status, tc.notice, out)
+		}
+	}
+
+	r := sample()
+	r.Status, r.Runs = "queued", runs("pending")
+	r.StartedAt, r.FinishedAt, r.Findings = time.Time{}, time.Time{}, nil
+	out := render(t, r)
+	for _, want := range []string{
+		"<dt>Status</dt><dd>Queued</dd>", "<dt>Started</dt><dd>Not yet</dd>", "<dt>Finished</dt><dd>Not yet</dd>",
+		"<p>No findings.</p>",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("a queued scan's report lacks %s:\n%s", want, out)
+		}
+	}
+}
+
+func TestRenderPrintsTheScanAndItsFindings(t *testing.T) {
+	out := render(t, sample())
+	for _, want := range []string{
+		"<title>Scan report for Shop</title>",
+		"<h1>Shop</h1>",
+		`<li class="url">https://shop.example/account</li>`,
+		"<dt>Status</dt><dd>Completed</dd>",
+		"<dt>Started</dt><dd>2026-12-03 09:30 UTC</dd>",
+		"<dt>Finished</dt><dd>2026-12-03 10:12 UTC</dd>",
+		"<dt>Report made</dt><dd>2026-12-03 10:17 UTC by Outrider 0.2.0</dd>",
+		"<p>2 findings.</p>",
+		// The severity is a word, so it reads in black and white.
+		`<span class="sev">High</span> Git config exposed`,
+		`<span class="sev">Medium</span> Content Security Policy header not set`,
+		"zap rule 10038 on shop.example, CWE-693, confidence high",
+		"Partial: the scanner was stopped before it finished, so this finding may be incomplete.",
+		"<pre>[core]\n\trepositoryformatversion = 0</pre>",
+		`GET <span class="url">https://shop.example/account</span>, parameter <code>next</code>`,
+		"138 more locations not listed.",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the report lacks %s", want)
+		}
+	}
+	if high, medium := strings.Index(out, "Git config exposed</h3>"), strings.Index(out, "header not set</h3>"); high > medium {
+		t.Error("the findings are not in the order given")
+	}
+	if strings.Count(out, "Partial:") != 1 {
+		t.Error("a finding that is not partial is marked partial")
+	}
+}
+
+func TestRenderEscapesFindingText(t *testing.T) {
+	const payload = "<script>alert(1)</script>"
+	r := sample()
+	r.SiteName = payload
+	r.Findings[0].Title = payload
+	r.Findings[0].Locations[0].Evidence = payload
+	r.Findings[1].Description = payload
+	r.Runs[0].Error = payload
+	out := render(t, r)
+	if strings.Contains(strings.ToLower(out), "<script") {
+		t.Fatalf("finding text reached the report as markup:\n%s", out)
+	}
+	// The title element, the heading, the finding's title, its evidence, the
+	// other finding's description and the run's error.
+	if got := strings.Count(out, "&lt;script&gt;alert(1)&lt;/script&gt;"); got != 6 {
+		t.Errorf("the escaped payload appears %d times, want 6:\n%s", got, out)
+	}
+}
+
+// Only an http or https reference with a host is a link, as in the UI. A
+// protocol-relative one would open file://host/share, a network share, from
+// the report on disk, and a script one would be a dead link that reads live.
+// Each of those keeps its text.
+func TestRenderLinksOnlyWebReferences(t *testing.T) {
+	r := sample()
+	r.Findings[1].References = []string{
+		"javascript:alert(1)", "JavaScript:alert(document.domain)", " javascript:alert(1)",
+		"data:text/html,hi", "vbscript:msgbox(1)", "//host/share", "mailto:security@shop.example",
+		"https:///no-host", "https://ok.example/advice", "HTTP://ok.example/old",
+	}
+	out := render(t, r)
+	for _, text := range []string{
+		"javascript:alert(1)", "JavaScript:alert(document.domain)", "data:text/html,hi",
+		"vbscript:msgbox(1)", "//host/share", "mailto:security@shop.example", "https:///no-host",
+	} {
+		if !strings.Contains(out, `<li class="url">`+text+`</li>`) {
+			t.Errorf("the reference %s is not plain text:\n%s", text, out)
+		}
+	}
+	for _, link := range []string{
+		`<a href="https://ok.example/advice" rel="noopener noreferrer">https://ok.example/advice</a>`,
+		`<a href="HTTP://ok.example/old" rel="noopener noreferrer">HTTP://ok.example/old</a>`,
+	} {
+		if !strings.Contains(out, link) {
+			t.Errorf("the report has no %s:\n%s", link, out)
+		}
+	}
+	if links := strings.Count(out, "<a "); links != 2 {
+		t.Errorf("%d links, want the 2 web addresses alone:\n%s", links, out)
+	}
+}
+
+func TestFilenameSlugsTheSiteName(t *testing.T) {
+	cases := []struct{ name, want string }{
+		{"Shop", "outrider-shop-scan-7.html"},
+		{`My "Shop"; v2`, "outrider-my-shop-v2-scan-7.html"},
+		{"Shop\r\nContent-Type: text/html", "outrider-shop-content-type-text-html-scan-7.html"},
+		{"Магазин", "outrider-site-scan-7.html"},
+		{"Café 24", "outrider-caf-24-scan-7.html"},
+		{"--Shop--", "outrider-shop-scan-7.html"},
+		{strings.Repeat("a", 60), "outrider-" + strings.Repeat("a", 50) + "-scan-7.html"},
+		// The cut lands on a hyphen, which goes too.
+		{strings.Repeat("a", 49) + " b", "outrider-" + strings.Repeat("a", 49) + "-scan-7.html"},
+	}
+	for _, tc := range cases {
+		if got := report.Filename(tc.name, 7); got != tc.want {
+			t.Errorf("Filename(%q, 7) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
