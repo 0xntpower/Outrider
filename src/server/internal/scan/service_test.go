@@ -96,6 +96,8 @@ type fakeScanner struct {
 	clears    int
 	// statusErr, when set, is what reading the status fails with.
 	statusErr error
+	// clearErr, when set, is what clearing the directory fails with.
+	clearErr error
 }
 
 func (f *fakeScanner) Submit(j job.Job) error {
@@ -142,10 +144,20 @@ func (f *fakeScanner) Cancel() error {
 func (f *fakeScanner) Clear() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.clearErr != nil {
+		return f.clearErr
+	}
 	f.status, f.hasStatus, f.found, f.hasFound = job.Status{}, false, nil, false
 	f.clears++
 	f.rec.add("clear " + f.name)
 	return nil
+}
+
+// failClear makes clearing the directory fail with err.
+func (f *fakeScanner) failClear(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.clearErr = err
 }
 
 // submitted returns every job the service submitted, oldest first.
@@ -469,7 +481,10 @@ func TestScanRunsEveryScannerAndStoresFindings(t *testing.T) {
 				t.Errorf("%s job = %+v, want %+v", n, got, want)
 			}
 		}
-		wantScope := egress.Scope{ScanID: sc.ID, Hosts: []string{"api.example", "shop.example"}, Ports: []int{80, 443, 8443}}
+		wantScope := egress.Scope{
+			ScanID: sc.ID, Hosts: []string{"api.example", "shop.example"}, Ports: []int{80, 443, 8443},
+			Targets: []string{"api.example:8443", "shop.example:443"},
+		}
 		if got := f.scope.last(t); !reflect.DeepEqual(got, wantScope) {
 			t.Errorf("scope = %+v, want %+v", got, wantScope)
 		}
@@ -728,6 +743,7 @@ func TestSessionScanIsHTTPSOnly(t *testing.T) {
 		want := egress.Scope{
 			ScanID: sc.ID, Hosts: []string{"admin.example", "legacy.example", "shop.example"},
 			Ports: []int{443, 8443}, HTTPSOnly: true,
+			Targets: []string{"admin.example:8443", "legacy.example:80", "shop.example:443"},
 		}
 		if got := f.scope.last(t); !reflect.DeepEqual(got, want) {
 			t.Fatalf("scope = %+v, want %+v, HTTPS only and no port 80", got, want)
@@ -761,7 +777,10 @@ func TestAttackNeedsConfirmationAndAllowsOOB(t *testing.T) {
 		}
 
 		sc := f.start(st.ID, job.Attack, true, nil)
-		want := egress.Scope{ScanID: sc.ID, Hosts: []string{"shop.example"}, Ports: []int{80, 443}, AllowOOB: true}
+		want := egress.Scope{
+			ScanID: sc.ID, Hosts: []string{"shop.example"}, Ports: []int{80, 443}, AllowOOB: true,
+			Targets: []string{"shop.example:443"},
+		}
 		if got := f.scope.last(t); !reflect.DeepEqual(got, want) {
 			t.Fatalf("scope = %+v, want %+v", got, want)
 		}
@@ -1189,6 +1208,47 @@ func TestRecoverClearsScopeAndJobs(t *testing.T) {
 	}
 	if f.scope.live() {
 		t.Error("the scope is still published")
+	}
+}
+
+// A scanner shares its uid with the server, so it can leave an entry in its
+// job directory the server cannot remove, or keep writing into one while the
+// server empties it. Recover logs a directory it cannot clear and goes on,
+// since a server that exits would restart into the same failure, and the
+// scanner's next run fails when its directory cannot be cleared. A scope
+// Recover cannot clear still fails it, since egress would keep admitting the
+// interrupted scan's hosts.
+func TestRecoverGoesOnPastAJobDirectoryItCannotClear(t *testing.T) {
+	logs := captureLogs(t)
+	f := newFixture(t)
+	f.dir(zap.Name).failClear(errors.New("RemoveAll work/locked: permission denied"))
+	if err := f.scope.Publish(egress.Scope{ScanID: 1}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := f.svc.Recover(t.Context()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if f.scope.live() {
+		t.Error("the scope is still published")
+	}
+	for _, n := range []string{nuclei.Name, testssl.Name} {
+		if c := f.dir(n).cleared(); c != 1 {
+			t.Errorf("%s directory cleared %d times, want 1", n, c)
+		}
+	}
+	logged := false
+	for _, rec := range logs.records(t) {
+		logged = logged || rec["msg"] == "cannot clear a job directory, its scanner's runs fail until it clears" &&
+			rec["level"] == "ERROR" && rec["scanner"] == zap.Name
+	}
+	if !logged {
+		t.Error("Recover did not log the job directory it could not clear")
+	}
+
+	f.scope.failClear(errors.New("read-only file system"))
+	if err := f.svc.Recover(t.Context()); err == nil {
+		t.Fatal("Recover passed without clearing the scope")
 	}
 }
 

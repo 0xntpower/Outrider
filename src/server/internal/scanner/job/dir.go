@@ -118,21 +118,28 @@ func (d Dir) Cancel() error {
 	})
 }
 
-// Clear removes everything inside the directory and keeps the directory.
+// Clear removes everything inside the directory and keeps the directory. It
+// goes on past an entry it cannot remove, which the scanner side can make,
+// so job.json and the session in it go whatever else stays, and returns an
+// error naming each entry that stayed.
 func (d Dir) Clear() error {
 	return d.in(func(r *os.Root) error {
 		entries, err := fs.ReadDir(r.FS(), ".")
 		if err != nil {
 			return err
 		}
+		var errs []error
 		for _, e := range entries {
-			if err := r.RemoveAll(e.Name()); err != nil {
-				return err
+			if err := removeEntry(r, e.Name()); err != nil {
+				errs = append(errs, fmt.Errorf("remove %s: %w", e.Name(), err))
 			}
 		}
-		return nil
+		return errors.Join(errs...)
 	})
 }
+
+// removeEntry removes one entry of the directory Clear empties.
+var removeEntry = (*os.Root).RemoveAll
 
 // Job reads job.json. ok is false while no job is pending.
 func (d Dir) Job() (Job, bool, error) {

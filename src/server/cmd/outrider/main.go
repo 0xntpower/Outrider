@@ -234,8 +234,9 @@ func runServer(ctx context.Context, getenv func(string) string) (code int) {
 // checkDirs fails unless every directory the scan service uses is there and
 // is a directory: each scanner's job directory, the scope file's directory and
 // the egress log directory. The error names each one that is not, with the
-// setting it comes from. Recover would catch a missing job or scope directory
-// too, but nothing at the start reads the egress log.
+// setting it comes from. Recover would catch a missing scope directory too,
+// but it only logs a job directory it cannot clear, and nothing at the start
+// reads the egress log.
 func checkDirs(cfg config) error {
 	type dir struct{ setting, path string }
 	dirs := make([]dir, 0, len(scanners)+2)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/url"
 	"slices"
 	"strconv"
@@ -228,23 +229,32 @@ func (s *Service) begin(ctx context.Context, r *running, headers job.Headers) er
 	return nil
 }
 
+// schemePorts are the ports a start URL's scheme implies when it names none.
+var schemePorts = map[string]string{"http": "80", "https": "443"}
+
 // scopeOf is what egress admits for sc (R5): its hosts, on 80, 443 and every
 // port a start URL names. A scan with a session runs over HTTPS only, so its
 // scope is HTTPS only and never admits 80, even where an https URL names it:
 // a tunnel to port 80 could carry the session in clear text. An attack scan
-// admits nuclei's out-of-band servers too.
+// admits nuclei's out-of-band servers too. Its targets are each start URL's
+// host and port, the scheme's port where the URL names none.
 func scopeOf(sc Scan) egress.Scope {
 	ports := []int{80, 443}
+	targets := make([]string, 0, len(sc.URLs))
 	for _, raw := range sc.URLs {
-		// A start URL in site.ParseURL's form always parses.
+		// A start URL in site.ParseURL's form always parses, its scheme is
+		// http or https, and its port, when it names one, is a number.
 		u, err := url.Parse(raw)
-		if err != nil || u.Port() == "" {
+		if err != nil {
 			continue
 		}
-		if port, err := strconv.Atoi(u.Port()); err == nil {
-			ports = append(ports, port)
+		port := cmp.Or(u.Port(), schemePorts[u.Scheme])
+		targets = append(targets, net.JoinHostPort(finding.NormalizeHost(u.Hostname()), port))
+		if n, err := strconv.Atoi(u.Port()); err == nil {
+			ports = append(ports, n)
 		}
 	}
+	slices.Sort(targets)
 	if sc.HasSession {
 		ports = slices.DeleteFunc(ports, func(p int) bool { return p == 80 })
 	}
@@ -255,6 +265,7 @@ func scopeOf(sc Scan) egress.Scope {
 		Ports:     slices.Compact(ports),
 		AllowOOB:  sc.Level == job.Attack,
 		HTTPSOnly: sc.HasSession,
+		Targets:   slices.Compact(targets),
 	}
 }
 
