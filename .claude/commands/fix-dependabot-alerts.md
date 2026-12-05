@@ -141,8 +141,8 @@ docker run --rm -v "$(pwd):/workspace" -w /workspace/src/server outrider-build:l
 
 `go.mod` carries only the `go` line besides its requirements. If `go get`
 wants to raise that line or add a `toolchain` line, the fix needs a newer Go
-than `GO_VERSION`: run `/goupgrade` first. An alert against the Go standard
-library is a toolchain pin, not a dependency, so it belongs to `/goupgrade`
+than `GO_VERSION`: run `/go-upgrade` first. An alert against the Go standard
+library is a toolchain pin, not a dependency, so it belongs to `/go-upgrade`
 too.
 
 **A GitHub Actions alert:** workflows pin each action by commit SHA with the
