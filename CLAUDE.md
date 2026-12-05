@@ -127,7 +127,7 @@ Dependabot never watches Dockerfiles, and it skips `@biomejs/biome`, whose versi
 
 ## Branches, CI and releases
 
-- `dev` is the default branch. Feature branches merge into `dev`. A pull request from `dev` into `main` is a release.
+- `dev` is the default branch. Feature branches merge into `dev`. A pull request from `dev` into `main` is a release, and nothing but `dev` ever merges into `main`. Each release's merge commit lands on `main` only, so once the release run has published, merge `main` back into `dev` with a pull request from `main` into `dev` (it changes no file). Otherwise GitHub shows `main` ahead of `dev`.
 - CI (`.github/workflows/ci.yml`) starts on its own only for pull requests from `dev` into `main`, and by hand through `workflow_dispatch`, on the Beast runner (`runs-on: [self-hosted, beast-outrider]`). A pull request runs `python3 make.py check all`, then `release-check`, then `images` and `smoke` at `VERSION`, so an image that does not build, start or complete a scan fails before the merge. A `workflow_dispatch` run stops after `check all`: it may check a branch whose `VERSION` is already released, and building that version on Beast would overwrite the local tag of a release the live install may run. Pull requests into `dev`, Dependabot's included, get no CI run. The local `python make.py check all` is their gate, so run it before anything merges into `dev`.
 - Workflows call `make.py`. Never add hand-copied check steps to one.
 - `VERSION` holds plain SemVer, `X.Y.Z`. A release raises it above the newest `v*` tag, and `CHANGELOG.md` gives it a `## X.Y.Z` section. `make.py release-check` checks both.
