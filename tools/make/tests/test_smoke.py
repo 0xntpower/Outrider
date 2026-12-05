@@ -98,6 +98,8 @@ def test_smoke_override_runs_testtarget_and_allows_its_subnet() -> None:
     assert f'      OUTRIDER_EGRESS_TEST_ALLOW_CIDR: "{SUBNETS.outbound}"\n' in egress
     server = entry(doc, teststack.SERVER)
     assert f'      OUTRIDER_HOSTS: "{teststack.SERVER_ADDRESS}"\n' in server
+    # The scan of the local target runs at the test rate, not the gentle one.
+    assert '      OUTRIDER_TEST_REQUESTS_PER_SECOND: "500"\n' in server
 
 
 def test_parse_health_reads_version() -> None:

@@ -46,10 +46,11 @@ TIMEOUT_S = teststack.UP_TIMEOUT_S
 # The site smoke scans: the test target, by the name the stack gives it.
 _SITE_NAME = teststack.TESTTARGET
 _SITE_URL = f"https://{teststack.TESTTARGET}/"
-# How often the scan is read while it runs, and for how long. nuclei's Safe
-# run of the test target took about 13 minutes at the rate the server gives
-# it (20 requests a second, scan/limits.go), and the scanners run side by
-# side, so the scan takes about that long. 25 minutes is nearly twice that.
+# How often the scan is read while it runs, and for how long. The test stack
+# runs every job at teststack.TEST_REQUESTS_PER_SECOND, and the scan took
+# 1 min 38 s when measured, testssl.sh's run the longest. At the 20 a second a
+# real site gets (scan/limits.go) it took 13 minutes, so 25 still covers a
+# stack where the test rate did not apply.
 _POLL_S = 10.0
 _SCAN_LIMIT_S = 25 * 60.0
 # The statuses of a scan that has not ended. Every other one has.

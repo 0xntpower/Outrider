@@ -63,6 +63,12 @@ _STOP_TIMEOUT_S = 10
 # stack it is reached by its service name. The override lists this address,
 # and smoke's API client sends it.
 SERVER_ADDRESS = f"{SERVER}:8730"
+# The requests a second every scan job of a test stack gets, in place of the
+# 20 that keeps a real site comfortable. At 20, nuclei's 20,000 requests to the
+# local test target took 13 of smoke's minutes waiting on the limiter. 500 keeps
+# ZAP limited (it reads more than 1000 as no limit), and testssl.sh, which
+# takes no rate, becomes the longest job.
+TEST_REQUESTS_PER_SECOND = 500
 # Slot k of TEST_RANGE is 10.236.(3k).0/24 and the two /24s after it.
 _SLOTS = 84
 # What the daemon says when a pinned subnet overlaps a network it already has.
@@ -160,7 +166,11 @@ def override(  # noqa: PLR0913
 def _service_settings(service: str, subnets: Subnets) -> list[str]:
     """What the override sets on service beyond what it sets on every one."""
     if service == SERVER:
-        return ["    environment:", f"      OUTRIDER_HOSTS: {json.dumps(SERVER_ADDRESS)}"]
+        return [
+            "    environment:",
+            f"      OUTRIDER_HOSTS: {json.dumps(SERVER_ADDRESS)}",
+            f'      OUTRIDER_TEST_REQUESTS_PER_SECOND: "{TEST_REQUESTS_PER_SECOND}"',
+        ]
     if service == EGRESS:
         cidr = json.dumps(subnets.outbound)
         return ["    environment:", f"      OUTRIDER_EGRESS_TEST_ALLOW_CIDR: {cidr}"]

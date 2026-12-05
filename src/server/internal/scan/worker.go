@@ -292,6 +292,9 @@ func (s *Service) submit(ctx context.Context, sc Scan, name string, headers job.
 	if lim.Deadline <= 0 || lim.Rate.RequestsPerSecond <= 0 || lim.Rate.Concurrency <= 0 {
 		return failed(reasonNoLimits, nil)
 	}
+	if s.cfg.TestRequestsPerSecond > 0 {
+		lim.Rate.RequestsPerSecond = s.cfg.TestRequestsPerSecond
+	}
 	if err := scanner.Clear(); err != nil {
 		return failed(reasonClear, err)
 	}
