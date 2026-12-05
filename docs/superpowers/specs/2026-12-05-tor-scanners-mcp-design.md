@@ -238,7 +238,7 @@ Gate and contract tests (in `make.py check` and the test stack, no real Tor need
 - Block detection: a fake challenge page and a 403 wall classify as blocked, an ordinary page does not.
 - MCP: the panel's server, confirmation and parity tests, adapted. An Attack start without a confirmation, with a wrong one, an expired one, or one for other arguments starts nothing.
 
-Live, by hand before the release (real Tor, so not in CI): T8 to T15 from the audit (no DNS for a canary name leaves Beast, every packet of a Tor scan goes to a Tor guard, what the canary saw came from Tor exits and carries nothing of Beast or the owner, circuits per scan, fail closed when Tor stops mid-scan, browser fingerprints, isolation across scans, Docker's internal DNS). These need a canary: an HTTPS host the owner controls that logs source addresses and every request header under a wildcard DNS name.
+Live, by hand before the release (real Tor, so not in CI): T8 to T15 from the audit (no DNS for a canary name leaves Beast, every packet of a Tor scan goes to a Tor guard, what the canary saw came from Tor exits and carries nothing of Beast or the owner, circuits per scan, fail closed when Tor stops mid-scan, browser fingerprints, isolation across scans, Docker's internal DNS). The canary is ProjectDiscovery's public interactsh servers (the owner's choice): each run gets a unique `oast.*` subdomain that logs the DNS queries for it with the resolver's address, and every HTTP request with its source address and headers. They are not behind Cloudflare, so they do not challenge Tor. The agent runs the captures on Beast over ssh, on a 0.3.0 stack that runs beside the live install under its own project and container names, as the test stacks do.
 
 ## Release and install
 
