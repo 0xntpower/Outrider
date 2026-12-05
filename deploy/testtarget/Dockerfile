@@ -37,8 +37,10 @@ COPY git-config /srv/site/.git/config
 COPY --from=cert --chown=65532:65532 /out/cert.pem /out/key.pem /etc/nginx/tls/
 # The bundle's planted key, made up, is written as two adjacent quoted halves,
 # so the whole key appears nowhere in the repo and GitHub's push protection
-# never refuses a push that holds it.
-RUN sed -i 's/PLANTED_KEY/sk_live_Outrider''TestTargetFakeKey0001/' /srv/site/static/app.js
+# never refuses a push that holds it. grep fails the build when sed found no
+# placeholder to replace.
+RUN sed -i 's/PLANTED_KEY/sk_live_Outrider''TestTargetFakeKey0001/' /srv/site/static/app.js \
+ && grep -q sk_live_ /srv/site/static/app.js
 # The user every Outrider container runs as. Docker lets an unprivileged
 # process bind 80 and 443 inside a container.
 USER 65532:65532
