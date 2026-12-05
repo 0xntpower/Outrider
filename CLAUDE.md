@@ -109,7 +109,7 @@ Every pin has one owner, so no automated pull request fights the drift check.
 
 | Pin | Moved by |
 |-----|----------|
-| `GO_VERSION`, the Go image and `go.mod` | `/goupgrade` |
+| `GO_VERSION`, the Go image and `go.mod` | `/go-upgrade` |
 | Base image digests in `tool-versions.env` | `python make.py pin-images` |
 | Gate tools, `NODE_VERSION` with the Node image, `BIOME_VERSION` | a hand edit of `tool-versions.env`, with the fixes it causes in the same commit |
 | Scanner images and nuclei's templates in `deploy/scanners/scanners.toml` | `/scanner-upgrade` only, so a scanner never moves outside its contract tests |
@@ -181,7 +181,7 @@ The owner's Claude Code setup runs a humanize hook. It rejects a Write, an Edit 
 
 | Command | Use it for |
 |---------|-----------|
-| `/goupgrade` | Check for a newer stable Go release and move `GO_VERSION`, the Go image and `go.mod` to it. Go has no LTS line, so "the Go LTS" means the newest stable release. Stops and says so when the repo is current. |
+| `/go-upgrade` | Check for a newer stable Go release and move `GO_VERSION`, the Go image and `go.mod` to it. Go has no LTS line, so "the Go LTS" means the newest stable release. Stops and says so when the repo is current. |
 | `/fix-dependabot-alerts` | Triage and clear the repo's open Dependabot alerts, including one with no patched release in its current major, which needs an upgrade rather than a bump. |
 | `/scanner-upgrade` | Move each bundled scanner to its newest release that fits its channel rule, and nuclei's templates with nuclei, prove it against its contract tests, and ship the result as a release. Stops at its step 3 when nothing is newer. |
 
@@ -339,7 +339,7 @@ No change is complete until every analyzer and test passes with zero issues. Fix
 - **No disabling linters in config.** Don't remove linters from `.golangci.yml`, add broad exclusions, or work around the analyzers some other way. A false positive on one line gets a targeted `//nolint:<linter> // reason` on that line.
 - **Fix the root cause.** Never restructure code to confuse an analyzer while keeping the problem.
 - **Suspect the lint cache when results look wrong.** golangci-lint caches by file hash in a named volume. Hundreds of findings that shouldn't exist usually mean a stale cache after a config change, and `python make.py clean` empties the cache volumes. Never add `//nolint` directives or exclusions to cover a cache artifact.
-- **govulncheck must pass.** Zero known vulnerabilities in reachable code. A standard library advisory calls for a Go bump (`/goupgrade`), a module advisory for a dependency bump (`/fix-dependabot-alerts`).
+- **govulncheck must pass.** Zero known vulnerabilities in reachable code. A standard library advisory calls for a Go bump (`/go-upgrade`), a module advisory for a dependency bump (`/fix-dependabot-alerts`).
 - **nilaway is a blocking step.** Any finding it reports fails `make.py check server`. Nothing filters its output.
 
 ### Python: zero tolerance
