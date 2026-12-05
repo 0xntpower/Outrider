@@ -4,7 +4,7 @@
 
 # Outrider
 
-Outrider is a self-hosted website security scanner. It runs ZAP, nuclei and testssl.sh against a site you name as one scan, merges what they find into one list, and exports the scan as a single HTML report. It ships as a Docker Compose app for x86-64 (amd64) Docker hosts, Unraid included. There is no arm64 image yet.
+Outrider is a Self-hosted website security scanning orchestrator. It runs several popular web security scanners as one scan, uses each for what it's best at, and gives you a single clean report to go through. It ships as a Docker Compose app for x86-64 (amd64) Docker hosts, Unraid included. There is no arm64 image yet.
 
 ## Status
 
