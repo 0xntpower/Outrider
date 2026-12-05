@@ -79,9 +79,16 @@ type Config struct {
 	// scanner to end the job before it stops the job itself and records the
 	// run timed out.
 	Grace time.Duration // 4 min
+	// TestRequestsPerSecond, when above zero, replaces the requests a second
+	// of every job's rate (concurrency stays). Only the test stacks make.py
+	// generates set it: the rate that keeps a real site comfortable makes a
+	// scan of the local test target take 13 minutes, nearly all of it
+	// nuclei waiting on the limiter.
+	TestRequestsPerSecond int
 }
 
-// validate names every duration of c that is not positive.
+// validate names every duration of c that is not positive, and a test rate
+// outside 0 to 1000.
 func (c Config) validate() error {
 	durations := []struct {
 		name string
@@ -92,6 +99,10 @@ func (c Config) validate() error {
 		if v.d <= 0 {
 			errs = append(errs, fmt.Errorf("the scan worker's %s is %v, and must be positive", v.name, v.d))
 		}
+	}
+	// ZAP reads a rate above 1000 a second as no limit at all (limits.go).
+	if c.TestRequestsPerSecond < 0 || c.TestRequestsPerSecond > 1000 {
+		errs = append(errs, fmt.Errorf("the scan worker's TestRequestsPerSecond is %d, and must be 0 to 1000", c.TestRequestsPerSecond))
 	}
 	return errors.Join(errs...)
 }
