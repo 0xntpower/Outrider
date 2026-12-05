@@ -36,6 +36,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -73,6 +74,10 @@ const (
 	defaultEgressLogDir = "/egress-log"
 	egressProxyEnv      = "OUTRIDER_EGRESS_PROXY"
 	defaultEgressProxy  = "http://outrider-egress:3128"
+	// testRateEnv replaces every job's requests a second. Only the test stacks
+	// make.py generates set it, so a scan of the local test target does not
+	// wait on the rate meant for a real site.
+	testRateEnv = "OUTRIDER_TEST_REQUESTS_PER_SECOND"
 
 	// The scan worker's settings, which scan.Config explains. Stall and
 	// Grace outlast the longest a well-behaved runner stays silent.
@@ -128,6 +133,9 @@ type config struct {
 	egressLogDir string
 	// egressProxy is the address the scanners send their requests through.
 	egressProxy string
+	// testRate, when above zero, replaces every job's requests a second
+	// (OUTRIDER_TEST_REQUESTS_PER_SECOND, test stacks only).
+	testRate int
 }
 
 // loadConfig reads the server's environment through getenv. The error names
@@ -158,6 +166,14 @@ func loadConfig(getenv func(string) string) (config, error) {
 	// Every scanner hands the proxy to its tool, so a bad one fails every job.
 	if _, _, err := (job.Job{Proxy: cfg.egressProxy}).ProxyAddress(); err != nil {
 		errs = append(errs, fmt.Errorf("%s: %w", egressProxyEnv, err))
+	}
+	if s := getenv(testRateEnv); s != "" {
+		n, err := strconv.Atoi(s)
+		// ZAP reads a rate above 1000 a second as no limit at all.
+		if err != nil || n < 1 || n > 1000 {
+			errs = append(errs, fmt.Errorf("%s is %q, and must be a whole number from 1 to 1000", testRateEnv, s))
+		}
+		cfg.testRate = n
 	}
 	return cfg, errors.Join(errs...)
 }
@@ -228,6 +244,10 @@ func runServer(ctx context.Context, getenv func(string) string) (code int) {
 		"egress_log_dir", cfg.egressLogDir,
 		"egress_proxy", cfg.egressProxy,
 	)
+	if cfg.testRate > 0 {
+		logger.WarnContext(ctx, "a test rate replaces every scan job's requests a second",
+			"env", testRateEnv, "requests_per_second", cfg.testRate)
+	}
 	return serve(ctx, logger, srv, ln, scans)
 }
 
@@ -310,7 +330,10 @@ func newServer(logger *slog.Logger, cfg config, database *sql.DB) (*http.Server,
 	}
 	scans, err := scan.NewService(scanStore, sites, findings, dirs,
 		egress.ScopeFile{Path: cfg.scopeFile, LogDir: cfg.egressLogDir},
-		scan.Config{Proxy: cfg.egressProxy, Poll: workerPoll, Stall: workerStall, Grace: workerGrace})
+		scan.Config{
+			Proxy: cfg.egressProxy, Poll: workerPoll, Stall: workerStall, Grace: workerGrace,
+			TestRequestsPerSecond: cfg.testRate,
+		})
 	if err != nil {
 		return nil, nil, fmt.Errorf("set up the scan service: %w", err)
 	}
