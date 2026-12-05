@@ -263,6 +263,59 @@ func TestConnectAdmittedHostTunnels(t *testing.T) {
 	}
 }
 
+// nuclei's raw requests (rawhttp v0.1.91) read the CONNECT reply's status
+// line and then wait for five more bytes before they read its headers. A
+// reply of the status line and a blank line has only two, so the client
+// waits until the site closes the silent connection (about 15 s on
+// Cloudflare) and the request fails with EOF. The upstream here is silent
+// until it gets a request, as a TLS server is until it gets a ClientHello.
+func TestConnectReplyLetsAClientPeekPastTheStatusLine(t *testing.T) {
+	f := newFixture(t)
+	f.scope(siteScope)
+	f.answer("site.example", "93.184.216.34")
+
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", f.proxyAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	// rawhttp's CONNECT, which carries no Host header.
+	fmt.Fprint(conn, "CONNECT site.example:443 HTTP/1.1\r\n\r\n")
+	br := bufio.NewReader(conn)
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	status, err := br.ReadString('\n')
+	if err != nil || !strings.HasPrefix(status, "HTTP/1.1 200 ") {
+		t.Fatalf("status line = %q, %v, want HTTP/1.1 200", status, err)
+	}
+	if peeked, err := br.Peek(5); err != nil {
+		t.Fatalf("five bytes after the status line with a silent upstream: %q, %v", peeked, err)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("reading the reply's headers: %v", err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprint(conn, "GET /through HTTP/1.1\r\nHost: site.example\r\n\r\n")
+	up, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("response through the tunnel: %v", err)
+	}
+	body, err := io.ReadAll(up.Body)
+	up.Body.Close()
+	if err != nil || string(body) != "hello" {
+		t.Fatalf("body through the tunnel = %q, %v, want hello", body, err)
+	}
+}
+
 func TestConnectOutOfScopeRefusedAndLogged(t *testing.T) {
 	f := newFixture(t)
 	f.scope(siteScope)
