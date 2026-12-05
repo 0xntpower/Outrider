@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+`compose.yaml` is unchanged. Pull the new images and run `docker compose up -d`.
+
+- nuclei's raw-request templates now work through `outrider-egress`. Until now each one waited until the site dropped the connection, about 15 seconds on Cloudflare, then failed without checking anything. On such sites that wait added up to more than nuclei's time limit, so nuclei timed out and the scan said findings may be missing. Egress's answer to a tunnel request now carries a header line, which nuclei's raw-request client needs before it goes on.
+
 ## 0.2.0
 
 This release changes `compose.yaml`. Download `compose.yaml` from this release over the one beside your `.env`, then run `docker compose up -d`. Before that last command:

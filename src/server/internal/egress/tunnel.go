@@ -19,6 +19,13 @@ const (
 	// tunnelIdle closes a CONNECT tunnel that has moved no byte either way
 	// for this long.
 	tunnelIdle = 5 * time.Minute
+
+	// connectReply answers an admitted CONNECT. The header line is there for
+	// nuclei's raw requests (rawhttp), which wait for five bytes after the
+	// status line before they read the headers. With nothing but the blank
+	// line after it they wait until the site drops the silent connection,
+	// about 15 s on Cloudflare, and then fail with EOF.
+	connectReply = "HTTP/1.1 200 Connection established\r\nProxy-Agent: outrider-egress\r\n\r\n"
 )
 
 // CloseTunnels closes every open CONNECT tunnel and every tunnel opened after
@@ -85,7 +92,7 @@ func (p *Proxy) tunnel(ctx context.Context, w http.ResponseWriter, scanID int64,
 		p.Logger.WarnContext(ctx, "cannot clear the client's deadlines, closing the tunnel", "host", d.host, "port", d.port, "error", err)
 		return
 	}
-	if _, err := io.WriteString(client, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
+	if _, err := io.WriteString(client, connectReply); err != nil {
 		p.Logger.WarnContext(ctx, "cannot answer the CONNECT, closing the tunnel", "host", d.host, "port", d.port, "error", err)
 		return
 	}
