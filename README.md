@@ -99,7 +99,7 @@ The hosts of the start URLs are the site's scope. A scan reaches those exact hos
 
 On the site's page, choose **Start a scan**, pick a level, add a session if the scan needs one, and start it. Outrider runs one scan at a time, and a scan started while another runs waits in a queue. ZAP, nuclei and testssl.sh run side by side, and the scan's page shows each one's progress. **Cancel scan** stops them. nuclei and testssl.sh keep what they found so far, marked partial, and ZAP keeps nothing.
 
-ZAP and nuclei each send at most 20 requests a second, 4 at a time, so the site sees about 40 a second from the two. testssl.sh sends few. On the small test site the release pipeline scans, a Safe scan takes about 13 minutes. A site with more pages or more start URLs takes longer. Each scanner has a time limit that grows with the number of start URLs, and one that runs out ends timed out.
+ZAP and nuclei each send at most 20 requests a second, 4 at a time, so the site sees about 40 a second from the two. testssl.sh sends few. At that rate a Safe scan of the small test site takes about 13 minutes. A site with more pages or more start URLs takes longer. Each scanner has a time limit that grows with the number of start URLs, and one that runs out ends timed out.
 
 If Outrider restarts during a scan, that scan fails with "Outrider restarted mid-scan". A queued scan stays queued, unless it has a session (see [Sessions](#sessions)).
 

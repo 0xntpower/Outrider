@@ -271,6 +271,22 @@ func TestRunServerRunsScansAndStopsItsWorker(t *testing.T) {
 	}
 }
 
+func TestLoadConfigTestRate(t *testing.T) {
+	cfg, err := loadConfig(env(map[string]string{"OUTRIDER_TEST_REQUESTS_PER_SECOND": "500"}))
+	if err != nil || cfg.testRate != 500 {
+		t.Fatalf("loadConfig = %d, %v, want a test rate of 500", cfg.testRate, err)
+	}
+	if cfg, err := loadConfig(env(nil)); err != nil || cfg.testRate != 0 {
+		t.Fatalf("loadConfig without the variable = %d, %v, want no test rate", cfg.testRate, err)
+	}
+	for _, bad := range []string{"0", "1001", "fast", "-5"} {
+		_, err := loadConfig(env(map[string]string{"OUTRIDER_TEST_REQUESTS_PER_SECOND": bad}))
+		if err == nil || !strings.Contains(err.Error(), "OUTRIDER_TEST_REQUESTS_PER_SECOND") {
+			t.Errorf("loadConfig(%q) = %v, want an error naming the variable", bad, err)
+		}
+	}
+}
+
 func TestLoadConfigNamesEveryBadField(t *testing.T) {
 	_, err := loadConfig(env(map[string]string{
 		"OUTRIDER_LISTEN":       "nowhere",

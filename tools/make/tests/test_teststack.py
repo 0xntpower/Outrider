@@ -42,6 +42,7 @@ def test_override_renames_services_drops_ports_and_pins_subnets() -> None:
         f"{common}"
         "    environment:\n"
         '      OUTRIDER_HOSTS: "outrider:8730"\n'
+        '      OUTRIDER_TEST_REQUESTS_PER_SECOND: "500"\n'
         "  outrider-egress:\n"
         "    container_name: outrider-egress-outrider-smoke-ab12\n"
         f"{common}"

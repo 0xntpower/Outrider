@@ -793,6 +793,31 @@ func TestAttackNeedsConfirmationAndAllowsOOB(t *testing.T) {
 	})
 }
 
+func TestTestRateReplacesEveryJobsRequestsPerSecond(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		cfg := testConfig
+		cfg.TestRequestsPerSecond = 500
+		dirs := make(map[string]scan.Scanner, len(names))
+		for n, s := range f.scanners {
+			dirs[n] = s
+		}
+		svc, err := scan.NewService(f.store, f.sites, f.findings, dirs, f.scope, cfg)
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		f.svc = svc
+		f.runWorker()
+		f.start(f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+		for _, n := range names {
+			want := job.Rate{RequestsPerSecond: 500, Concurrency: scan.LimitsFor(n, job.Safe).Rate.Concurrency}
+			if jobs := f.dir(n).submitted(); len(jobs) != 1 || jobs[0].Rate != want {
+				t.Errorf("%s jobs = %+v, want one at %+v", n, jobs, want)
+			}
+		}
+	})
+}
+
 func TestScopeLifecycle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFixture(t)
@@ -1338,6 +1363,8 @@ func TestNewServiceRefusesNonPositiveDurations(t *testing.T) {
 		{"negative stall", scan.Config{Proxy: proxy, Poll: poll, Stall: -stall, Grace: grace}, []string{"Stall"}},
 		{"zero grace", scan.Config{Proxy: proxy, Poll: poll, Stall: stall}, []string{"Grace"}},
 		{"none set", scan.Config{Proxy: proxy}, []string{"Poll", "Stall", "Grace"}},
+		{"test rate above 1000", scan.Config{Proxy: proxy, Poll: poll, Stall: stall, Grace: grace, TestRequestsPerSecond: 1001}, []string{"TestRequestsPerSecond"}},
+		{"negative test rate", scan.Config{Proxy: proxy, Poll: poll, Stall: stall, Grace: grace, TestRequestsPerSecond: -1}, []string{"TestRequestsPerSecond"}},
 	}
 	for _, c := range cases {
 		svc, err := scan.NewService(nil, nil, nil, nil, nil, c.cfg)
