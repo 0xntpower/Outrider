@@ -200,7 +200,7 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 		// ValidateNFailRequest, through networkpolicy's ValidateHost), and the
 		// scan network resolves no names by design. It also reads a host
 		// without a dot as a path. Browser coverage comes from katana's crawl
-		// instead.
+		// in this job and ZAP's Client Spider at Attack instead.
 		"-t", templatesDir,
 		"-pt", "http",
 		"-etags", tags,
