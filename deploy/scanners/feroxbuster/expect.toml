@@ -8,18 +8,21 @@
 #                    single-page catch-all, and the other paths the
 #                    wordlists name.
 #
-# The wildcard filter keeps every path under /app/ but /app/ itself out,
-# which the adapter's fixture tests pin.
-
-# No rate_check: feroxbuster goes past its rate limit in short bursts. The
-# requests it sends first in each directory, to the directory itself and its
-# wildcard probes, are not limited, its limiter starts each directory with a
-# burst, and at 500 a second it also ran ahead mid-directory. A contract run's
-# busiest second held 25 at Safe's 20, and recorded Attack runs at 500 held
-# 515 to 563.
+# The wildcard filter keeps every path under /app/ out of the results, which
+# hold /app, its redirect, alone. The adapter's fixture tests pin it.
+#
+# feroxbuster's limiter goes past its rate in short bursts, which rate_burst
+# allows. It adds the rate's worth of requests once a second to a bucket that
+# holds as many, so one second can see up to twice the rate, and the requests
+# it sends first in each directory, to the directory itself and its wildcard
+# probes, are not limited at all. The busiest second held 25 and 30 at Safe's
+# 20, and 563 and 631 at Attack's 500. A run with no limit sent 4,185 in
+# one second, which either level's check fails.
 
 [safe]
 rules = ["discovered-path", "sensitive-file"]
+rate_check = true
+rate_burst = 2
 
 [attack]
 rules = ["discovered-path", "sensitive-file"]
@@ -29,3 +32,5 @@ rules = ["discovered-path", "sensitive-file"]
 # past the contract's 40 minute budget once it recurses, so the job runs at
 # 500.
 rate = 500
+rate_check = true
+rate_burst = 2

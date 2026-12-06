@@ -387,19 +387,14 @@ func TestFindingsAreOneARuleAndHost(t *testing.T) {
 			LocationCount: 1,
 		},
 		{
-			Scanner: "feroxbuster", RuleID: "sensitive-file", Host: "site.example",
-			Title: "Backup or configuration file", Severity: finding.Medium, CWE: 538,
-			Locations:     []finding.Location{{URL: "https://site.example/old.bak", Method: "GET", Evidence: "HTTP 301, 169 bytes"}},
-			LocationCount: 1,
-		},
-		{
 			Scanner: "feroxbuster", RuleID: "discovered-path", Host: "site.example",
 			Title: "Discovered path", Severity: finding.Info,
 			Locations: []finding.Location{
 				{URL: "https://site.example/a", Method: "GET", Evidence: "HTTP 200, 153 bytes"},
 				{URL: "https://Site.Example./b", Method: "GET", Evidence: "HTTP 403, 0 bytes"},
+				{URL: "https://site.example/old.bak", Method: "GET", Evidence: "HTTP 301, 169 bytes"},
 			},
-			LocationCount: 2,
+			LocationCount: 3,
 		},
 	}
 	if len(found) != len(want) {
@@ -413,6 +408,32 @@ func TestFindingsAreOneARuleAndHost(t *testing.T) {
 		got.Description, got.Solution = "", ""
 		if !reflect.DeepEqual(got, want[i]) {
 			t.Errorf("finding %d = %+v, want %+v", i, got, want[i])
+		}
+	}
+}
+
+// A sensitive name is a backup or configuration file only when the site
+// serves it. A refusal or a redirect is often a rule that matches the name,
+// as nginx's deny of dotfiles, Apache's of .ht* or a WAF's, answered whether
+// the file exists or not, and a redirect of a backup's name often leads to a
+// login page. Those stay discovered paths.
+func TestFindingsReportASensitiveFileOnlyWhenServed(t *testing.T) {
+	var results strings.Builder
+	served := map[string]int{"web.config": 200, "dump.sql": 206}
+	refused := map[string]int{".env": 403, "backup.sql": 401, "old.bak": 301, "site.tar.gz": 302, "config.ini": 307, "db.7z": 308}
+	for _, paths := range []map[string]int{served, refused} {
+		for _, p := range slices.Sorted(maps.Keys(paths)) {
+			results.WriteString(response(t, "https://site.example/"+p, paths[p], nil))
+		}
+	}
+	byRule := locations(findings(t, results.String()))
+	for rule, paths := range map[string]map[string]int{"sensitive-file": served, "discovered-path": refused} {
+		want := make([]string, 0, len(paths))
+		for _, p := range slices.Sorted(maps.Keys(paths)) {
+			want = append(want, "https://site.example/"+p)
+		}
+		if got := byRule[rule]; !slices.Equal(got, want) {
+			t.Errorf("%s at %q, want %q", rule, got, want)
 		}
 	}
 }
@@ -535,10 +556,11 @@ func TestFindingsFromFixture(t *testing.T) {
 }
 
 // Review Focus 1: a single-page site's catch-all answers 200 to every path.
-// The Attack fixture's run requested 43,014 paths under /app/ and the test
-// target answered every one with the same shell, and feroxbuster's wildcard
-// filter kept them all out of its results. A response feroxbuster marks as a
-// wildcard is left out too.
+// The Attack fixture's run requested 43,904 paths under /app/, the 43,898 its
+// statistics expect of a directory and its wildcard probes, and the test
+// target answered every one with the same shell. feroxbuster's wildcard
+// filter kept them all out of its results, which hold /app, its redirect,
+// alone. A response feroxbuster marks as a wildcard is left out too.
 func TestFindingsLeaveOutWildcardResponses(t *testing.T) {
 	wildcard := response(t, "https://testtarget/app/anything", 200, map[string]any{"original_url": "https://testtarget/", "wildcard": true})
 	found := findings(t, fixture(t, "testtarget_attack.jsonl")+wildcard)
