@@ -97,9 +97,10 @@ assume a version.
 ## Step 3: stop when nothing is newer
 
 If no entry or tool has a newer release, or the manifest has no entries,
-report it with each scanner's and tool's pinned and newest version. Remove the worktree and branch
-from the main checkout (`git worktree remove .claude/worktrees/scanners`, then
-`git branch -D chore/scanner-upgrade`), and stop.
+report it with each scanner's and tool's pinned and newest version. Remove
+the worktree and branch from the main checkout (`git worktree remove
+.claude/worktrees/scanners`, then `git branch -D chore/scanner-upgrade`), and
+stop.
 
 ## Step 4: read the upstream changelog
 
@@ -228,8 +229,9 @@ python make.py check all
 
 Raise `VERSION`: the patch when users would see no change in behavior, the
 minor when they would. Add its `## X.Y.Z` section to `CHANGELOG.md`, listing
-each scanner's old and new version. If `compose.yaml` changed, the section
-says so first, with the step to fetch the new file. Then:
+each scanner's and each tool's old and new version, katana's among them. If
+`compose.yaml` changed, the section says so first, with the step to fetch the
+new file. Then:
 
 ```bash
 python make.py release-check
