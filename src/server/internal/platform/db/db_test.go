@@ -1,6 +1,7 @@
 package db_test
 
 import (
+	"bytes"
 	"database/sql"
 	"errors"
 
@@ -370,6 +371,7 @@ func TestSchemaHasEveryTable(t *testing.T) {
 		},
 		"dismissals":        {"site_id", "fingerprint", "reason", "created_at"},
 		"refusals":          {"scan_id", "host", "port", "reason"},
+		"secret_keys":       {"name", "value", "created_at"},
 		"schema_migrations": {"version", "applied_at"},
 	}
 	tables := strs(t, d, `SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite!_%' ESCAPE '!' ORDER BY name`)
@@ -400,6 +402,9 @@ func TestSchemaRefusesTextOutsideItsForms(t *testing.T) {
 		// A site that does not exist.
 		`INSERT INTO scans (site_id, level, has_session, urls, hosts, status, queued_at) VALUES (2, 'safe', 0, '[]', '', 'queued', 1)`,
 		`INSERT INTO sites (name, created_at) VALUES ('A', 1)`,
+		// A key is 32 bytes, as a blob.
+		`INSERT INTO secret_keys (name, value, created_at) VALUES ('short', zeroblob(31), 1)`,
+		`INSERT INTO secret_keys (name, value, created_at) VALUES ('text', '0123456789abcdef0123456789abcdef', 1)`,
 	} {
 		if _, err := d.ExecContext(t.Context(), insert); err == nil {
 			t.Errorf("the schema accepted %s", insert)
@@ -425,5 +430,60 @@ func TestDeletingASiteDeletesEverythingUnderIt(t *testing.T) {
 		if n := count(t, d, `SELECT count(*) FROM `+table); n != 0 {
 			t.Errorf("%d rows left in %s after their site was deleted", n, table)
 		}
+	}
+}
+
+// migratedAt opens the database at path and brings its schema up to date.
+// The caller closes it.
+func migratedAt(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	d, err := db.Open(t.Context(), path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := db.Migrate(t.Context(), d); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	return d
+}
+
+func key(t *testing.T, d *sql.DB, name string) []byte {
+	t.Helper()
+	k, err := db.Key(t.Context(), d, name)
+	if err != nil {
+		t.Fatalf("Key(%s): %v", name, err)
+	}
+	return k
+}
+
+func TestKeyIsMadeOnceAndKept(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "outrider.db")
+	d := migratedAt(t, path)
+	first := key(t, d, "mcp-confirm")
+	if len(first) != 32 || bytes.Equal(first, make([]byte, 32)) {
+		t.Fatalf("Key = %x, want 32 random bytes", first)
+	}
+	if second := key(t, d, "mcp-confirm"); !bytes.Equal(second, first) {
+		t.Fatal("a second Key call made another key")
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened := migratedAt(t, path)
+	defer func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}()
+	if after := key(t, reopened, "mcp-confirm"); !bytes.Equal(after, first) {
+		t.Fatal("the key changed when the database was opened again")
+	}
+}
+
+func TestKeysDifferByName(t *testing.T) {
+	d := migrated(t)
+	if bytes.Equal(key(t, d, "a"), key(t, d, "b")) {
+		t.Fatal("the keys a and b are the same")
 	}
 }

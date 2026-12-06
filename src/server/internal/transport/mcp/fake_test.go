@@ -1,6 +1,7 @@
 package mcptransport_test
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -71,10 +72,13 @@ func (f *fakeAPI) requests() []apiRequest {
 	return slices.Clone(f.got)
 }
 
+// testKey is the confirmation key every test server signs with.
+var testKey = bytes.Repeat([]byte{7}, 32)
+
 // serve is the MCP server on api, listening until the test ends.
 func serve(t *testing.T, api http.Handler) *httptest.Server {
 	t.Helper()
-	srv := httptest.NewServer(mcptransport.Handler(mcptransport.Deps{API: api, Version: "test"}))
+	srv := httptest.NewServer(mcptransport.Handler(mcptransport.Deps{API: api, Key: testKey, Version: "test"}))
 	t.Cleanup(srv.Close)
 	return srv
 }
@@ -99,12 +103,12 @@ func connect(t *testing.T, api http.Handler) *mcp.ClientSession {
 	return session
 }
 
-// callTool calls the tool name with no arguments.
-func callTool(t *testing.T, session *mcp.ClientSession, name string) *mcp.CallToolResult {
+// callTool calls the tool name with args, none when nil.
+func callTool(t *testing.T, session *mcp.ClientSession, name string, args any) *mcp.CallToolResult {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name})
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
 	if err != nil {
 		t.Fatalf("%s: %v", name, err)
 	}

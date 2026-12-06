@@ -54,17 +54,26 @@ func (t tool) describe() *mcp.Tool {
 // readTool is a tool that only reads, its arguments decoded into A at the
 // boundary before view runs.
 func readTool[A any](name, description string, view func(ctx context.Context, a A) (*mcp.CallToolResult, error)) tool {
+	return actTool(name, description, hints{readOnly: true, idempotent: true},
+		func(ctx context.Context, _ *mcp.CallToolRequest, a A) (*mcp.CallToolResult, error) {
+			return view(ctx, a)
+		})
+}
+
+// actTool is an action under name, its arguments decoded into A at the
+// boundary before act runs.
+func actTool[A any](name, description string, h hints, act func(ctx context.Context, req *mcp.CallToolRequest, a A) (*mcp.CallToolResult, error)) tool {
 	return tool{
 		name:        name,
 		description: description,
-		hints:       hints{readOnly: true, idempotent: true},
+		hints:       h,
 		schema:      schemaFor[A](),
-		handle: func(ctx context.Context, _ *mcp.CallToolRequest, args json.RawMessage) (*mcp.CallToolResult, error) {
+		handle: func(ctx context.Context, req *mcp.CallToolRequest, args json.RawMessage) (*mcp.CallToolResult, error) {
 			a, err := decodeArgs[A](args)
 			if err != nil {
 				return failure(err.Error()), nil
 			}
-			return view(ctx, a)
+			return act(ctx, req, a)
 		},
 	}
 }

@@ -77,6 +77,9 @@ const (
 	defaultEgressLogDir = "/egress-log"
 	egressProxyEnv      = "OUTRIDER_EGRESS_PROXY"
 	defaultEgressProxy  = "http://outrider-egress:3128"
+	// mcpConfirmKey names the key in the database that signs the MCP
+	// server's confirmations.
+	mcpConfirmKey = "mcp-confirm"
 	// testRateEnv replaces every job's requests a second. Only the test stacks
 	// make.py generates set it, so a scan of the local test target does not
 	// wait on the rate meant for a real site.
@@ -189,10 +192,11 @@ func listenAddr(getenv func(string) string) string {
 	return defaultListen
 }
 
-// runServer loads the config, opens the database, checks the scan
-// directories, recovers the scans a restart interrupted, listens, and serves
-// and runs the scan worker until ctx is cancelled. It closes the database
-// after the drain and the worker's stop, and returns the exit code.
+// runServer loads the config, opens the database, reads the MCP
+// confirmation key from it, checks the scan directories, recovers the scans a
+// restart interrupted, listens, and serves and runs the scan worker until ctx
+// is cancelled. It closes the database after the drain and the worker's stop,
+// and returns the exit code.
 func runServer(ctx context.Context, getenv func(string) string) (code int) {
 	cfg, err := loadConfig(getenv)
 	if err != nil {
@@ -214,11 +218,16 @@ func runServer(ctx context.Context, getenv func(string) string) (code int) {
 			code = 1
 		}
 	}()
+	key, err := db.Key(ctx, database, mcpConfirmKey)
+	if err != nil {
+		logger.ErrorContext(ctx, "cannot read the MCP confirmation key", "error", err)
+		return 1
+	}
 	if err := checkDirs(cfg); err != nil {
 		logger.ErrorContext(ctx, "cannot use the scan directories", "error", err)
 		return 1
 	}
-	srv, scans, err := newServer(logger, cfg, database)
+	srv, scans, err := newServer(logger, cfg, database, key)
 	if err != nil {
 		logger.ErrorContext(ctx, "cannot set up the server", "error", err)
 		return 1
@@ -317,14 +326,14 @@ func openDB(ctx context.Context, path string) (*sql.DB, error) {
 
 // newServer is the HTTP server on database with every route mounted:
 // /healthz, the site, dismissal and scan APIs, the MCP server at /mcp, whose
-// tools call those APIs in process, a JSON 404 for any other GET under
-// /api/, and the UI for every other GET, behind the guard that admits cfg's
-// Host values. It returns the scan service its routes drive, whose
-// Recover and Run the caller owns.
+// tools call those APIs in process and which signs its confirmations with
+// key, a JSON 404 for any other GET under /api/, and the UI for every other
+// GET, behind the guard that admits cfg's Host values. It returns the scan
+// service its routes drive, whose Recover and Run the caller owns.
 //
 // Each route takes only its methods, and the UI only GET and HEAD, so a
 // request with a method no route takes gets the mux's 405, never a page.
-func newServer(logger *slog.Logger, cfg config, database *sql.DB) (*http.Server, *scan.Service, error) {
+func newServer(logger *slog.Logger, cfg config, database *sql.DB, key []byte) (*http.Server, *scan.Service, error) {
 	scanStore := scan.NewStore(database)
 	sites := site.NewStore(database, scanStore)
 	findings := finding.NewStore(database)
@@ -349,7 +358,7 @@ func newServer(logger *slog.Logger, cfg config, database *sql.DB) (*http.Server,
 	// Stateless, the MCP server answers GET and DELETE with its 405, which
 	// keeps them off the UI's page. An any-method pattern would conflict with
 	// the UI's GET-only one.
-	agents := mcptransport.Handler(mcptransport.Deps{API: mux, Version: buildinfo.Version, Log: logger})
+	agents := mcptransport.Handler(mcptransport.Deps{API: mux, Key: key, Version: buildinfo.Version, Log: logger})
 	mux.Handle("POST /mcp", agents)
 	mux.Handle("GET /mcp", agents)
 	mux.Handle("DELETE /mcp", agents)
