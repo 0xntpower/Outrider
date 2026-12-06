@@ -121,16 +121,16 @@ func ran(t *testing.T, f *fixture, st site.Site, runs map[string]scan.RunState, 
 	return get(t, f.store, sc.ID)
 }
 
-// running is a running scan of the site by scanners, which have handed back
-// found and still run.
-func running(t *testing.T, f *fixture, st site.Site, scanners []string, found ...finding.Finding) scan.Scan {
+// running is a running scan of the site with a run of each scanner runs
+// names, which have handed back found and still run.
+func running(t *testing.T, f *fixture, st site.Site, runs []string, found ...finding.Finding) scan.Scan {
 	t.Helper()
-	sc, err := f.store.Enqueue(t.Context(), st.ID, job.Safe, false, st.URLs, st.Hosts, scanners)
+	sc, err := f.store.Enqueue(t.Context(), st.ID, job.Safe, false, st.URLs, st.Hosts, runs)
 	if err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
 	markRunning(t, f.store, sc.ID)
-	for _, n := range scanners {
+	for _, n := range runs {
 		updateRun(t, f.store, sc.ID, scan.Run{Scanner: n, State: scan.RunRunning})
 	}
 	if err := f.findings.Save(t.Context(), sc.ID, found); err != nil {

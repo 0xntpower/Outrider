@@ -185,12 +185,12 @@ function ScanForm(props: { site: Site }) {
               <LevelChoice
                 value="safe"
                 title={levelNames.safe}
-                description="Crawling, passive checks, the nuclei templates not tagged intrusive, and the TLS setup."
+                description="Crawling, passive checks, the nuclei templates not tagged intrusive, the TLS setup, and common paths guessed from a wordlist."
               />
               <LevelChoice
                 value="attack"
                 title={levelNames.attack}
-                description="Everything in Safe, plus attack payloads such as injection and XSS."
+                description="Everything in Safe, plus attack payloads such as injection and XSS, and a larger wordlist that also searches each directory it finds."
               />
             </RadioGroup>
           </div>
