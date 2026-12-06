@@ -30,6 +30,7 @@ import (
 
 	"outrider/internal/finding"
 	"outrider/internal/scanner/job"
+	"outrider/internal/scanner/runner"
 )
 
 // Name is the scanner's name: OUTRIDER_SCANNER's value in its image, and the
@@ -87,6 +88,20 @@ type Adapter struct{}
 // New returns the testssl.sh adapter.
 func New() Adapter {
 	return Adapter{}
+}
+
+// Steps returns j's one step: the testssl.sh run Command prepares, to the
+// job's deadline.
+func (a Adapter) Steps(j job.Job) ([]runner.Step, error) {
+	return []runner.Step{{
+		Name:  tool,
+		Share: 1,
+		Command: func(ctx context.Context, work string, _ time.Time) (*exec.Cmd, error) {
+			return a.Command(ctx, j, work)
+		},
+		Progress: a.Progress,
+		ExitOK:   a.ExitOK,
+	}}, nil
 }
 
 // Command writes the job's targets to the work directory and returns the

@@ -102,6 +102,32 @@ func commonArgs(work string) map[string]string {
 
 var commonFlags = []string{"-pi", "-j", "-or", "-sj", "-duc", "-nc"}
 
+// A nuclei job is one step, nuclei's run over the start URLs, to the job's
+// deadline.
+func TestStepsAreTheWholeJob(t *testing.T) {
+	j := testJob(job.Attack, "https://site.example/")
+	j.Headers = fixtureSession
+	steps, err := nuclei.New().Steps(j)
+	if err != nil {
+		t.Fatalf("Steps: %v", err)
+	}
+	if len(steps) != 1 || steps[0].Name != "nuclei" || steps[0].Share != 1 {
+		t.Fatalf("steps = %+v, want one named nuclei with a share of 1", steps)
+	}
+	work := t.TempDir()
+	got, err := steps[0].Command(t.Context(), work, j.Deadline)
+	if err != nil {
+		t.Fatalf("the step's Command: %v", err)
+	}
+	want, err := nuclei.New().Command(t.Context(), j, work)
+	if err != nil {
+		t.Fatalf("Command: %v", err)
+	}
+	if got.Path != want.Path || !slices.Equal(got.Args, want.Args) || got.Dir != want.Dir || !slices.Equal(got.Env, want.Env) {
+		t.Fatalf("the step runs %q %q in %q, want Command's %q %q in %q", got.Path, got.Args, got.Dir, want.Path, want.Args, want.Dir)
+	}
+}
+
 func TestCommandSafeExcludesIntrusiveAndOOB(t *testing.T) {
 	args, work := command(t, testJob(job.Safe, "https://site.example/", "http://site.example:8080/login?next=/"))
 	pairs := commonArgs(work)

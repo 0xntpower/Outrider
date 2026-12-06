@@ -98,6 +98,37 @@ func TestCommandRunsThePlan(t *testing.T) {
 	}
 }
 
+// A ZAP job is one step, ZAP's run of the plan, to the job's deadline.
+func TestStepsAreTheWholeJob(t *testing.T) {
+	j := testJob(job.Attack, 40*time.Minute, "https://site.example/")
+	steps, err := zap.New().Steps(j)
+	if err != nil {
+		t.Fatalf("Steps: %v", err)
+	}
+	if len(steps) != 1 || steps[0].Name != "zap" || steps[0].Share != 1 {
+		t.Fatalf("steps = %+v, want one named zap with a share of 1", steps)
+	}
+	work := t.TempDir()
+	got, err := steps[0].Command(t.Context(), work, j.Deadline)
+	if err != nil {
+		t.Fatalf("the step's Command: %v", err)
+	}
+	// Command makes ZAP's home in work, so the second call gets it empty.
+	if err := os.RemoveAll(work); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(work, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	want, err := zap.New().Command(t.Context(), j, work)
+	if err != nil {
+		t.Fatalf("Command: %v", err)
+	}
+	if got.Path != want.Path || !slices.Equal(got.Args, want.Args) || got.Dir != want.Dir || !slices.Equal(got.Env, want.Env) {
+		t.Fatalf("the step runs %q %q in %q, want Command's %q %q in %q", got.Path, got.Args, got.Dir, want.Path, want.Args, want.Dir)
+	}
+}
+
 // The session reaches ZAP in the plan alone, in the work directory that the
 // runner removes with the job, never on its command line.
 func TestCommandKeepsTheSessionOffItsArguments(t *testing.T) {

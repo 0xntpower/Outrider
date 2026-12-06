@@ -9,6 +9,7 @@ import (
 	"html"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net/url"
 	"os"
 	"os/exec"
@@ -63,10 +64,27 @@ func fakeTool(mode string) int {
 		fmt.Println("phase:crawling")
 		fmt.Println("sent Cookie: " + os.Getenv(echoEnv))
 		return 0
+	case "ok":
+		// Unlike complete, runs in a work/ an earlier step wrote to.
+		writeOut()
+		fmt.Println("phase:done")
+		return 0
 	case "fail":
 		writeOut()
 		fmt.Fprintln(os.Stderr, "something broke")
-		return 3
+		return 1
+	case "hold":
+		// Prints no phase, so the step's own shows, and ends once the test
+		// creates release, which it takes back for the next step.
+		for {
+			if err := os.Remove("release"); err == nil {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		writeOut()
+		must(os.WriteFile("held", nil, 0o600))
+		return 0
 	case "wait":
 		term := notifyTerm()
 		writeOut()
@@ -140,14 +158,35 @@ func toolFindings() []finding.Finding {
 	}}
 }
 
-// fakeAdapter starts the fake tool in mode, or in the mode byJob names for
-// the job's id. A missing out.json means no findings. beforeFindings, when
-// set, runs at the start of every Findings call. The runner calls one method
-// at a time, and the test reads what Command and Findings record only after
-// the runner stopped.
+// fakeStep is one step of the fake adapter: its name, phase and share, and
+// the fake tool's mode it starts. The mode skip gives the step no command,
+// unprepared fails its preparation and missing names no executable.
+type fakeStep struct {
+	name  string
+	mode  string
+	share float64
+	phase string
+}
+
+// commandCall is what one call of a step's Command was given and saw.
+type commandCall struct {
+	step     string
+	at       time.Time
+	deadline time.Time
+	// files are the names work held.
+	files []string
+}
+
+// fakeAdapter runs steps, or when steps is nil, one step named fake of share
+// 1 that starts the fake tool in mode, or in the mode byJob names for the
+// job's id. A missing out.json means no findings. beforeFindings, when set,
+// runs at the start of every Findings call. The runner calls one method at a
+// time, and the test reads what Command and Findings record only after the
+// runner stopped.
 type fakeAdapter struct {
 	mode           string
 	byJob          map[string]string
+	steps          []fakeStep
 	findingsErr    error
 	versionErr     error
 	beforeFindings func(job.Job)
@@ -158,19 +197,57 @@ type fakeAdapter struct {
 	// found, when set, gives the findings in place of the tool's.
 	found func(job.Job) []finding.Finding
 
-	commandDeadline     time.Time
+	calls               []commandCall
+	findingsCalls       int
 	findingsHasDeadline bool
 }
 
-func (a *fakeAdapter) Command(ctx context.Context, j job.Job, work string) (*exec.Cmd, error) {
-	a.commandDeadline, _ = ctx.Deadline()
-	mode := a.mode
-	if m, ok := a.byJob[j.ID]; ok {
-		mode = m
+func (a *fakeAdapter) Steps(j job.Job) ([]runner.Step, error) {
+	plan := a.steps
+	if plan == nil {
+		mode := a.mode
+		if m, ok := a.byJob[j.ID]; ok {
+			mode = m
+		}
+		plan = []fakeStep{{name: "fake", mode: mode, share: 1}}
+	}
+	steps := make([]runner.Step, 0, len(plan))
+	for _, s := range plan {
+		steps = append(steps, runner.Step{
+			Name:  s.name,
+			Phase: s.phase,
+			Share: s.share,
+			Command: func(ctx context.Context, work string, deadline time.Time) (*exec.Cmd, error) {
+				return a.command(ctx, j, s, work, deadline)
+			},
+			Progress: fakeProgress,
+			ExitOK:   func(code int) bool { return code == 0 },
+		})
+	}
+	return steps, nil
+}
+
+func (a *fakeAdapter) command(ctx context.Context, j job.Job, s fakeStep, work string, deadline time.Time) (*exec.Cmd, error) {
+	entries, err := os.ReadDir(work)
+	if err != nil {
+		return nil, err
+	}
+	files := make([]string, 0, len(entries))
+	for _, e := range entries {
+		files = append(files, e.Name())
+	}
+	a.calls = append(a.calls, commandCall{step: s.name, at: time.Now(), deadline: deadline, files: files})
+	if end, ok := ctx.Deadline(); !ok || end.After(deadline) {
+		return nil, fmt.Errorf("the preparation's context ends at %v, after the step's deadline %v", end, deadline)
 	}
 	exe := "/nonexistent/fake-tool"
-	if mode != "missing" {
-		var err error
+	switch s.mode {
+	case "skip":
+		return nil, nil
+	case "unprepared":
+		return nil, errors.New("no plan for the step")
+	case "missing":
+	default:
 		if exe, err = os.Executable(); err != nil {
 			return nil, err
 		}
@@ -179,11 +256,11 @@ func (a *fakeAdapter) Command(ctx context.Context, j job.Job, work string) (*exe
 	cmd.Dir = work
 	// A race-enabled binary sleeps a second before a clean exit, longer than
 	// the tests' stopGrace, which would turn every graceful stop into a kill.
-	cmd.Env = append(os.Environ(), toolEnv+"="+mode, echoEnv+"="+j.Headers[0].Value, "GORACE=atexit_sleep_ms=0")
+	cmd.Env = append(os.Environ(), toolEnv+"="+s.mode, echoEnv+"="+j.Headers[0].Value, "GORACE=atexit_sleep_ms=0")
 	return cmd, nil
 }
 
-func (*fakeAdapter) Progress(line string) string {
+func fakeProgress(line string) string {
 	phase, ok := strings.CutPrefix(line, "phase:")
 	if !ok {
 		return ""
@@ -191,9 +268,8 @@ func (*fakeAdapter) Progress(line string) string {
 	return phase
 }
 
-func (*fakeAdapter) ExitOK(code int) bool { return code == 0 }
-
 func (a *fakeAdapter) Findings(ctx context.Context, j job.Job, work string) ([]finding.Finding, error) {
+	a.findingsCalls++
 	_, a.findingsHasDeadline = ctx.Deadline()
 	if a.beforeFindings != nil {
 		a.beforeFindings(j)
@@ -433,8 +509,8 @@ func TestRunnerCompletesAJob(t *testing.T) {
 	j := h.submit(time.Minute)
 
 	wantState(t, h.finished(), job.Completed, "")
-	if !a.commandDeadline.Equal(j.Deadline) || !a.findingsHasDeadline {
-		t.Fatalf("Command's deadline = %v, want the job's %v, and Findings had a deadline: %v", a.commandDeadline, j.Deadline, a.findingsHasDeadline)
+	if len(a.calls) != 1 || !a.calls[0].deadline.Equal(j.Deadline) || !a.findingsHasDeadline {
+		t.Fatalf("Command's calls = %+v, want one given the job's deadline %v, and Findings had a deadline: %v", a.calls, j.Deadline, a.findingsHasDeadline)
 	}
 	if got := h.findings(); !reflect.DeepEqual(got, toolFindings()) {
 		t.Fatalf("findings = %+v, want %+v", got, toolFindings())
@@ -453,7 +529,7 @@ func TestRunnerFailedExit(t *testing.T) {
 	h.start(&fakeAdapter{mode: "fail"})
 	h.submit(time.Minute)
 
-	wantState(t, h.finished(), job.Failed, "code 3")
+	wantState(t, h.finished(), job.Failed, "fake exited with code 1")
 	if got := h.findings(); !reflect.DeepEqual(got, toolFindings()) {
 		t.Fatalf("findings = %+v, want those the tool wrote, %+v", got, toolFindings())
 	}
@@ -465,7 +541,7 @@ func TestRunnerFailsAToolThatCannotStart(t *testing.T) {
 	h.start(&fakeAdapter{mode: "missing"})
 	h.submit(time.Minute)
 
-	wantState(t, h.finished(), job.Failed, "start the tool")
+	wantState(t, h.finished(), job.Failed, "start fake: ")
 	if got := h.findings(); len(got) != 0 {
 		t.Fatalf("findings = %+v, want none", got)
 	}
@@ -493,7 +569,7 @@ func TestRunnerFailsAJobWhoseSessionIsRefused(t *testing.T) {
 
 			s := hn.finished()
 			wantState(t, s, job.Failed, "the session: header ")
-			if !a.commandDeadline.IsZero() {
+			if len(a.calls) != 0 {
 				t.Fatal("the adapter prepared the tool for a session the runner refuses")
 			}
 			if got := hn.findings(); len(got) != 0 {
@@ -580,6 +656,218 @@ func TestRunnerHeartbeatAndPhase(t *testing.T) {
 	wantState(t, s, job.Cancelled, "")
 	if s.Phase != "two" {
 		t.Fatalf("final phase = %q, want two", s.Phase)
+	}
+}
+
+// stepStopMsg is what the runner logs when it stops a step at its share of
+// the job's time.
+const stepStopMsg = `"level":"WARN","msg":"the step ran out of its share of the job's time, stopping it"`
+
+// wantCalls checks that Command was called for steps alone, in that order.
+func wantCalls(t *testing.T, a *fakeAdapter, steps ...string) {
+	t.Helper()
+	got := make([]string, 0, len(a.calls))
+	for _, c := range a.calls {
+		got = append(got, c.step)
+	}
+	if !slices.Equal(got, steps) {
+		t.Fatalf("Command was called for the steps %q, want %q", got, steps)
+	}
+}
+
+// Each step runs once the one before it ended, in the same work/, and shows
+// its own phase while it runs. The findings are read once, after the last.
+func TestRunnerRunsStepsInOrder(t *testing.T) {
+	h := newHarness(t)
+	a := &fakeAdapter{steps: []fakeStep{
+		{name: "first", mode: "hold", share: 0.5, phase: "crawling"},
+		{name: "second", mode: "hold", share: 1, phase: "scanning"},
+	}}
+	h.start(a)
+	h.submit(time.Minute)
+
+	for _, phase := range []string{"crawling", "scanning"} {
+		h.phase(phase)
+		if err := os.WriteFile(filepath.Join(h.dir, job.WorkDir, "release"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := h.finished()
+	wantState(t, s, job.Completed, "")
+	if s.Phase != "scanning" {
+		t.Fatalf("final phase = %q, want the last step's, scanning", s.Phase)
+	}
+	wantCalls(t, a, "first", "second")
+	if len(a.calls[0].files) != 0 || !slices.Contains(a.calls[1].files, "held") {
+		t.Fatalf("work/ held %q for the first step and %q for the second, want nothing, then what the first wrote", a.calls[0].files, a.calls[1].files)
+	}
+	if got := h.findings(); a.findingsCalls != 1 || !reflect.DeepEqual(got, toolFindings()) {
+		t.Fatalf("findings = %+v from %d reads, want %+v from one", got, a.findingsCalls, toolFindings())
+	}
+}
+
+func TestRunnerGivesEachStepItsShare(t *testing.T) {
+	h := newHarness(t)
+	a := &fakeAdapter{steps: []fakeStep{
+		{name: "first", mode: "ok", share: 0.5},
+		{name: "second", mode: "ok", share: 1},
+	}}
+	h.start(a)
+	start := time.Now()
+	j := h.submit(10 * time.Second)
+
+	wantState(t, h.finished(), job.Completed, "")
+	wantCalls(t, a, "first", "second")
+	if d := a.calls[0].deadline.Sub(start); d < 4*time.Second || d > 5500*time.Millisecond {
+		t.Fatalf("the first step's deadline is %v after the start, want half the 10 s left, 4 s to 5.5 s", d)
+	}
+	if !a.calls[1].deadline.Equal(j.Deadline) {
+		t.Fatalf("the last step's deadline = %v, want the job's %v", a.calls[1].deadline, j.Deadline)
+	}
+}
+
+// A step that hangs past its share is stopped there, and the job goes on to
+// the next step without counting as timed out or partial.
+func TestRunnerStopsAStepAtItsShareAndGoesOn(t *testing.T) {
+	h := newHarness(t)
+	a := &fakeAdapter{steps: []fakeStep{
+		{name: "first", mode: "wait", share: 0.2},
+		{name: "second", mode: "ok", share: 1},
+	}}
+	h.start(a)
+	start := time.Now()
+	h.submit(10 * time.Second)
+
+	wantState(t, h.finished(), job.Completed, "")
+	wantCalls(t, a, "first", "second")
+	first, second := a.calls[0], a.calls[1]
+	if d := first.deadline.Sub(start); d < 2*time.Second || d > 3*time.Second {
+		t.Fatalf("the first step's deadline is %v after the start, want a fifth of the 10 s left, near 2 s", d)
+	}
+	if d := second.at.Sub(first.deadline); d < 0 || d > 2*time.Second {
+		t.Fatalf("the second step started %v after the first's deadline, want it to start once the first was stopped there", d)
+	}
+	if got := h.findings(); !reflect.DeepEqual(got, toolFindings()) {
+		t.Fatalf("findings = %+v, want %+v, none partial", got, toolFindings())
+	}
+	if log := h.log.String(); !strings.Contains(log, stepStopMsg) || strings.Contains(log, killedMsg) {
+		t.Fatalf("the runner did not log the step's stop at warn, or killed a tool that ends on SIGTERM:\n%s", log)
+	}
+}
+
+// A step that fails adds its error, and the steps after it still run, since
+// they may still find something. The job then fails with every step's error.
+func TestRunnerRunsLaterStepsAfterAFailedStep(t *testing.T) {
+	cases := []struct {
+		name          string
+		first, second string
+		errs          []string
+	}{
+		{"exits 1", "fail", "ok", []string{"first exited with code 1"}},
+		{"cannot start", "missing", "ok", []string{"start first: "}},
+		{"cannot be prepared", "unprepared", "ok", []string{"prepare first: no plan for the step"}},
+		{"both fail", "fail", "fail", []string{"first exited with code 1", "second exited with code 1"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			a := &fakeAdapter{steps: []fakeStep{
+				{name: "first", mode: tc.first, share: 0.5},
+				{name: "second", mode: tc.second, share: 1},
+			}}
+			h.start(a)
+			h.submit(time.Minute)
+
+			s := h.finished()
+			for _, e := range tc.errs {
+				wantState(t, s, job.Failed, e)
+			}
+			wantCalls(t, a, "first", "second")
+			if got := h.findings(); !reflect.DeepEqual(got, toolFindings()) {
+				t.Fatalf("findings = %+v, want %+v, none partial", got, toolFindings())
+			}
+		})
+	}
+}
+
+func TestRunnerSkipsAStepWithNoCommand(t *testing.T) {
+	h := newHarness(t)
+	a := &fakeAdapter{steps: []fakeStep{
+		{name: "first", mode: "skip", share: 0.5},
+		{name: "second", mode: "ok", share: 1},
+	}}
+	h.start(a)
+	h.submit(time.Minute)
+
+	wantState(t, h.finished(), job.Completed, "")
+	wantCalls(t, a, "first", "second")
+	if got := h.findings(); !reflect.DeepEqual(got, toolFindings()) {
+		t.Fatalf("findings = %+v, want %+v", got, toolFindings())
+	}
+}
+
+func TestRunnerCancelRunsNoFurtherStep(t *testing.T) {
+	h := newHarness(t)
+	a := &fakeAdapter{steps: []fakeStep{
+		{name: "first", mode: "wait", share: 0.5},
+		{name: "second", mode: "ok", share: 1},
+	}}
+	h.start(a)
+	h.submit(time.Minute)
+	h.phase("waiting")
+	if err := h.d.Cancel(); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+
+	wantState(t, h.finished(), job.Cancelled, "")
+	wantCalls(t, a, "first")
+	if got, want := h.findings(), partial(toolFindings()); !reflect.DeepEqual(got, want) {
+		t.Fatalf("findings = %+v, want %+v", got, want)
+	}
+}
+
+func TestRunnerDeadlineInTheLastStepTimesOut(t *testing.T) {
+	h := newHarness(t)
+	a := &fakeAdapter{steps: []fakeStep{
+		{name: "first", mode: "ok", share: 0.5},
+		{name: "second", mode: "wait", share: 1},
+	}}
+	h.start(a)
+	h.submit(time.Second)
+
+	wantState(t, h.finished(), job.TimedOut, "")
+	wantCalls(t, a, "first", "second")
+	if got, want := h.findings(), partial(toolFindings()); !reflect.DeepEqual(got, want) {
+		t.Fatalf("findings = %+v, want %+v", got, want)
+	}
+}
+
+func TestRunnerFailsAJobWithBadSteps(t *testing.T) {
+	for name, tc := range map[string]struct {
+		steps []fakeStep
+		err   string
+	}{
+		"no steps":       {[]fakeStep{}, "the adapter gave no step"},
+		"share 0":        {[]fakeStep{{name: "fake", mode: "complete", share: 0}}, "step fake has a share of 0, outside (0, 1]"},
+		"share 1.5":      {[]fakeStep{{name: "fake", mode: "complete", share: 1.5}}, "step fake has a share of 1.5, outside (0, 1]"},
+		"share NaN":      {[]fakeStep{{name: "fake", mode: "complete", share: math.NaN()}}, "step fake has a share of NaN, outside (0, 1]"},
+		"last share 0.5": {[]fakeStep{{name: "first", mode: "complete", share: 0.5}, {name: "second", mode: "complete", share: 0.5}}, "the last step, second, has a share of 0.5, below 1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			a := &fakeAdapter{steps: tc.steps}
+			h.start(a)
+			h.submit(time.Minute)
+
+			wantState(t, h.finished(), job.Failed, tc.err)
+			if len(a.calls) != 0 {
+				t.Fatalf("Command was called %d times for steps the runner refuses", len(a.calls))
+			}
+			if got := h.findings(); len(got) != 0 {
+				t.Fatalf("findings = %+v, want none", got)
+			}
+			h.wantLeft(job.FindingsFile, job.StatusFile)
+		})
 	}
 }
 
