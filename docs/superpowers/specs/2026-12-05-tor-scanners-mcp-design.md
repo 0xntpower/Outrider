@@ -18,7 +18,7 @@ Scanners (part A):
 1. ZAP crawls with a real browser (its Client Spider), so single-page sites are covered.
 2. nuclei runs its headless templates, with the Chromium its image already ships.
 3. A fourth scanner, feroxbuster, finds files and directories nothing links to.
-4. katana crawls the site headless inside the nuclei container, so nuclei can check the JavaScript bundles for leaked keys and, at Attack, fuzz the parameters it found.
+4. katana crawls the site headless inside the nuclei container at Attack, so nuclei can check the JavaScript bundles for leaked keys and, at Attack, fuzz the parameters it found.
 
 Tor (part B):
 5. Each scan, at either level, can go through Tor instead of leaving from Beast's address.
@@ -103,9 +103,11 @@ Dropped during the build (2026-12-06). nuclei 3.11.1's headless engine looks up 
 
 ### A4. katana inside the nuclei job
 
+Changed during the build (2026-12-06): katana runs at Attack only in 0.3.0. Its headless crawl clicks every `<input type="submit">` it finds whether or not it fills forms, which submits the form around it, and its standard engine, the other way to run it, sends a POST, PUT or PATCH with no body for each htmx `hx-post`, `hx-put` or `hx-patch` attribute and asks its proxy for `http://burpsuite/` to see whether it is Burp Suite, a refusal on every scan. Safe scans therefore get no katana crawl in 0.3.0, and what follows describes Attack.
+
 - The nuclei image gains the katana binary, copied from a digest-pinned `projectdiscovery/katana` stage, pinned in `scanners.toml`.
-- A nuclei job runs katana first, on a share of the deadline: headless, `-fs fqdn` (the default `rdn` would reach sibling subdomains), `-jc -xhr` for JavaScript endpoints, responses stored under `work/`, GETs only at Safe, form fill (`-aff`) at Attack only, knowledge base off.
-- nuclei then runs as today against the start URLs, plus its `file/keys` templates offline against katana's stored responses (no extra requests), plus, at Attack only, its DAST templates against the parameterized URLs katana found.
+- An Attack job runs katana first, on a share of the deadline: headless, `-fs fqdn` (the default `rdn` would reach sibling subdomains), `-jc -xhr` for JavaScript endpoints, responses stored under `work/`, form fill (`-aff`), knowledge base off. A Safe job runs nuclei alone.
+- nuclei then runs as today against the start URLs, plus, where katana ran, its `file/keys` templates offline against katana's stored responses (no extra requests) and its DAST templates against the parameterized URLs katana found.
 - The runner's one-command adapter contract grows a sequence of steps, each with its share of the deadline and its own phase text. katana's stored files carry the session, so they stay under `work/`, which the runner deletes.
 
 ### Test target
