@@ -24,8 +24,8 @@ import (
 
 // Reasons a destination goes into a scan's refusal log, as logged and stored.
 // Each but ReasonUnreachable is a refusal. ReasonUnreachable is a start URL's
-// host and port (Scope.Targets) egress could not connect to, which cuts the
-// scan's coverage as a refusal does.
+// host and port (Scope.Targets) egress could not connect to, which always
+// cuts the scan's coverage, since the host is the site's own.
 const (
 	ReasonNoScan      = "no scan running"
 	ReasonOutOfScope  = "host out of scope"

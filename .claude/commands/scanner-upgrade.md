@@ -152,6 +152,47 @@ For each scanner that moves:
    Move the Dockerfile's `ARG TEMPLATES_VERSION` and `ARG TEMPLATES_SHA256`
    to the same two values. `python make.py pins` fails until they match.
 
+   Then check the templates nuclei leaves out. They are listed by id in
+   `src/server/internal/scanner/nuclei/nuclei.go`, in `offScopeTemplates`,
+   `plainHTTPTemplates`, `digestAuthTemplates` and `sessionlessTemplates`. A
+   release that renames or drops one, or changes what it sends, leaves an id
+   in a list that keeps out nothing, or keeps out a template that is now
+   safe. Unpack the new release and look up every id of the four lists in
+   it:
+
+   ```bash
+   templates="$(mktemp -d)"
+   curl -fsSL '<the archive URL in deploy/scanners/nuclei/Dockerfile, for the new tag>' \
+     | tar -xz -C "$templates" --strip-components=1
+   for id in <every id of the four lists>
+   do
+     grep -rlE "^id: *['\"]?$id['\"]? *$" "$templates" --include='*.yaml' || echo "$id: not in the release"
+   done
+   grep -rl 'digest-username' "$templates" --include='*.yaml'
+   ```
+
+   Read each template the loop found against the comment beside its id and
+   the comment on its list:
+
+   - an `offScopeTemplates` one still sends a request to the port or the
+     third-party host its comment names, and a `plainHTTPTemplates` one
+     still reaches plain HTTP or port 80
+   - a `digestAuthTemplates` one still sets `digest-username`, and the last
+     command lists no template that sets it and is missing from the list
+   - a `sessionlessTemplates` one still sends a raw request with no Host
+     line, or a second request pipelined after the first one's body, so its
+     request still goes without the session
+
+   A template that only moved to another directory needs nothing, since the
+   lists hold ids. When an id is not in the release, find what replaced it
+   from the release's changelog or by the request the old template sent. A
+   template that sends the same request under a new id takes the old one's
+   place, with its comment updated. Remove the id when no template sends
+   that request any more. A template that no longer does what put it on its
+   list comes off the list, and a new one that does goes on, with a comment
+   that says why, as the others have. Name every change to a list, and its
+   reason, in the commit message.
+
    An entry with `release_file` in place of `image` and `digest`, as
    feroxbuster's, is built from a file of the GitHub release its `version`
    names. Read the SHA-256 GitHub records for that asset of the new release,

@@ -76,6 +76,10 @@ const (
 	// dastFile, in the work directory, is where the fuzzing writes each
 	// finding as a line of JSON.
 	dastFile = "dast.jsonl"
+	// dastShare is the part of an Attack job's time left after the crawl and
+	// the key check that the fuzzing may take. nuclei's own run, last, gets
+	// the rest.
+	dastShare = 0.25
 	// maxDASTURLs caps the fuzzing's URLs. The pinned DAST templates send
 	// about 150 requests a URL with one parameter (154 for each of the test
 	// target's 2), so 100 such URLs cost about 15,000.
@@ -264,16 +268,17 @@ func keysStep(j job.Job) runner.Step {
 	}
 }
 
-// dastStep is an Attack job's last step: nuclei's DAST templates fuzz the
+// dastStep is an Attack job's third step: nuclei's DAST templates fuzz the
 // parameters of the crawled URLs that carry a query, as dastTargets lists
 // them, through the job's proxy with its session, out-of-band checks
-// included, as an Attack scan runs them.
+// included, as an Attack scan runs them. With none, the step is skipped and
+// nuclei's own run gets its time.
 func dastStep(j job.Job) runner.Step {
 	a := Adapter{}
 	return runner.Step{
 		Name:  tool,
 		Phase: dastPhase,
-		Share: 1,
+		Share: dastShare,
 		Command: func(_ context.Context, work string, _ time.Time) (*exec.Cmd, error) {
 			urls, err := dastTargets(filepath.Join(work, crawlFile), j.URLs)
 			if err != nil || len(urls) == 0 {

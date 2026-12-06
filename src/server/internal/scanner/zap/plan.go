@@ -67,6 +67,7 @@ type planJob struct {
 // jobParameters holds the parameters of every job type, each job setting its
 // own. Durations are in minutes, and ZAP reads 0 as no limit.
 type jobParameters struct {
+	URL                   string `json:"url,omitempty"`
 	MaxDuration           int    `json:"maxDuration,omitempty"`
 	ThreadCount           int    `json:"threadCount,omitempty"`
 	PostForm              *bool  `json:"postForm,omitempty"`
@@ -95,8 +96,9 @@ type replacerRule struct {
 // a replacer that sets the session's headers on every https request to those
 // hosts and takes them off every plain HTTP request, when the job has a
 // session, the traditional spider, at Attack the Client Spider, which crawls
-// with a browser, a wait for the passive scan, the active scan at Attack, and
-// the report, which runs even when the plan stops early.
+// with a browser, once from each start URL, a wait for the passive scan, the
+// active scan at Attack, and the report, which runs even when the plan stops
+// early.
 //
 // Every job has a time limit, and so has the plan. Together they fit in the
 // time to the job's deadline less two minutes, which are left to ZAP to start
@@ -113,7 +115,7 @@ func Plan(j job.Job, work string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	t, err := split(j.Level, time.Until(j.Deadline))
+	t, err := split(j.Level, time.Until(j.Deadline), len(urls))
 	if err != nil {
 		return nil, err
 	}
@@ -146,15 +148,23 @@ func Plan(j job.Job, work string) ([]byte, error) {
 		// the links and requests they make, which the traditional spider
 		// never sees. It also fills in and submits every form it finds, and
 		// ZAP's client add-on has no option that stops it, so only an attack
-		// scan runs it. Strict keeps it to the context's hosts, where the
-		// default scope check loads any host a page links to. One Firefox,
-		// the browser the image carries.
-		p.Jobs = append(p.Jobs, planJob{Type: "spiderClient", Parameters: &jobParameters{
-			MaxDuration:      t.client,
-			BrowserID:        "firefox-headless",
-			NumberOfBrowsers: 1,
-			ScopeCheck:       "Strict",
-		}})
+		// scan runs it. A job crawls from its url alone, the context's first
+		// URL when it names none, so each start URL gets a job of its own, on
+		// its share of the Client Spider's time (split). Each crawls the whole
+		// context. Strict has ZAP answer each request the browser makes
+		// outside the context with a response of its own, and send none of
+		// them on, except a script or a stylesheet (a URL that ends in .js or
+		// .css), which it sends on to any host. The default scope check sends
+		// every one on. One Firefox, the browser the image carries.
+		for _, u := range urls {
+			p.Jobs = append(p.Jobs, planJob{Type: "spiderClient", Parameters: &jobParameters{
+				URL:              u,
+				MaxDuration:      t.client,
+				BrowserID:        "firefox-headless",
+				NumberOfBrowsers: 1,
+				ScopeCheck:       "Strict",
+			}})
+		}
 	}
 	p.Jobs = append(p.Jobs, planJob{Type: "passiveScan-wait", Parameters: &jobParameters{MaxDuration: t.passive}})
 	if attack {
@@ -183,18 +193,21 @@ func Plan(j job.Job, work string) ([]byte, error) {
 }
 
 // timing is how long each part of a plan may run: the plan in seconds, and
-// its jobs in whole minutes.
+// its jobs in whole minutes. client is each Client Spider job's.
 type timing struct {
 	plan, spider, client, passive, active int
 }
 
 // split shares the time left before the job's deadline, less what is held
-// for ZAP itself, among the level's jobs. Of the whole minutes, Safe gives a
-// quarter to the passive scan and the rest to the spider. Attack gives an
-// eighth each to the spider, the Client Spider and the passive scan, and the
-// rest to the active scan. Each job gets at least a minute, and a deadline
-// that leaves too few for that is an error.
-func split(level job.Level, left time.Duration) (timing, error) {
+// for ZAP itself, among the level's jobs, for a job of starts start URLs. Of
+// the whole minutes, Safe gives a quarter to the passive scan and the rest to
+// the spider. Attack gives an eighth each to the spider, the Client Spider
+// and the passive scan, and the rest to the active scan. The spider crawls
+// from every start URL at once, so its eighth is theirs together, and the
+// Client Spider's eighth is shared out the same way among its jobs, one per
+// start URL, in whole minutes. Each job gets at least a minute, and a
+// deadline that leaves too few for that is an error.
+func split(level job.Level, left time.Duration, starts int) (timing, error) {
 	budget := left - held
 	minutes := int(budget / time.Minute)
 	var t timing
@@ -204,9 +217,9 @@ func split(level job.Level, left time.Duration) (timing, error) {
 		t.spider = minutes - t.passive
 	case job.Attack:
 		t.spider = max(1, minutes/8)
-		t.client = max(1, minutes/8)
+		t.client = max(1, minutes/8/starts)
 		t.passive = max(1, minutes/8)
-		t.active = minutes - t.spider - t.client - t.passive
+		t.active = minutes - t.spider - starts*t.client - t.passive
 	default:
 		return timing{}, fmt.Errorf("the job's level %v is not one ZAP runs", level)
 	}

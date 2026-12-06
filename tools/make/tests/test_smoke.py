@@ -8,6 +8,8 @@ from tools.make import container, smoke, teststack
 SUBNETS = teststack.Subnets(default="10.236.3.0/24", scan="10.236.4.0/24", outbound="10.236.5.0/24")
 LABEL = '    labels:\n      outrider-ci-run: "42-1"\n'
 SCANNERS = ("nuclei", "testssl", "zap")
+# The fields every scan view holds, empty.
+EMPTY_VIEW = ', "refusals": [], "third_party": [], "coverage_warning": false'
 # GET /api/v1/scans/{id} on a running scan, as the server answers it.
 RUNNING = {
     "id": 7,
@@ -198,10 +200,14 @@ def test_scan_status_parsing() -> None:
         '{"status": "running", "runs": []}',
         '{"id": true, "status": "running", "runs": []}',
         '{"id": 7, "runs": []}',
-        '{"id": 7, "status": "running"}',
-        '{"id": 7, "status": "running", "runs": [{"state": "running"}]}',
-        '{"id": 7, "status": "running", "runs": [{"scanner": "zap", "state": 1}]}',
-        '{"id": 7, "status": "running", "runs": [{"scanner": "zap", "state": "x", "phase": 2}]}',
+        '{"id": 7, "status": "running"' + EMPTY_VIEW + "}",
+        '{"id": 7, "status": "running", "runs": [{"state": "running"}]' + EMPTY_VIEW + "}",
+        '{"id": 7, "status": "running", "runs": [{"scanner": "zap", "state": 1}]'
+        + EMPTY_VIEW
+        + "}",
+        '{"id": 7, "status": "running", "runs": [{"scanner": "zap", "state": "x", "phase": 2}]'
+        + EMPTY_VIEW
+        + "}",
     ],
 )
 def test_parse_scan_rejects_a_document_that_is_not_a_scan(doc: str) -> None:
@@ -225,13 +231,16 @@ def test_parse_scan_reads_the_refusals() -> None:
         smoke.Refusal(host="cdn.example", port=443, reason="host out of scope"),
     )
     assert scan.coverage_warning
-    # A scan as its start answers it is no view, and has none of them.
-    view_only = ("refusals", "third_party", "coverage_warning")
-    started = {key: value for key, value in RUNNING.items() if key not in view_only}
-    scan = smoke.parse_scan(json.dumps(started))
-    assert scan.refusals == ()
-    assert scan.third_party == ()
-    assert not scan.coverage_warning
+
+
+# Every view holds its refusals, its third-party hosts and its coverage
+# warning, so one without any of them fails smoke rather than reading as a
+# scan that refused nothing and warns of nothing.
+@pytest.mark.parametrize("field", ["refusals", "third_party", "coverage_warning"])
+def test_parse_scan_rejects_a_view_without_its_refusals_or_warning(field: str) -> None:
+    doc = {key: value for key, value in RUNNING.items() if key != field}
+    with pytest.raises(ValueError, match="the scan has no"):
+        smoke.parse_scan(json.dumps(doc))
 
 
 @pytest.mark.parametrize(

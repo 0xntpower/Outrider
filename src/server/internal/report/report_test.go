@@ -198,8 +198,9 @@ func TestRenderShowsCoverageWarning(t *testing.T) {
 }
 
 // Another site's hosts, the fonts, analytics and CDN files a page asks for,
-// are listed under their own heading, and refusing them alone does not cut
-// the scan's coverage.
+// are listed under their own heading, and refusing them alone sets no
+// coverage warning. A start URL that redirects to one of them leaves that
+// site unscanned, which the section says.
 func TestRenderListsOtherSitesApart(t *testing.T) {
 	const heading = "<h2>Not fetched from other sites</h2>"
 	if out := render(t, sample()); strings.Contains(out, heading) {
@@ -215,6 +216,8 @@ func TestRenderListsOtherSitesApart(t *testing.T) {
 		t.Errorf("the top of the report has no %s section:\n%s", heading, head)
 	}
 	for _, row := range []string{
+		"Outrider does not count them as cutting the scan's coverage.",
+		"If a start URL redirects to one of these sites, that site's pages were not scanned.",
 		`<td class="url">fonts.example.net</td><td>443</td>`,
 		`<td class="url">static.third-party.invalid</td><td>80</td>`,
 	} {
