@@ -89,8 +89,8 @@ func TestCrawlCommandSafe(t *testing.T) {
 	args := cmd.Args[1:]
 	// Headless in the image's Chromium, every request through egress, one
 	// start URL and one page at a time, the start URL's host alone, script
-	// and XHR endpoints, each request and its response written as JSON, no
-	// update check and no colour.
+	// and XHR endpoints, each request and its response written as JSON
+	// without a header or a raw message, no update check and no colour.
 	wantArgs(t, args, map[string]string{
 		"-list":               filepath.Join(work, "targets.txt"),
 		"-system-chrome-path": "/usr/bin/chromium",
@@ -100,7 +100,8 @@ func TestCrawlCommandSafe(t *testing.T) {
 		"-p":                  "1",
 		"-fs":                 "fqdn",
 		"-o":                  filepath.Join(work, "katana.jsonl"),
-	}, "-headless", "-no-sandbox", "-jc", "-xhr", "-jsonl", "-duc", "-silent", "-nc")
+		"-eof":                "headers",
+	}, "-headless", "-no-sandbox", "-jc", "-xhr", "-jsonl", "-or", "-duc", "-silent", "-nc")
 	targets, err := os.ReadFile(filepath.Join(work, "targets.txt"))
 	if err != nil {
 		t.Fatal(err)
@@ -112,7 +113,7 @@ func TestCrawlCommandSafe(t *testing.T) {
 	// responses keep their bodies, which nuclei reads.
 	for _, flag := range []string{
 		"-aff", "-automatic-form-fill", "-kb", "-knowledge-base", "-kb-secrets", "-kb-validate-secrets", "-kb-endpoints",
-		"-ob", "-omit-body", "-or", "-omit-raw", "-H",
+		"-ob", "-omit-body", "-H",
 	} {
 		if slices.Contains(args, flag) {
 			t.Errorf("args %q hold %s", args, flag)

@@ -64,6 +64,19 @@ func fakeTool(mode string) int {
 		fmt.Println("phase:crawling")
 		fmt.Println("sent Cookie: " + os.Getenv(echoEnv))
 		return 0
+	case "json":
+		// Prints the session inside JSON, as katana prints each request,
+		// once as encoding/json writes it by default, with <, > and &
+		// escaped, and once without those escapes.
+		writeOut()
+		for _, escapeHTML := range []bool{true, false} {
+			var b bytes.Buffer
+			enc := json.NewEncoder(&b)
+			enc.SetEscapeHTML(escapeHTML)
+			must(enc.Encode(map[string]string{"Cookie": os.Getenv(echoEnv)}))
+			fmt.Print(b.String())
+		}
+		return 0
 	case "ok":
 		// Unlike complete, runs in a work/ an earlier step wrote to.
 		writeOut()
@@ -1264,6 +1277,110 @@ func TestRedactorCoversTheSessionsPieces(t *testing.T) {
 			t.Errorf("Replace(%q) = %q, want %q", in, got, want)
 		}
 	}
+}
+
+// A session value holding ", \, <, >, & and a comma, and the two forms JSON
+// writes it in inside a string: encoding/json's default, which also escapes
+// <, > and & for HTML, and without those escapes.
+const (
+	jsonSession   = `sid=a"b\c<d>e&f,g`
+	jsonEscaped   = `sid=a\"b\\c\u003cd\u003ee\u0026f,g`
+	jsonUnescaped = `sid=a\"b\\c<d>e&f,g`
+)
+
+// A tool that prints JSON, as katana does, echoes the session escaped as JSON
+// writes it. The redactor covers both forms, of the whole value and of a
+// cookie's value alone.
+func TestRedactorCoversTheJSONForms(t *testing.T) {
+	r := runner.Redactor(job.Headers{{Name: "Cookie", Value: jsonSession}})
+	for in, want := range map[string]string{
+		`{"Cookie":"` + jsonEscaped + `"}`:         `{"Cookie":"[redacted]"}`,
+		`{"Cookie":"` + jsonUnescaped + `"}`:       `{"Cookie":"[redacted]"}`,
+		`{"sid":"a\"b\\c\u003cd\u003ee\u0026f,g"}`: `{"sid":"[redacted]"}`,
+		`{"sid":"a\"b\\c<d>e&f,g"}`:                `{"sid":"[redacted]"}`,
+	} {
+		if got := r.Replace(in); got != want {
+			t.Errorf("Replace(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// toolLines returns the line of each tool output record in log, which the
+// runner writes as JSON.
+func toolLines(t *testing.T, log string) []string {
+	t.Helper()
+	var lines []string
+	for record := range strings.Lines(log) {
+		var r struct {
+			Msg  string `json:"msg"`
+			Line string `json:"line"`
+		}
+		if err := json.Unmarshal([]byte(record), &r); err != nil {
+			t.Fatalf("a log record is not JSON: %q", record)
+		}
+		if r.Msg == "tool output" {
+			lines = append(lines, r.Line)
+		}
+	}
+	return lines
+}
+
+// wantNoJSONForm fails t when s holds the session or a piece of it, as it
+// stands or in either of its JSON forms.
+func wantNoJSONForm(t *testing.T, where, s string) {
+	t.Helper()
+	for _, form := range []string{jsonSession, jsonEscaped, jsonUnescaped, `a"b`, `a\"b`, `\u003cd`, `<d>e&f`} {
+		if strings.Contains(s, form) {
+			t.Errorf("%s holds %q: %q", where, form, s)
+		}
+	}
+}
+
+// A session that holds ", \, <, >, & and a comma reaches no log line, status
+// error or finding in either of its JSON forms.
+func TestRunnerRedactsTheSessionsJSONForms(t *testing.T) {
+	t.Run("log and findings", func(t *testing.T) {
+		h := newHarness(t)
+		h.start(&fakeAdapter{mode: "json", found: func(job.Job) []finding.Finding {
+			return []finding.Finding{{
+				Scanner:     "fake",
+				RuleID:      "echo",
+				Host:        "site.example",
+				Title:       "Session echoed",
+				Severity:    finding.Low,
+				Description: `{"Cookie":"` + jsonEscaped + `"}`,
+				Locations:   []finding.Location{{URL: "https://site.example/", Evidence: `{"Cookie":"` + jsonUnescaped + `"}`}},
+			}}
+		}})
+		j := sampleJob(time.Minute)
+		j.Headers = job.Headers{{Name: "Cookie", Value: jsonSession}}
+		if err := h.d.Submit(j); err != nil {
+			t.Fatalf("Submit: %v", err)
+		}
+		wantState(t, h.finished(), job.Completed, "")
+		lines := toolLines(t, h.log.String())
+		if want := []string{`{"Cookie":"[redacted]"}`, `{"Cookie":"[redacted]"}`}; !slices.Equal(lines, want) {
+			t.Errorf("the tool's output logged as %q, want %q", lines, want)
+		}
+		wantNoJSONForm(t, "the log", h.log.String())
+		found := h.findings()
+		if len(found) != 1 || found[0].Description != `{"Cookie":"[redacted]"}` || found[0].Locations[0].Evidence != `{"Cookie":"[redacted]"}` {
+			t.Errorf("findings = %+v, want the session redacted in both forms", found)
+		}
+	})
+	t.Run("status error", func(t *testing.T) {
+		h := newHarness(t)
+		h.start(&fakeAdapter{mode: "complete", findingsErr: errors.New(`cannot read {"Cookie":"` + jsonEscaped + `"} or {"Cookie":"` + jsonUnescaped + `"}`)})
+		j := sampleJob(time.Minute)
+		j.Headers = job.Headers{{Name: "Cookie", Value: jsonSession}}
+		if err := h.d.Submit(j); err != nil {
+			t.Fatalf("Submit: %v", err)
+		}
+		s := h.finished()
+		wantState(t, s, job.Failed, `cannot read {"Cookie":"[redacted]"} or {"Cookie":"[redacted]"}`)
+		wantNoJSONForm(t, "the status error", s.Error)
+		wantNoJSONForm(t, "the log", h.log.String())
+	})
 }
 
 // fillStrings sets every string, and every string in a slice of strings, of
