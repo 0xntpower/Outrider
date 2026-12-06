@@ -25,6 +25,9 @@ MANIFEST = f"{DIR}/scanners.toml"
 # A scanner's name becomes its image, container, compose service and directory
 # names, so it is held to what all of them accept.
 _NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+# A SHA-256 as the manifest writes it, and an image's index digest.
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +64,14 @@ _REQUIRED = frozenset({"name", "releases", "channel", "version"})
 # The two forms of the upstream build an entry pins, each a pair of fields.
 _IMAGE_FORM = ("image", "digest")
 _RELEASE_FILE_FORM = ("release_file", "release_file_sha256")
+# The fields that hold a file's SHA-256, which an image build checks the
+# file against.
+_SHA256_FIELDS = (
+    "release_file_sha256",
+    "templates_sha256",
+    "wordlist_safe_sha256",
+    "wordlist_attack_sha256",
+)
 
 
 def load(root: Path) -> list[ScannerPin]:
@@ -128,6 +139,7 @@ def _pin(number: int, entry: object) -> ScannerPin:
         )
         raise ValueError(msg)
     _check_form(where, values)
+    _check_hashes(where, values)
     return ScannerPin(**values)
 
 
@@ -144,6 +156,22 @@ def _check_form(where: str, values: dict[str, str]) -> None:
     for key in _IMAGE_FORM if image else _RELEASE_FILE_FORM:
         if key not in values:
             msg = f"{where} has no {key}"
+            raise ValueError(msg)
+
+
+def _check_hashes(where: str, values: dict[str, str]) -> None:
+    """Each hash in values must have its shape: a SHA-256 as 64 lowercase hex
+    digits, and digest as sha256: and those, as the image build and docker
+    take them. A hash pasted in another shape, such as GitHub's sha256:<hex>
+    for a release file, fails here and not in the image build."""
+    digest = values.get("digest")
+    if digest is not None and not _DIGEST_RE.fullmatch(digest):
+        msg = f"{where}: digest must be sha256: and 64 lowercase hex digits, not {digest!r}"
+        raise ValueError(msg)
+    for key in _SHA256_FIELDS:
+        value = values.get(key)
+        if value is not None and not _SHA256_RE.fullmatch(value):
+            msg = f"{where}: {key} must be 64 lowercase hex digits, with no sha256:, not {value!r}"
             raise ValueError(msg)
 
 

@@ -49,7 +49,8 @@ const (
 	// RuleDiscovered is a path the site answered: severity info, no CWE.
 	RuleDiscovered = "discovered-path"
 	// RuleSensitive is a discovered path whose name marks a backup or
-	// configuration file: severity medium, CWE 538.
+	// configuration file and that the site served with a success: severity
+	// medium, CWE 538.
 	RuleSensitive = "sensitive-file"
 )
 
@@ -309,14 +310,20 @@ func parseResult(line []byte) (finding.Finding, bool, error) {
 		Host:        finding.NormalizeHost(u.Hostname()),
 		Title:       "Discovered path",
 		Severity:    finding.Info,
-		Description: "feroxbuster requested this path from its wordlist and the site answered it, so it is served whether or not a page links to it.",
+		Description: "feroxbuster requested this path from its wordlist and the site answered it with a success, a redirect or a refusal of access, not as missing, whether or not a page links to it.",
 		Locations: []finding.Location{{
 			URL:      r.URL,
 			Method:   r.Method,
 			Evidence: "HTTP " + strconv.Itoa(r.Status) + ", " + strconv.FormatInt(r.ContentLength, 10) + " bytes",
 		}},
 	}
-	if sensitive(u.Path) {
+	// A refusal or a redirect of a sensitive name is often a rule that
+	// matches the name, such as nginx's deny of dotfiles, Apache's of .ht*
+	// or a WAF's, which answers whether the file exists or not and which the
+	// wildcard probes, carrying no such name, never learn. A redirect of a
+	// backup's name often leads to a login page. Only a file the site serves
+	// is reported as sensitive.
+	if sensitive(u.Path) && success(r.Status) {
 		f.RuleID = RuleSensitive
 		f.Title = "Backup or configuration file"
 		f.Severity = finding.Medium
@@ -336,6 +343,11 @@ func discovered(status int) bool {
 	case 301, 302, 307, 308, 401, 403:
 		return true
 	}
+	return success(status)
+}
+
+// success reports whether status is a 2xx, an answer that served the path.
+func success(status int) bool {
 	return status >= 200 && status < 300
 }
 

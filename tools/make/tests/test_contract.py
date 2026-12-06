@@ -124,7 +124,7 @@ def test_load_expectations_reads_paths_rates_and_takes_session(tmp_path: Path) -
         "takes_session = false\n\n"
         '[safe]\nrules = ["a"]\npaths = ["/api/js-only", "/contact"]\n'
         "rate = 2\nrate_check = true\n\n"
-        '[attack]\nrules = ["b"]\nrate = 5\n',
+        '[attack]\nrules = ["b"]\nrate = 5\nrate_check = true\nrate_burst = 1.5\n',
     )
     assert contract.load_expectations(tmp_path, "nuclei") == contract.Expectations(
         takes_session=False,
@@ -132,9 +132,21 @@ def test_load_expectations_reads_paths_rates_and_takes_session(tmp_path: Path) -
             "safe": contract.LevelExpectation(
                 rules=("a",), paths=("/api/js-only", "/contact"), rate=2, rate_check=True
             ),
-            "attack": contract.LevelExpectation(rules=("b",), rate=5),
+            "attack": contract.LevelExpectation(
+                rules=("b",), rate=5, rate_check=True, rate_burst=1.5
+            ),
         },
     )
+
+
+def test_load_expectations_reads_a_whole_burst(tmp_path: Path) -> None:
+    burst = 2
+    write_expect(
+        tmp_path, f'[safe]\nrules = ["a"]\nrate_burst = {burst}\n\n[attack]\nrules = ["b"]\n'
+    )
+    got = contract.load_expectations(tmp_path, "nuclei").levels["safe"].rate_burst
+    assert isinstance(got, float)
+    assert got == burst
 
 
 def test_load_expectations_defaults(tmp_path: Path) -> None:
@@ -142,8 +154,12 @@ def test_load_expectations_defaults(tmp_path: Path) -> None:
     assert contract.load_expectations(tmp_path, "nuclei") == contract.Expectations(
         takes_session=True,
         levels={
-            "safe": contract.LevelExpectation(rules=("a",), paths=(), rate=20, rate_check=False),
-            "attack": contract.LevelExpectation(rules=("b",), paths=(), rate=20, rate_check=False),
+            "safe": contract.LevelExpectation(
+                rules=("a",), paths=(), rate=20, rate_check=False, rate_burst=1.0
+            ),
+            "attack": contract.LevelExpectation(
+                rules=("b",), paths=(), rate=20, rate_check=False, rate_burst=1.0
+            ),
         },
     )
 
@@ -155,6 +171,11 @@ def test_load_expectations_defaults(tmp_path: Path) -> None:
         ("", 'rate = "2"', "rate"),
         ("", "rate = true", "rate"),
         ("", 'rate_check = "yes"', "rate_check"),
+        ("", "rate_burst = 0.5", "rate_burst"),
+        ("", 'rate_burst = "2"', "rate_burst"),
+        ("", "rate_burst = true", "rate_burst"),
+        ("", "rate_burst = nan", "rate_burst"),
+        ("", "rate_burst = inf", "rate_burst"),
         ("", 'paths = "/api/js-only"', "paths"),
         ("takes_session = 1\n\n", "", "takes_session"),
     ],
@@ -173,6 +194,7 @@ def test_load_expectations_rejects_a_bad_rate(
     [
         ("takes_sesion = false\n\n", "", "takes_sesion"),
         ("", "rate_chek = true", "rate_chek"),
+        ("", "rate_brust = 1.5", "rate_brust"),
         ("", "path = []", "path"),
         ('[sfae]\nrules = ["a"]\n\n', "", "sfae"),
     ],
@@ -273,6 +295,20 @@ def test_request_problems_hold_the_rate() -> None:
     assert problems_of(steady, expect=expect) == []
     unchecked = contract.LevelExpectation(rules=(), rate=2)
     assert problems_of(burst, expect=unchecked) == []
+
+
+def test_request_problems_allow_a_burst() -> None:
+    # rate_burst lets the busiest second hold ceil(rate * rate_burst): 30 at
+    # 20 a second with 1.5, never fewer than rate + 1.
+    expect = contract.LevelExpectation(rules=(), rate=20, rate_check=True, rate_burst=1.5)
+    allowed = requests_at(*(n * 0.03 for n in range(30)))
+    assert problems_of(allowed, expect=expect) == []
+    [problem] = problems_of(requests_at(*(n * 0.03 for n in range(31))), expect=expect)
+    assert problem.startswith("31 requests")
+    assert "burst" in problem
+    assert "30" in problem
+    small = contract.LevelExpectation(rules=(), rate=2, rate_check=True, rate_burst=1.2)
+    assert problems_of(requests_at(0.0, 0.3, 0.6), expect=small) == []
 
 
 def test_request_summary_counts_the_400s_the_session_check_leaves_out() -> None:

@@ -145,21 +145,23 @@ def test_load_tool_versions_skips_comments_and_blank_lines(tmp_path: Path) -> No
 
 SCANNERS_TOML = "deploy/scanners/scanners.toml"
 NUCLEI_DOCKERFILE = "deploy/scanners/nuclei/Dockerfile"
-NUCLEI_REF = "projectdiscovery/nuclei:v9.9.9@sha256:aaa"
-NUCLEI_ENTRY = """
+# A SHA-256 of each letter, as scanners.toml writes one: 64 lowercase hex digits.
+SHA_A, SHA_C, SHA_D, SHA_E, SHA_F = (letter * 64 for letter in "acdef")
+NUCLEI_REF = f"projectdiscovery/nuclei:v9.9.9@sha256:{SHA_A}"
+NUCLEI_ENTRY = f"""
 [[scanner]]
 name = "nuclei"
 image = "projectdiscovery/nuclei:v9.9.9"
 releases = "github:projectdiscovery/nuclei"
 channel = "stable"
 version = "9.9.9"
-digest = "sha256:aaa"
+digest = "sha256:{SHA_A}"
 templates_version = "v1.2.3"
-templates_sha256 = "ccc"
+templates_sha256 = "{SHA_C}"
 """
 
 
-def nuclei_dockerfile(ref: str = NUCLEI_REF, version: str = "v1.2.3", sha: str = "ccc") -> str:
+def nuclei_dockerfile(ref: str = NUCLEI_REF, version: str = "v1.2.3", sha: str = SHA_C) -> str:
     return (
         f"ARG GO_IMAGE={GO_IMAGE}\n"
         f"ARG SCANNER_IMAGE={ref}\n"
@@ -205,7 +207,11 @@ def test_scanner_dockerfile_must_match_its_entry(tmp_path: Path) -> None:
     [
         (nuclei_dockerfile(version="v1.2.2"), ":3", "TEMPLATES_VERSION"),
         (nuclei_dockerfile(sha="ddd"), ":4", "TEMPLATES_SHA256"),
-        (nuclei_dockerfile().replace("ARG TEMPLATES_SHA256=ccc\n", ""), "", "TEMPLATES_SHA256"),
+        (
+            nuclei_dockerfile().replace(f"ARG TEMPLATES_SHA256={SHA_C}\n", ""),
+            "",
+            "TEMPLATES_SHA256",
+        ),
     ],
     ids=["version", "sha256", "missing"],
 )
@@ -220,7 +226,7 @@ def test_scanner_templates_args_must_match(
 
 def test_scanner_templates_arg_without_an_entry_field_fails(tmp_path: Path) -> None:
     entry = NUCLEI_ENTRY.replace('templates_version = "v1.2.3"\n', "").replace(
-        'templates_sha256 = "ccc"\n', ""
+        f'templates_sha256 = "{SHA_C}"\n', ""
     )
     write_scanner_tree(tmp_path, entry, {NUCLEI_DOCKERFILE: nuclei_dockerfile()})
     version, sha256 = toolversions.check_versions(tmp_path)
@@ -249,25 +255,25 @@ def test_unreadable_scanners_manifest_is_a_problem(tmp_path: Path) -> None:
 
 
 FEROXBUSTER_DOCKERFILE = "deploy/scanners/feroxbuster/Dockerfile"
-FEROXBUSTER_ENTRY = """
+FEROXBUSTER_ENTRY = f"""
 [[scanner]]
 name = "feroxbuster"
 releases = "github:epi052/feroxbuster"
 channel = "stable"
 version = "9.9.9"
 release_file = "x86_64-linux-feroxbuster.tar.gz"
-release_file_sha256 = "ddd"
+release_file_sha256 = "{SHA_D}"
 wordlists_version = "2099.1"
-wordlist_safe_sha256 = "eee"
-wordlist_attack_sha256 = "fff"
+wordlist_safe_sha256 = "{SHA_E}"
+wordlist_attack_sha256 = "{SHA_F}"
 """
 FEROXBUSTER_ARGS = {
     "SCANNER_VERSION": "9.9.9",
     "RELEASE_FILE": "x86_64-linux-feroxbuster.tar.gz",
-    "RELEASE_FILE_SHA256": "ddd",
+    "RELEASE_FILE_SHA256": SHA_D,
     "WORDLISTS_VERSION": "2099.1",
-    "WORDLIST_SAFE_SHA256": "eee",
-    "WORDLIST_ATTACK_SHA256": "fff",
+    "WORDLIST_SAFE_SHA256": SHA_E,
+    "WORDLIST_ATTACK_SHA256": SHA_F,
 }
 
 

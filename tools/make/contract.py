@@ -14,6 +14,7 @@ against deploy/scanners/<name>/expect.toml, which reads
     paths = ["/api/js-only"]  # optional
     rate = 2                  # optional, default 20
     rate_check = true         # optional, default false
+    rate_burst = 1.5          # optional, default 1
 
     [attack]
     rules = ["<rule id>", ...]
@@ -23,9 +24,10 @@ more passes too: the test target's weaknesses are fixed, but a scanner may
 grow new checks. The test target's request log must also show that the job
 asked for each of paths, submitted no form at Safe, sent the session on every
 request nginx did not reject with 400 when the scanner takes one, and with
-rate_check, never sent more than rate + 1 requests in one second. And egress
-must have refused no host but the test target and the third-party host its
-home page loads a stylesheet from.
+rate_check, never sent more than rate + 1 requests in one second, or with
+rate_burst, ceil(rate * rate_burst) when that is more. And egress must have
+refused no host but the test target and the third-party host its home page
+loads a stylesheet from.
 
 Imported on the host through cli.py, so it stays on the standard library and
 Python 3.11.
@@ -34,6 +36,7 @@ Python 3.11.
 from __future__ import annotations
 
 import json
+import math
 import secrets
 import time
 import tomllib
@@ -101,7 +104,7 @@ LEVELS = (
 # The keys expect.toml may hold, at its top level and in a level's table. Any
 # other is refused, since a misspelt one would turn its check off unseen.
 _FILE_KEYS = frozenset({"takes_session", *(level.name for level in LEVELS)})
-_LEVEL_KEYS = frozenset({"rules", "paths", "rate", "rate_check"})
+_LEVEL_KEYS = frozenset({"rules", "paths", "rate", "rate_check", "rate_burst"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,12 +113,15 @@ class LevelExpectation:
     expect.toml gives it. rules are the rule ids its findings must carry,
     paths those the test target must have been asked for during the job, and
     rate the job's requests a second. With rate_check, the job may send at
-    most rate + 1 requests in any one second."""
+    most rate + 1 requests in any one second, or ceil(rate * rate_burst)
+    when that is more, for a scanner whose limiter lets short bursts past
+    its rate. rate_burst is 1 or more, and 1 allows no burst."""
 
     rules: tuple[str, ...]
     paths: tuple[str, ...] = ()
     rate: int = DEFAULT_RATE
     rate_check: bool = False
+    rate_burst: float = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,11 +218,21 @@ def _level_expectation(rel: str, name: str, table: object) -> LevelExpectation:
     if not isinstance(rate, int) or isinstance(rate, bool) or rate < 1:
         msg = f"{rel}: [{name}] rate must be a whole number of requests a second, 1 or more"
         raise ValueError(msg)
+    burst = fields.get("rate_burst", 1.0)
+    if (
+        not isinstance(burst, int | float)
+        or isinstance(burst, bool)
+        or not math.isfinite(burst)
+        or burst < 1
+    ):
+        msg = f"{rel}: [{name}] rate_burst must be a number, 1 or more"
+        raise ValueError(msg)
     return LevelExpectation(
         rules=tuple(rules),
         paths=tuple(paths),
         rate=rate,
         rate_check=_flag(rel, f"[{name}] rate_check", fields.get("rate_check", False)),
+        rate_burst=float(burst),
     )
 
 
@@ -365,9 +381,9 @@ def request_problems(
     fall short of expect: each of its paths no request asked for, each
     submission of the contact form at Safe, the requests nginx served that
     lacked session when takes_session, and with its rate_check, more than its
-    rate + 1 in one second. A window of one second can catch the first
-    request of the limiter's next second, hence the one. Empty when they
-    pass."""
+    rate + 1 in one second, or than ceil(rate * rate_burst) when that is
+    more. A window of one second can catch the first request of the
+    limiter's next second, hence the one. Empty when they pass."""
     asked = {request.path() for request in requests}
     problems = [
         f"the target was never asked for {path}" for path in expect.paths if path not in asked
@@ -382,10 +398,12 @@ def request_problems(
         problems.extend(_sessionless(requests, session))
     if expect.rate_check:
         busiest = _busiest_second(requests)
-        if busiest > expect.rate + 1:
+        burst = math.ceil(expect.rate * expect.rate_burst)
+        if busiest > max(expect.rate + 1, burst):
+            allowance = f" and its burst allowance of {burst}" if burst > expect.rate + 1 else ""
             problems.append(
                 f"{busiest} requests reached the target in one second, "
-                f"past the job's rate of {expect.rate} a second"
+                f"past the job's rate of {expect.rate} a second{allowance}"
             )
     return problems
 
