@@ -65,6 +65,14 @@ SESSION_COOKIE = "outrider_session"
 # action and its one field.
 FORM_ACTION = "/contact/send"
 FORM_FIELD = "message"
+# The test target's account form, which a Safe scan must never submit either:
+# its action and its hidden field. Its only control is an
+# <input type="submit"> with nothing to fill in, so a browser's click alone
+# submits it.
+ACCOUNT_FORM_ACTION = "/account/delete"
+ACCOUNT_FORM_FIELD = "confirm"
+# Each form a Safe scan must never submit, its action and its field.
+FORMS = {FORM_ACTION: FORM_FIELD, ACCOUNT_FORM_ACTION: ACCOUNT_FORM_FIELD}
 # The third-party host the test target's home page loads a stylesheet from.
 # It never resolves, and egress refuses it whenever a browser loads the page.
 THIRD_PARTY_HOST = "static.third-party.invalid"
@@ -435,15 +443,15 @@ def _request(number: int, line: str) -> Request:
 
 
 def submissions(requests: Sequence[Request]) -> list[Request]:
-    """The requests that submitted the test target's contact form: a POST to
+    """The requests that submitted one of the test target's FORMS: a POST to
     its action, or its action requested with its field in the query."""
     return [
         request
         for request in requests
-        if request.path() == FORM_ACTION
+        if (field := FORMS.get(request.path())) is not None
         and (
             request.method == "POST"
-            or FORM_FIELD in parse_qs(request.uri.partition("?")[2], keep_blank_values=True)
+            or field in parse_qs(request.uri.partition("?")[2], keep_blank_values=True)
         )
     ]
 
