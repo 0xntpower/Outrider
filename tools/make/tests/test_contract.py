@@ -151,17 +151,30 @@ def test_load_expectations_reads_a_whole_burst(tmp_path: Path) -> None:
 
 def test_load_expectations_defaults(tmp_path: Path) -> None:
     write_expect(tmp_path, '[safe]\nrules = ["a"]\n\n[attack]\nrules = ["b"]\n')
+    rate = teststack.TEST_REQUESTS_PER_SECOND
     assert contract.load_expectations(tmp_path, "nuclei") == contract.Expectations(
         takes_session=True,
         levels={
             "safe": contract.LevelExpectation(
-                rules=("a",), paths=(), rate=20, rate_check=False, rate_burst=1.0
+                rules=("a",), paths=(), rate=rate, rate_check=False, rate_burst=1.0
             ),
             "attack": contract.LevelExpectation(
-                rules=("b",), paths=(), rate=20, rate_check=False, rate_burst=1.0
+                rules=("b",), paths=(), rate=rate, rate_check=False, rate_burst=1.0
             ),
         },
     )
+
+
+def test_level_rate_defaults_to_the_test_rate(tmp_path: Path) -> None:
+    # A job runs at the test stack's rate, as smoke's do, unless its level
+    # sets one.
+    write_expect(tmp_path, '[safe]\nrules = ["a"]\n\n[attack]\nrules = ["b"]\nrate = 5\n')
+    rate = teststack.TEST_REQUESTS_PER_SECOND
+    assert contract.load_expectations(tmp_path, "nuclei").levels == {
+        "safe": contract.LevelExpectation(rules=("a",), rate=rate),
+        "attack": contract.LevelExpectation(rules=("b",), rate=5),
+    }
+    assert contract.LevelExpectation(rules=()).rate == rate
 
 
 @pytest.mark.parametrize(
@@ -311,6 +324,34 @@ def test_request_problems_allow_a_burst() -> None:
     assert problems_of(requests_at(0.0, 0.3, 0.6), expect=small) == []
 
 
+def test_rate_check_allowance_follows_the_jobs_rate() -> None:
+    # At the test rate, with the burst of 2 nuclei's and feroxbuster's
+    # limiters need, one second may hold 1,000 requests.
+    tested = contract.LevelExpectation(rules=(), rate_check=True, rate_burst=2)
+    assert problems_of(requests_at(*(n * 0.0009 for n in range(1000))), expect=tested) == []
+    [problem] = problems_of(requests_at(*(n * 0.0009 for n in range(1001))), expect=tested)
+    assert problem.startswith("1001 requests")
+    assert "rate of 500" in problem
+    # A level that sets a rate of 5, with no burst, may hold 6.
+    low = contract.LevelExpectation(rules=(), rate=5, rate_check=True)
+    assert problems_of(requests_at(*(n * 0.15 for n in range(6))), expect=low) == []
+    [problem] = problems_of(requests_at(*(n * 0.14 for n in range(7))), expect=low)
+    assert problem.startswith("7 requests")
+
+
+def test_rate_check_fails_a_scanner_that_ignores_the_test_rate() -> None:
+    # feroxbuster's Safe command run by hand with its limit removed sent the
+    # test target 4,760 requests in 1.9 s, 4,185 of them in its busiest
+    # second. The check fails it at the test rate, burst allowance included.
+    first = (n / 4185 for n in range(4185))
+    rest = (1 + n * 0.9 / 575 for n in range(575))
+    unlimited = requests_at(*first, *rest)
+    tested = contract.LevelExpectation(rules=(), rate_check=True, rate_burst=2)
+    [problem] = problems_of(unlimited, expect=tested)
+    assert problem.startswith("4185 requests")
+    assert "burst allowance of 1000" in problem
+
+
 def test_request_summary_counts_the_400s_the_session_check_leaves_out() -> None:
     # A jump from a scanner's usual count of 400s shows on every run, since
     # the session check does not look at them.
@@ -319,13 +360,24 @@ def test_request_summary_counts_the_400s_the_session_check_leaves_out() -> None:
         *requests_of("", session="", method="", status=400),
         *requests_of("/cs/x", session="", status=400),
     ]
-    assert contract.request_summary(SAFE, requests, {"testtarget"}) == (
+    unchecked = contract.LevelExpectation(rules=())
+    assert contract.request_summary(SAFE, unchecked, requests, {"testtarget"}) == (
         "safe: 4 requests, 2 answered 400 and left out of the session check, "
         "egress refused testtarget"
     )
-    assert contract.request_summary(ATTACK, requests_of("/"), set()) == (
+    assert contract.request_summary(ATTACK, unchecked, requests_of("/"), set()) == (
         "attack: 1 requests, 0 answered 400 and left out of the session check, "
         "egress refused nothing"
+    )
+
+
+def test_request_summary_gives_the_busiest_second_against_its_allowance() -> None:
+    # A limiter the job never pushed against proves nothing, so a level with
+    # a rate check shows how near its allowance the busiest second came.
+    checked = contract.LevelExpectation(rules=(), rate=5, rate_check=True)
+    assert contract.request_summary(ATTACK, checked, requests_at(0.0, 0.3, 1.5), set()) == (
+        "attack: 3 requests, 0 answered 400 and left out of the session check, "
+        "egress refused nothing, the busiest second held 2 of the 6 allowed"
     )
 
 
