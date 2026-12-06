@@ -66,12 +66,16 @@ function cached(client: QueryClient): string {
 
 // Safe is described by what it runs, not by a promise: nuclei's tags are
 // upstream's, and a template that sends an exploit without the intrusive tag
-// runs at Safe.
-test("the Safe level says what it runs", async () => {
+// runs at Safe. Both levels name the wordlist, whose guessed paths a site's
+// firewall can read as an attack.
+test("each level says what it runs", async () => {
   openNewScan({})
   const safe = await screen.findByRole("radio", { name: "Safe" })
   expect(safe).toHaveAccessibleDescription(
-    "Crawling, passive checks, the nuclei templates not tagged intrusive, and the TLS setup.",
+    "Crawling, passive checks, the nuclei templates not tagged intrusive, the TLS setup, and common paths guessed from a wordlist.",
+  )
+  expect(screen.getByRole("radio", { name: "Attack" })).toHaveAccessibleDescription(
+    "Everything in Safe, plus attack payloads such as injection and XSS, and a larger wordlist that also searches each directory it finds.",
   )
 })
 

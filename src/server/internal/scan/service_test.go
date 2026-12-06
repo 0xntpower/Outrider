@@ -43,8 +43,8 @@ const (
 	runnerSilence = 5*time.Second + 30*time.Second + 5*time.Second + 2*time.Minute
 )
 
-// names are the bundled scanners in the order the service queues their runs,
-// sorted by name.
+// names are the scanners the tests' service is wired with, sorted by name,
+// the order the service queues their runs.
 var names = []string{nuclei.Name, testssl.Name, zap.Name}
 
 var testConfig = scan.Config{Proxy: proxy, Poll: poll, Stall: stall, Grace: grace}

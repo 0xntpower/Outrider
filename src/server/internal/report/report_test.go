@@ -205,11 +205,13 @@ func TestRenderPrintsLevelAndSession(t *testing.T) {
 		sessionText      string
 	}{
 		{
-			"safe", "Safe: crawling, passive checks, the nuclei templates not tagged intrusive, and the TLS setup.",
+			"safe", "Safe: crawling, passive checks, the nuclei templates not tagged intrusive, the TLS setup, " +
+				"and common paths guessed from a wordlist.",
 			false, "No, the scan ran logged out.",
 		},
 		{
-			"attack", "Attack: everything in Safe, plus active attack payloads such as injection and XSS.",
+			"attack", "Attack: everything in Safe, plus active attack payloads such as injection and XSS, " +
+				"and a larger wordlist that also searches each directory it finds.",
 			true, "Yes, the scan ran logged in. The session itself is not in this report.",
 		},
 	}
