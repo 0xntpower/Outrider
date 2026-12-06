@@ -181,17 +181,17 @@ func TestStepsPassTheSession(t *testing.T) {
 	}
 }
 
-// SecLists 2026.2's common.txt, the Safe wordlist, holds logoff, logout,
-// signoff and signout, and many sites end the session on a GET of one. A job
-// with a session reads a copy of each wordlist in its work directory, which
-// the runner removes, without the words job.LogoutPath matches as a path, and
-// keeps every other word, lat_signout among them. A job without a session
+// SecLists 2026.2's common.txt, the Safe wordlist, holds lat_signout, logoff,
+// logout, signoff and signout, and many sites end the session on a GET of
+// one. A job with a session reads a copy of each wordlist in its work
+// directory, which the runner removes, without the words job.LogoutPath
+// matches as a path, and keeps every other word. A job without a session
 // reads the image's lists as they are.
 func TestWordlistWithASessionLeavesOutLogout(t *testing.T) {
 	dir := t.TempDir()
 	lists := map[string]string{
 		"common.txt":           "admin\nlat_signout\nlogoff\nlogin\nlogout\nsignoff\nsignout\nsignup\n",
-		"raft-small-words.txt": "LogOut\nlog_out\nSign-Out\nlogout.php\nlogo\nblog",
+		"raft-small-words.txt": "LogOut\nlog_out\nSign-Out\nlogout.php\ndologout\nlogo\nblog",
 	}
 	for name, words := range lists {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(words), 0o600); err != nil {
@@ -199,7 +199,7 @@ func TestWordlistWithASessionLeavesOutLogout(t *testing.T) {
 		}
 	}
 	kept := map[string]string{
-		"common.txt":           "admin\nlat_signout\nlogin\nsignup\n",
+		"common.txt":           "admin\nlogin\nsignup\n",
 		"raft-small-words.txt": "logo\nblog",
 	}
 	j := testJob(job.Attack, "https://site.example/")

@@ -51,6 +51,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, TypeGuard
+from urllib.parse import unquote
 
 from . import output, runner, scanners, teststack, toolversions
 
@@ -78,11 +79,13 @@ _SESSION_BYTES = 8
 _REFUSABLE = frozenset({teststack.TESTTARGET, teststack.THIRD_PARTY_HOST})
 # How many of the requests without the session a problem lists.
 _SHOWN_URIS = 5
-# A path whose segment ends a session, which a job that sends the session may
-# never request: the same pattern as job.LogoutPath (scanner/job/job.go).
-_LOGOUT_PATH = re.compile(
-    r"(?i)^(?:[a-z][a-z0-9+.-]*://[^/?#]*)?(?:/[^/?#]*)*/"
-    r"(?:log[-_]?out|logoff|sign[-_]?out|signoff)(?:\.[^/?#]*)?(?:[/?#].*)?$"
+# A path and query that ends a session, which a job that sends the session may
+# never request: job.LogoutPath (scanner/job/job.go), the same text, which a
+# test holds equal.
+LOGOUT_PATH = re.compile(
+    r"(?i)^(?:[a-z][a-z0-9+.-]*://[^/?#]*)?(?:/[^/?#]*)*"
+    r"(?:/[^/?#]*(?:log[-_]?out|logoff|sign[-_]?out|signoff)[^/?#]*(?:[/?#].*)?"
+    r"|\?(?:[^#]*&)?[^=&#]*=(?:log[-_]?out|logoff|sign[-_]?out|signoff)(?:[&#].*)?)$"
 )
 # What nginx answers a request it rejects at its request line or a header,
 # before it reads the Cookie, so the request log shows no session on it
@@ -415,7 +418,7 @@ def request_problems(
             f"the job requested a logout path, which would end its session: "
             f"{request.method} {request.uri}"
             for request in requests
-            if _LOGOUT_PATH.match(request.path())
+            if _logs_out(request)
         )
     if expect.rate_check:
         busiest = _busiest_second(requests)
@@ -472,6 +475,14 @@ def _sessionless(requests: Sequence[teststack.Request], session: str) -> list[st
     shown = ", ".join(missing[:_SHOWN_URIS])
     count = f"{len(missing)} of {len(served)} requests"
     return [f"the session was missing from {count}, among them {shown}"]
+
+
+def _logs_out(request: teststack.Request) -> bool:
+    """Whether request's path and query, percent-decoded as nginx routes
+    them, are a logout path's."""
+    query = request.uri.partition("?")[2]
+    target = f"{request.path()}?{unquote(query)}" if query else request.path()
+    return LOGOUT_PATH.match(target) is not None
 
 
 def _busiest_second(requests: Sequence[teststack.Request]) -> int:

@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -6,6 +7,7 @@ import pytest
 
 from tools.make import contract, scanners, teststack
 
+REPO = Path(__file__).resolve().parents[3]
 SAFE, ATTACK = contract.LEVELS
 SESSION = "s3cret"
 STATUS = {"job_id": "1-testssl", "state": "completed", "updated_at": "2026-12-03T10:00:00Z"}
@@ -300,10 +302,12 @@ def test_request_problems_leave_rejected_requests_out_of_the_session_check() -> 
 
 def test_contract_fails_a_session_job_that_requests_logout() -> None:
     # Many sites end the session on a request to their logout path, whatever
-    # its method, so a job that sends the session may request none.
+    # its method, so a job that sends the session may request none. The path
+    # and the query count, each percent-decoded as nginx routes it.
     requests = [
-        *requests_of("/", "/blog/outdoors", "/search?next=/logout", "/lat_signout"),
-        *requests_of("/logout", "/Account/LogOff?r=/", "//a/%6Cogout"),
+        *requests_of("/", "/blog/outdoors", "/search?next=/logout", "/x?logout=1"),
+        *requests_of("/logout", "/Account/LogOff?r=/", "//a/%6Cogout", "/admin_logout"),
+        *requests_of("/ucp.php?mode=logout", "/x?a=1&do=sign-%6Fut"),
         *requests_of("/logout", method="POST"),
     ]
     problems = problems_of(requests, level=ATTACK)
@@ -312,11 +316,23 @@ def test_contract_fails_a_session_job_that_requests_logout() -> None:
         "GET /logout",
         "GET /Account/LogOff?r=/",
         "GET //a/%6Cogout",
+        "GET /admin_logout",
+        "GET /ucp.php?mode=logout",
+        "GET /x?a=1&do=sign-%6Fut",
         "POST /logout",
     ]
     assert problems_of(requests, level=SAFE) == problems
     assert problems_of(requests, takes_session=False) == []
     assert problems_of(requests_of("/", "/signup", "/catalog/offers")) == []
+
+
+def test_logout_path_is_the_adapters_pattern() -> None:
+    # The adapters keep a session job off job.LogoutPath, and the contract
+    # fails a job that requests what LOGOUT_PATH matches, so the two texts
+    # stay one.
+    source = (REPO / "src/server/internal/scanner/job/job.go").read_text(encoding="utf-8")
+    [literal] = re.findall(r"\bLogoutPath = regexp\.MustCompile\(`([^`]*)`\)", source)
+    assert literal == contract.LOGOUT_PATH.pattern
 
 
 def test_request_problems_hold_the_rate() -> None:

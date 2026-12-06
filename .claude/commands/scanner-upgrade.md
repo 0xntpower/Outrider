@@ -154,22 +154,49 @@ For each scanner that moves:
 
    Then check the templates nuclei leaves out. They are listed by id in
    `src/server/internal/scanner/nuclei/nuclei.go`, in `offScopeTemplates`,
-   `plainHTTPTemplates`, `digestAuthTemplates` and `sessionlessTemplates`. A
-   release that renames or drops one, or changes what it sends, leaves an id
-   in a list that keeps out nothing, or keeps out a template that is now
-   safe. Unpack the new release and look up every id of the four lists in
-   it:
+   `plainHTTPTemplates`, `digestAuthTemplates`, `sessionlessTemplates` and
+   `logoutTemplates`. A release that renames or drops one, or changes what it
+   sends, leaves an id in a list that keeps out nothing, or keeps out a
+   template that is now safe. Unpack the new release and look up every id of
+   the five lists in it:
 
    ```bash
    templates="$(mktemp -d)"
    curl -fsSL '<the archive URL in deploy/scanners/nuclei/Dockerfile, for the new tag>' \
      | tar -xz -C "$templates" --strip-components=1
-   for id in <every id of the four lists>
+   for id in <every id of the five lists>
    do
      grep -rlE "^id: *['\"]?$id['\"]? *$" "$templates" --include='*.yaml' || echo "$id: not in the release"
    done
    grep -rl 'digest-username' "$templates" --include='*.yaml'
    ```
+
+   Then search the release for every template whose request path and query
+   `job.LogoutPath` matches. It reads the pattern from `job.go`, so it always
+   searches with the one the adapters use, and it reads every template, the
+   `http` requests of `javascript/` templates included, which nuclei runs
+   under `-pt http`. Run it from the repo root:
+
+   ```bash
+   python3 -I - "$templates" <<'EOF'
+   import pathlib
+   import re
+   import sys
+
+   go = pathlib.Path("src/server/internal/scanner/job/job.go").read_text(encoding="utf-8")
+   logout = re.compile(re.search(r"LogoutPath = regexp\.MustCompile\(`([^`]*)`\)", go).group(1))
+   request = re.compile(r"(?:\{\{[A-Za-z]+\}\}|^\s*(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+)([/?][^\s\"'`]*)", re.M)
+   for path in sorted(pathlib.Path(sys.argv[1]).rglob("*.yaml")):
+       text = path.read_text(encoding="utf-8", errors="replace")
+       hits = sorted({m.group(1) for m in request.finditer(text) if logout.match(m.group(1))})
+       if hits:
+           print(re.search(r"(?m)^id:\s*(\S+)", text).group(1), path, hits[0])
+   EOF
+   ```
+
+   It finds a path written in a request. A path built from a payload list
+   or a variable shows only in the contract test, which fails a session job
+   that requests one.
 
    Read each template the loop found against the comment beside its id and
    the comment on its list:
@@ -182,6 +209,10 @@ For each scanner that moves:
    - a `sessionlessTemplates` one still sends a raw request with no Host
      line, or a second request pipelined after the first one's body, so its
      request still goes without the session
+   - a `logoutTemplates` one still requests a path and query
+     `job.LogoutPath` matches, and the search lists no template that nuclei
+     runs and that is missing from the list. A hit in a template with no
+     `http` request, which `-pt http` never loads, needs no entry
 
    A template that only moved to another directory needs nothing, since the
    lists hold ids. When an id is not in the release, find what replaced it

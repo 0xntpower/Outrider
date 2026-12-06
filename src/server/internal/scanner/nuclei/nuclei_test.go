@@ -208,7 +208,10 @@ func TestCommandWithASessionLeavesOutTemplatesThatSendRequestsWithoutIt(t *testi
 // redirect parameter. A session job leaves them out. A job without a session
 // runs them.
 func TestCommandWithASessionLeavesOutTemplatesThatRequestALogoutPath(t *testing.T) {
-	logout := []string{"CVE-2024-21641", "CVE-2024-47308", "CVE-2025-12101", "CVE-2026-130765", "shibboleth-open-redirect"}
+	logout := []string{
+		"CVE-2020-9043", "CVE-2022-38463", "CVE-2024-21641", "CVE-2024-47308", "CVE-2025-12101",
+		"CVE-2025-29927", "CVE-2026-130765", "cisco-implant-detect", "shibboleth-open-redirect",
+	}
 	for _, withSession := range []bool{true, false} {
 		ids := leftOutIDs(t, withSession)
 		for _, id := range logout {

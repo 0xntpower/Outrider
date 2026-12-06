@@ -204,9 +204,9 @@ func (Adapter) args(j job.Job) (args []string, targets string, err error) {
 
 // wordlistArgs returns a --wordlist for each of the wordlists of j's level.
 // A job with a session reads a copy of each in work, without the words
-// job.LogoutPath matches as a path, such as common.txt's logoff, logout,
-// signoff and signout: many sites end the session on a GET of one. work goes
-// with the job.
+// job.LogoutPath matches as a path, such as common.txt's lat_signout, logoff,
+// logout, signoff and signout: many sites end the session on a GET of one.
+// work goes with the job.
 func (a Adapter) wordlistArgs(j job.Job, work string) ([]string, error) {
 	names := wordlists[j.Level]
 	args := make([]string, 0, 2*len(names))
