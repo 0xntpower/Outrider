@@ -46,9 +46,13 @@ paths = ["/api/js-only"]
 # Attack keeps a low rate, which proves what the test rate cannot: that ZAP's
 # rate limit holds the Client Spider's browser. The bundle fires its ten
 # requests to /api/js-only at once, so with the page and its script the
-# browser sends 12 within a second. At 5 a second the check allows 6, as many
-# as the measured run's busiest second held, so a ZAP whose rate limit missed
-# the browser's requests fails. At the test rate of 500 the allowance of 501
-# would hide them. The job took 6 minutes at 5, against 11 at 2.
+# browser sends at least 12 within a second. At 5 a second with rate_burst
+# 1.5 the check allows 8. That leaves room for a response or two that nginx
+# logs late, as it logs each one when it ends, past the rate + 1 edge the
+# measured run's busiest second reached (6), and stays under the browser's
+# burst, so a ZAP whose rate limit missed the browser's requests fails. At
+# the test rate of 500 the allowance of 501 would hide them. The job took 6
+# minutes at 5, against 11 at 2.
 rate = 5
 rate_check = true
+rate_burst = 1.5
