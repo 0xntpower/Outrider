@@ -164,6 +164,23 @@ test("a scan whose scanners all completed has no missing-findings warning", asyn
   expect(screen.queryByText(/scanners did not complete/)).not.toBeInTheDocument()
 })
 
+// ZAP's Client Spider submits every form it finds, so only Attack runs it.
+test("the scan page says a Safe scan crawls without a browser", async () => {
+  const note =
+    "Safe scans crawl with ZAP's traditional spider alone. Attack scans also crawl with a browser."
+  openScan({ "GET /api/v1/scans/9": json({ ...running, level: "safe" }) })
+  const scanners = await screen.findByRole("region", { name: "Scanners" })
+  await within(scanners).findByRole("row", { name: /zap/ })
+  expect(within(scanners).getByText(note)).toBeInTheDocument()
+})
+
+test("the scan page says nothing of the browser for an Attack scan", async () => {
+  openScan({})
+  const scanners = await screen.findByRole("region", { name: "Scanners" })
+  await within(scanners).findByRole("row", { name: /zap/ })
+  expect(within(scanners).queryByText(/crawl with/)).not.toBeInTheDocument()
+})
+
 test("the scanners table leaves the Details column out when no run has details", async () => {
   openScan({ "GET /api/v1/scans/9": json(completed) })
   await screen.findByRole("row", { name: /zap/ })

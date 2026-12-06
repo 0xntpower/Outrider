@@ -266,7 +266,8 @@ const stopped = (state: RunState) => state === "cancelled" || state === "timed_o
 
 /** Each scanner's run: its state, its phase and version as the scanner
  *  reports them, and why it failed or what it kept when it stopped early.
- *  The Details column shows only when a run has details. */
+ *  The Details column shows only when a run has details. Under a Safe scan's
+ *  runs, a note that ZAP crawled it without a browser. */
 function Runs(props: { scan: ScanView }) {
   const details = () =>
     props.scan.runs.some((run) => (run.error ?? "") !== "" || stopped(run.state))
@@ -321,6 +322,14 @@ function Runs(props: { scan: ScanView }) {
           </TableBody>
         </Table>
       </div>
+      {/* ZAP's Client Spider submits every form it finds, so only Attack
+          runs it. */}
+      <Show when={props.scan.level === "safe"}>
+        <p class="text-muted-foreground">
+          Safe scans crawl with ZAP's traditional spider alone. Attack scans also crawl with a
+          browser.
+        </p>
+      </Show>
     </Section>
   )
 }
