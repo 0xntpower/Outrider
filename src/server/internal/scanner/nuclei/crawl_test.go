@@ -207,12 +207,12 @@ func TestCrawlCommandPassesTheSession(t *testing.T) {
 	j := testJob(job.Safe, "https://site.example/")
 	j.Headers = job.Headers{
 		{Name: "Cookie", Value: "session=s3cr3t; theme=dark"},
-		{Name: "X-Api-Token", Value: `t0ken,with\,commas`},
+		{Name: "X-Api-Token", Value: `t0k"en,with\,commas<&>`},
 	}
 	cmd, _ := crawl(t, j, 10*time.Minute)
-	// katana splits a -H at each comma a backslash does not escape, so each
-	// comma goes escaped, and the value arrives as it was.
-	want := []string{"Cookie: session=s3cr3t; theme=dark", `X-Api-Token: t0ken\,with\\,commas`}
+	// katana takes each -H whole, commas, quotes and backslashes included,
+	// so each value goes as it stands.
+	want := []string{"Cookie: session=s3cr3t; theme=dark", `X-Api-Token: t0k"en,with\,commas<&>`}
 	if got := valuesOf(cmd.Args, "-H"); !slices.Equal(got, want) {
 		t.Errorf("-H %q, want %q", got, want)
 	}
