@@ -71,8 +71,8 @@
 # newest nuclei-templates release when nuclei moves, and templates_sha256 is
 # the SHA-256 of GitHub's source archive of that tag, which matches the
 # checksums file the release publishes. katana, which crawls the site in the
-# image's Chromium before nuclei runs, is copied out of its own image, also on
-# Docker Hub and tagged by release.
+# image's Chromium before nuclei runs in an Attack scan, is copied out of its
+# own image, also on Docker Hub and tagged by release.
 [[scanner]]
 name = "nuclei"
 image = "projectdiscovery/nuclei:v3.11.1"

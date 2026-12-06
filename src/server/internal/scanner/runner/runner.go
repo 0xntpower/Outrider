@@ -69,6 +69,13 @@ type Step struct {
 	// step's start, that the step may run: above 0 and at most 1. The last
 	// step's is 1.
 	Share float64
+	// Crawl marks a step that only gathers input for later steps, such as a
+	// crawl. One stopped at its share counts as done, as its own crawl
+	// duration would end it the same way, and the job ends as its later steps
+	// end. Any other step stopped at its share may leave findings unreached:
+	// the later steps still run, and the job then ends timed out with every
+	// finding partial, as at the deadline.
+	Crawl bool
 	// Command prepares the step's run once every step before it ended, and
 	// returns it unstarted, built with exec.Command, Stdout and Stderr unset.
 	// deadline is when the step must end, and ctx ends then at the latest.
@@ -105,7 +112,9 @@ type Adapter interface {
 // The server owns the job's clock: it sets the deadline in job.json, and the
 // runner holds the steps to it, each to its share of the time left. A step
 // that fails or outlives its share does not stop the job, and the next step
-// runs. A cancel, the deadline, the runner's shutdown or the job's
+// runs. A step that outlives its share and is no crawl (Step.Crawl) may have
+// left findings unreached, so the job then ends timed out with every finding
+// partial, as at the deadline. A cancel, the deadline, the runner's shutdown or the job's
 // abandonment stops the running step and runs no further one. The runner
 // never retries a job. A job ends once, in a fixed order: findings.json, then
 // the final status, then job.json and work/ are removed. A job.json whose
@@ -172,8 +181,8 @@ func (s stopReason) endsJob() bool {
 }
 
 // result is how a job ended. An abandoned job has nothing else to report.
-// partial is set when the runner stopped the job, so its findings may be
-// incomplete.
+// partial is set when the runner stopped the job, or a step that is no crawl
+// at its share, so its findings may be incomplete.
 type result struct {
 	abandoned bool
 	partial   bool
@@ -278,7 +287,7 @@ func (r *Runner) discard(ctx context.Context, err error) {
 func (r *Runner) runJob(ctx context.Context, j job.Job) {
 	logger := r.Logger.With("job_id", j.ID)
 	logger.InfoContext(ctx, "job started", "job", j)
-	redact := redactor(j.Headers)
+	redact := Redactor(j.Headers)
 	res := r.execute(ctx, logger, j, redact)
 	// The server may abandon the job after the last tool exited, while its
 	// output drains and its findings are read. finish would then write into
@@ -351,8 +360,10 @@ func validate(steps []Step) error {
 // runSteps runs steps in turn in work, each to its share of the job's time.
 // A step that fails adds its error and the next one still runs, since a later
 // step may still find something, and the job then fails with every step's
-// error. A stop of the whole job stops the running step and runs no further
-// one.
+// error. A step that is no crawl and runs out of its share adds an error
+// that names it, the next one still runs, and the job then times out with
+// its findings partial. A stop of the whole job stops the running step and
+// runs no further one.
 func (r *Runner) runSteps(ctx context.Context, logger *slog.Logger, j job.Job, steps []Step, work string, redact *strings.Replacer) result {
 	res := result{state: job.Completed}
 	for _, s := range steps {
@@ -363,11 +374,28 @@ func (r *Runner) runSteps(ctx context.Context, logger *slog.Logger, j job.Job, s
 		if stop.endsJob() {
 			return stopped(stop, res)
 		}
+		if stop == stopStep && !s.Crawl {
+			res.err = errors.Join(res.err, outOfShare(s))
+			res.partial = true
+		}
 	}
-	if res.err != nil {
+	switch {
+	case res.partial:
+		res.state = job.TimedOut
+	case res.err != nil:
 		res.state = job.Failed
 	}
 	return res
+}
+
+// outOfShare is the error of s, a step that is no crawl and ran out of its
+// share. It names the step's tool, and its phase where it has one, since
+// several steps can run one tool.
+func outOfShare(s Step) error {
+	if s.Phase == "" {
+		return fmt.Errorf("%s ran out of its share of the job's time", s.Name)
+	}
+	return fmt.Errorf("%s, %s, ran out of its share of the job's time", s.Name, s.Phase)
 }
 
 // interrupted returns why the job must stop before its next step starts, or
@@ -491,11 +519,12 @@ func start(ctx context.Context, logger *slog.Logger, s Step, cmd *exec.Cmd, reda
 	return t, nil
 }
 
-// redactor replaces the session with [redacted] in all the runner passes on
+// Redactor replaces the session with [redacted] in all the runner passes on
 // from a tool: the lines of its output, the error its run ends with and every
 // string of its findings, which quote what the site sent back and so can echo
-// the session. A tool may echo a header whole or in part, so the redactor
-// replaces each header's whole value and its secret pieces: the value of each
+// the session. An adapter uses it to tell the session in what a tool found.
+// A tool may echo a header whole or in part, so the redactor replaces each
+// header's whole value and its secret pieces: the value of each
 // name=value pair of a Cookie, and the credentials after the scheme of an
 // Authorization or Proxy-Authorization header. Each goes as it stands, URL-
 // and HTML-escaped, and as JSON writes it inside a string, with and without
@@ -512,7 +541,7 @@ func start(ctx context.Context, logger *slog.Logger, s Step, cmd *exec.Cmd, reda
 // credentials decoded from base64, a JSON encoder that escapes more than
 // encoding/json does), cut short or split across lines gets through. That is
 // why tool output is logged at debug level alone.
-func redactor(h job.Headers) *strings.Replacer {
+func Redactor(h job.Headers) *strings.Replacer {
 	seen := make(map[string]bool)
 	var secrets []string
 	add := func(s string) {

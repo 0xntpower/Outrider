@@ -162,7 +162,7 @@ test("a scanner that failed or timed out shows why, and the scan says it may mis
 // them, and the page keeps them on lines of their own.
 test("a run's errors each show on a line of their own", async () => {
   const errors =
-    "prepare katana: the job's level 0 is not one katana crawls at\nnuclei exited with code 1"
+    "prepare katana: create katana's home: mkdir /job/work/katana: no space left on device\nnuclei exited with code 1"
   openScan({
     "GET /api/v1/scans/9": json({
       ...completed,

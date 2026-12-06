@@ -2,6 +2,8 @@ package nuclei_test
 
 import (
 	"encoding/json"
+	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -175,6 +177,25 @@ func TestCommandWithASessionLeavesOutDigestAuthTemplates(t *testing.T) {
 	for _, withSession := range []bool{true, false} {
 		ids := leftOutIDs(t, withSession)
 		for _, id := range digest {
+			if left := slices.Contains(ids, id); left != withSession {
+				t.Errorf("with a session %v, -eid %q leaves out %s: %v, want %v", withSession, ids, id, left, withSession)
+			}
+		}
+	}
+}
+
+// nuclei's unsafe client writes the -H headers into a raw request after its
+// first Host line alone. Two templates send a request with no Host line and
+// one pipelines a second request after the first one's body, so in a session
+// scan those requests would reach the site without the owner's session. A
+// session job leaves the three out. A job without a session runs them. They
+// send nothing to a host without a dot, so the contract test's target never
+// shows them.
+func TestCommandWithASessionLeavesOutTemplatesThatSendRequestsWithoutIt(t *testing.T) {
+	sessionless := []string{"directory-listing-no-host-header", "internal-ip-disclosure", "CVE-2022-22536"}
+	for _, withSession := range []bool{true, false} {
+		ids := leftOutIDs(t, withSession)
+		for _, id := range sessionless {
 			if left := slices.Contains(ids, id); left != withSession {
 				t.Errorf("with a session %v, -eid %q leaves out %s: %v, want %v", withSession, ids, id, left, withSession)
 			}
@@ -675,5 +696,180 @@ func TestFindingsRefusesMalformedResults(t *testing.T) {
 				t.Fatalf("%d findings, want the 2 good ones around the bad one", len(found))
 			}
 		})
+	}
+}
+
+// attackWork returns a work directory holding an Attack job's three results
+// files: nuclei's run of the Safe fixture, and the key check's and the
+// fuzzing's recorded runs against the test target, each of the named file
+// unless keys or dast replaces it.
+func attackWork(t *testing.T, keys, dast string) string {
+	t.Helper()
+	work := workWith(t, "testtarget_safe.jsonl")
+	for name, content := range map[string]string{"keys.jsonl": keys, "dast.jsonl": dast} {
+		if err := os.WriteFile(filepath.Join(work, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return work
+}
+
+// An Attack job's findings come from nuclei's run, the key check and the
+// fuzzing: the key the test target plants in its bundle, at the bundle's URL,
+// and the search page's reflected parameter, at the URL that showed it.
+func TestFindingsReadEveryStepsResults(t *testing.T) {
+	keys, dast := fixture(t, "testtarget_attack_keys.jsonl"), fixture(t, "testtarget_attack_dast.jsonl")
+	j := testJob(job.Attack, "https://testtarget/")
+	j.Headers = fixtureSession
+	found, err := nuclei.New().Findings(t.Context(), j, attackWork(t, keys, dast))
+	if err != nil {
+		t.Fatalf("Findings: %v", err)
+	}
+	rules := byRule(found)
+	if _, ok := rules["git-config"]; !ok {
+		t.Error("no finding of nuclei's own run")
+	}
+	key, ok := rules["stripe-access-token"]
+	if !ok || key.Host != "testtarget" || !reflect.DeepEqual(key.Locations, []finding.Location{{URL: "https://testtarget/static/app.js"}}) {
+		t.Errorf("stripe-access-token = %+v, want the planted key at https://testtarget/static/app.js", key)
+	}
+	xss, ok := rules["reflected-xss"]
+	if !ok || xss.Host != "testtarget" || len(xss.Locations) != 1 || !strings.HasPrefix(xss.Locations[0].URL, "https://testtarget/search?q=test") {
+		t.Errorf("reflected-xss = %+v, want the search page's reflected parameter", xss)
+	}
+	// The key the check found stays out of the findings. The recorded key
+	// is replaced in the fixture by a value that is no key, so the repo
+	// holds none.
+	planted := fixtureKey(t)
+	out, err := json.Marshal(found)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), planted) {
+		t.Errorf("the findings carry the key itself: %s", out)
+	}
+	// A cut-off line in one step's results is an error, and the other
+	// results all stand.
+	cut, err := nuclei.New().Findings(t.Context(), j, attackWork(t, keys, dast[:len(dast)/2]))
+	if err == nil || len(cut) != len(found)-1 {
+		t.Errorf("Findings with a cut-off fuzzing result = %d findings, %v, want the other %d and an error", len(cut), err, len(found)-1)
+	}
+}
+
+// fixtureKey returns the key the recorded key check extracted, without the
+// quote its template's pattern ends at.
+func fixtureKey(t *testing.T) string {
+	t.Helper()
+	var r struct {
+		Extracted []string `json:"extracted-results"`
+	}
+	if err := json.Unmarshal([]byte(fixture(t, "testtarget_attack_keys.jsonl")), &r); err != nil || len(r.Extracted) != 1 {
+		t.Fatalf("the key check's fixture extracted %q, %v, want one key", r.Extracted, err)
+	}
+	return strings.Trim(r.Extracted[0], "'")
+}
+
+// The session filter runs on the results as nuclei writes them: when the
+// recorded key check's key is the session cookie's value, as a page that
+// echoes the cookie would make it, the key's result is dropped. It still is
+// when the result lacks its template field, from the template's path, so a
+// nuclei that stops writing one field does not let the session through.
+func TestFindingsDropTheRecordedKeyWhenItIsTheSession(t *testing.T) {
+	j := testJob(job.Attack, "https://testtarget/")
+	j.Headers = job.Headers{{Name: "Cookie", Value: "outrider_session=" + fixtureKey(t)}}
+	keys := fixture(t, "testtarget_attack_keys.jsonl")
+	for name, results := range map[string]string{
+		"as recorded":        keys,
+		"without a template": strings.Replace(keys, `"template":"http/exposures/tokens/stripe/stripe-access-token.yaml",`, "", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if results == keys && name != "as recorded" {
+				t.Fatal("the fixture names no template to take out")
+			}
+			found, err := nuclei.New().Findings(t.Context(), j, attackWork(t, results, ""))
+			if err != nil {
+				t.Fatalf("Findings: %v", err)
+			}
+			rules := byRule(found)
+			if _, ok := rules["stripe-access-token"]; ok {
+				t.Error("the key check reported the session as a leaked key")
+			}
+			if _, ok := rules["git-config"]; !ok {
+				t.Error("the other results went with it")
+			}
+		})
+	}
+}
+
+// A page that echoes the session hands it to the key templates, and a session
+// such as a bearer token or a cookie can look like a key. In a session job a
+// key template's result is the owner's own session, never a leak, when the
+// key it names holds one of the session's values or pieces, as it stands or
+// escaped as the runner redacts it, or lies inside one, and when it names no
+// key, since then nothing shows what it found. Any other key stands, and so
+// does another template's result, such as a cookie's missing flag, whatever
+// it names: the runner takes the session out of its text.
+func TestFindingsNeverReportTheSessionAsAKey(t *testing.T) {
+	const (
+		jwt    = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJvd25lciJ9.c2lnbmF0dXJlLXZhbHVl"
+		sid    = "owner-session-value-0000000001"
+		csrf   = "Y3NyZi10b2tlbi12YWx1ZQ=="
+		leaked = "a-leaked-key-of-the-site-000001"
+	)
+	session := job.Headers{
+		{Name: "Authorization", Value: "Bearer " + jwt},
+		{Name: "Cookie", Value: "theme=dark; sid=" + sid + "; csrf=" + csrf},
+	}
+	result := func(template string, extracted ...string) string {
+		id := strings.TrimSuffix(template[strings.LastIndex(template, "/")+1:], ".yaml")
+		fields := map[string]any{
+			"template": template, "template-id": id, "matched-at": "https://site.example/" + id,
+			"info": map[string]any{"name": id, "severity": "high"},
+		}
+		if len(extracted) > 0 {
+			fields["extracted-results"] = extracted
+		}
+		return resultLine(t, fields)
+	}
+	keys := result("http/exposures/tokens/generic/jwt-token.yaml", jwt) +
+		// The cookie's value, with the quote the template's pattern ends at.
+		result("http/exposures/tokens/stripe/stripe-access-token.yaml", sid+"'") +
+		// A piece of the cookie's value alone.
+		result("http/exposures/tokens/stripe/stripe-restricted-key.yaml", sid[:24]) +
+		// Another cookie's value as a link carries it, escaped.
+		result("http/exposures/tokens/generic/general-tokens.yaml", "csrf="+url.QueryEscape(csrf)) +
+		// A template that matches without naming what it matched.
+		result("http/exposures/tokens/slack/slack-webhook-token.yaml") +
+		result("http/exposures/tokens/stripe/stripe-secret-key.yaml", leaked+"'")
+	results := result("http/misconfiguration/cookies-without-httponly.yaml", "sid="+sid)
+	j := testJob(job.Attack, "https://site.example/")
+	j.Headers = session
+	for name, files := range map[string]map[string]string{
+		"from the key check":  {"keys.jsonl": keys, "results.jsonl": results},
+		"from nuclei's run":   {"results.jsonl": keys + results},
+		"from every step too": {"results.jsonl": results, "dast.jsonl": keys},
+	} {
+		t.Run(name, func(t *testing.T) {
+			work := t.TempDir()
+			for file, content := range files {
+				if err := os.WriteFile(filepath.Join(work, file), []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			found, err := nuclei.New().Findings(t.Context(), j, work)
+			if err != nil {
+				t.Fatalf("Findings: %v", err)
+			}
+			got := slices.Sorted(maps.Keys(byRule(found)))
+			if want := []string{"cookies-without-httponly", "stripe-secret-key"}; !slices.Equal(got, want) {
+				t.Errorf("rules %q, want %q", got, want)
+			}
+		})
+	}
+	// Without a session nothing a template names can be the owner's.
+	j.Headers = nil
+	found, err := nuclei.New().Findings(t.Context(), j, workWithResults(t, keys+results))
+	if err != nil || len(found) != 7 {
+		t.Errorf("Findings without a session = %d findings, %v, want all 7", len(found), err)
 	}
 }

@@ -87,8 +87,9 @@ services:
       net.unraid.docker.icon: https://raw.githubusercontent.com/0xntpower/Outrider/main/assets/outrider-512.png
 
   # nuclei, which runs the HTTP templates baked into its image against the
-  # URLs a scan names. The runner idles until the server drops a job into its
-  # job volume, and nuclei reaches the site only through egress.
+  # URLs a scan names, after katana's crawl at Attack. The runner idles until
+  # the server drops a job into its job volume, and nuclei reaches the site
+  # only through egress.
   outrider-nuclei:
     image: ghcr.io/0xntpower/outrider-nuclei:${OUTRIDER_VERSION:-latest}
     container_name: outrider-nuclei
@@ -109,9 +110,11 @@ services:
     security_opt:
       - "no-new-privileges:true"
     # Two contract runs through the test target peaked at 954 MiB and
-    # 1.16 GiB, nearly all of it the templates nuclei holds in memory.
-    # katana's crawl, Chromium included, runs before nuclei starts and
-    # peaked at 550 MiB.
+    # 1.16 GiB, nearly all of it the templates nuclei holds in memory, and
+    # an Attack job with the key check and the fuzzing at 1.15 GiB, in
+    # nuclei's own run. At Attack the steps run one after another: katana's
+    # crawl, Chromium included, peaked at 550 MiB, and the key check and the
+    # fuzzing stayed under 820 MiB.
     mem_limit: 2g
     memswap_limit: -1
     # Above the runner's 30 s grace for the tool plus its 2 min findings

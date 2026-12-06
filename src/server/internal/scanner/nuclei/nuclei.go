@@ -2,14 +2,17 @@
 // templates of the nuclei-templates release baked into its image against the
 // URLs a job names, and for katana, which crawls them first at Attack.
 //
-// An Attack job runs two steps: katana crawls every start URL in the
-// image's Chromium, on a fifth of the job's time, and keeps what it fetched in
-// the work directory, and nuclei then runs once over every start URL, to the
-// job's deadline. A Safe job runs nuclei alone. Every request goes through
-// egress, which also resolves the hosts' names, since the scan network
-// resolves none. Neither tool fetches templates or checks for updates.
-// nuclei's findings land in a JSONL file in the work directory as it finds
-// them, so a run that is stopped still leaves what it found.
+// A Safe job runs nuclei alone, once over every start URL, to the job's
+// deadline. An Attack job runs four steps, each on its share of the time
+// left: katana crawls every start URL in the image's Chromium and keeps the
+// requests it made and found in the work directory, nuclei's key templates
+// fetch the pages and scripts it found and look for leaked keys, nuclei runs
+// once over every start URL, and its DAST templates fuzz the parameters of
+// the URLs the crawl found. Every request goes through egress, which also
+// resolves the hosts' names, since the scan network resolves none. Neither
+// tool fetches templates or checks for updates. Each nuclei run's findings
+// land in a JSONL file of its own in the work directory as it finds them, so
+// a run that is stopped still leaves what it found.
 //
 // A Safe job leaves out the intrusive, dos and fuzz templates and every
 // out-of-band check. An Attack job runs the intrusive templates and the
@@ -64,9 +67,21 @@ const (
 	// versionWait bounds the wait for nuclei's output once its context has
 	// killed it.
 	versionWait = time.Second
-	// maxResultsSize bounds the results file. Its findings quote the
+	// maxResultsSize bounds each results file. Its findings quote the
 	// templates, and a larger file is an error, never a truncated read.
 	maxResultsSize = 64 << 20
+	// scanShare is the part of an Attack job's time left after the crawl and
+	// the key check that nuclei's own run may take. The fuzzing gets the
+	// rest.
+	scanShare = 0.75
+	// minKey is the shortest key, its edges trimmed, that sessionKey looks
+	// for inside the session's values. Every key format a key template
+	// matches is longer, and a shorter match is a word such as "Key:", which
+	// a value may hold by chance.
+	minKey = 8
+	// keyEdges are the characters a key template's pattern takes in around a
+	// key: the quote, space or separator it ends at.
+	keyEdges = " \t\r\n'\"`;|,"
 )
 
 // excludedTags are the template tags each level leaves out. Neither level
@@ -130,6 +145,22 @@ var digestAuthTemplates = []string{
 	"wildfly-default-login", // WildFly's management console, digest login as admin
 }
 
+// sessionlessTemplates are the templates whose requests nuclei's unsafe
+// client sends, whole or in part, without the -H headers: it writes them into
+// a raw request after its first Host line alone (raw.TryFillCustomHeaders).
+// Two send a request with no Host line, and one pipelines a second request
+// after the first one's body. In a session job those requests would reach
+// the site without the owner's session, so a session job leaves the three
+// out, as it does digestAuthTemplates. A job without a session runs them.
+// They send nothing to a host without a dot, which nuclei's URL parser reads
+// as a path, so the contract test's target never shows them: a run against
+// a dotted name of the test target did, and each was confirmed there alone.
+var sessionlessTemplates = []string{
+	"directory-listing-no-host-header", // GET / HTTP/1.0 with no Host line
+	"internal-ip-disclosure",           // GET / HTTP/1.0 with no Host line
+	"CVE-2022-22536",                   // a GET / pipelined after an 82 KB body
+}
+
 // severities maps nuclei's severities onto finding's. A template of unknown
 // severity, or none, is information.
 var severities = map[string]finding.Severity{
@@ -158,13 +189,16 @@ func New() Adapter {
 	return Adapter{}
 }
 
-// Steps returns j's steps: at Attack katana's crawl and then the nuclei run
-// Command prepares, to the job's deadline, and at Safe that run alone.
-// katana cannot crawl at Safe: its headless crawl clicks every
-// <input type="submit"> it finds, which submits the form around it, and its
-// standard engine sends a POST, PUT or PATCH for each htmx attribute that
-// names one and asks the proxy for http://burpsuite/ to see whether it is
-// Burp Suite, a refusal on every scan.
+// Steps returns j's steps. A Safe job runs the nuclei run Command prepares
+// alone, to the job's deadline. An Attack job crawls with katana on a fifth
+// of its time, checks the crawled pages for keys on a tenth of what is left,
+// runs Command's nuclei on scanShare of what is left then, and fuzzes the
+// crawled parameters to the deadline. katana cannot crawl at Safe: its
+// headless crawl clicks every <input type="submit"> it finds, which submits
+// the form around it, and its standard engine sends a POST, PUT or PATCH for
+// each htmx attribute that names one and asks the proxy for
+// http://burpsuite/ to see whether it is Burp Suite, a refusal on every scan.
+// The key check and the fuzzing read the crawl, so they run at Attack alone.
 func (a Adapter) Steps(j job.Job) ([]runner.Step, error) {
 	run := runner.Step{
 		Name:  tool,
@@ -175,10 +209,11 @@ func (a Adapter) Steps(j job.Job) ([]runner.Step, error) {
 		Progress: a.Progress,
 		ExitOK:   a.ExitOK,
 	}
-	if j.Level == job.Attack {
-		return []runner.Step{crawlStep(j), run}, nil
+	if j.Level != job.Attack {
+		return []runner.Step{run}, nil
 	}
-	return []runner.Step{run}, nil
+	run.Share = scanShare
+	return []runner.Step{crawlStep(j), keysStep(j), run, dastStep(j)}, nil
 }
 
 // Command writes the job's URLs to the work directory and returns the nuclei
@@ -191,21 +226,13 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 	}
 	leftOut := offScopeTemplates
 	if len(j.Headers) > 0 {
-		leftOut = slices.Concat(offScopeTemplates, plainHTTPTemplates, digestAuthTemplates)
-	}
-	proxyHost, proxyPort, err := j.ProxyAddress()
-	if err != nil {
-		return nil, err
-	}
-	if err := checkRate(j.Rate); err != nil {
-		return nil, err
+		leftOut = slices.Concat(offScopeTemplates, plainHTTPTemplates, digestAuthTemplates, sessionlessTemplates)
 	}
 	list, err := writeTargets(work, j.URLs)
 	if err != nil {
 		return nil, err
 	}
-	args := []string{
-		"-l", list,
+	extra := []string{
 		// The baked-in templates alone, and of those the HTTP ones. nuclei
 		// 3.11.1's headless engine looks up each page's host itself and
 		// denies the page when the lookup fails (protocolstate's
@@ -217,6 +244,30 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 		"-pt", "http",
 		"-etags", tags,
 		"-eid", strings.Join(leftOut, ","),
+		// Statistics as JSON for Progress.
+		"-sj",
+		"-si", statsInterval,
+	}
+	if j.Level == job.Safe {
+		extra = append(extra, "-ni")
+	}
+	return scanCommand(j, work, list, resultsFile, extra...)
+}
+
+// scanCommand returns the nuclei run over the URLs listed in list, through
+// the job's proxy at the job's rate, with the job's session on every
+// request, that writes each finding to out in work as a line of JSON. extra
+// are the run's own flags, the templates it runs among them.
+func scanCommand(j job.Job, work, list, out string, extra ...string) (*exec.Cmd, error) {
+	proxyHost, proxyPort, err := j.ProxyAddress()
+	if err != nil {
+		return nil, err
+	}
+	if err := checkRate(j.Rate); err != nil {
+		return nil, err
+	}
+	args := slices.Concat([]string{
+		"-l", list,
 		// Every request goes through egress, interactsh's included.
 		"-p", "http://" + net.JoinHostPort(proxyHost, proxyPort),
 		"-pi",
@@ -232,21 +283,15 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 		// Each finding as a line of JSON, without the requests and responses
 		// that carry the session.
 		"-j",
-		"-o", filepath.Join(work, resultsFile),
+		"-o", filepath.Join(work, out),
 		"-or",
-		// Statistics as JSON for Progress, no update check, which would also
-		// fetch templates, and no colour.
-		"-sj",
-		"-si", statsInterval,
+		// No update check, which would also fetch templates, and no colour.
 		"-duc",
 		"-nc",
-	}
-	if j.Level == job.Safe {
-		args = append(args, "-ni")
-	}
+	}, extra, sessionArgs(j.Headers))
 	// The arguments are this adapter's own flags and the job's values,
 	// checked above, each an argument of its own with no shell between.
-	cmd := exec.Command(tool, append(args, sessionArgs(j.Headers)...)...) //nolint:gosec,noctx // gosec G204: see above. noctx: the runner owns the process and stops it itself, ctx bounds only this preparation
+	cmd := exec.Command(tool, args...) //nolint:gosec,noctx // gosec G204: see above. noctx: the runner owns the process and stops it itself, ctx bounds only this preparation
 	cmd.Dir = work
 	// nuclei prints each finding, curl command included, as well as writing
 	// it to the results. Its -rd stops at ', ", & or a line break, and its
@@ -276,29 +321,34 @@ func writeTargets(work string, urls []string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	list := filepath.Join(work, targetsFile)
-	if err := os.WriteFile(list, []byte(targets), 0o600); err != nil {
-		return "", fmt.Errorf("write the targets: %w", err)
+	return writeList(work, targetsFile, targets)
+}
+
+// writeList writes lines, one URL a line, to name in work and returns the
+// file's path.
+func writeList(work, name string, lines []string) (string, error) {
+	list := filepath.Join(work, name)
+	if err := os.WriteFile(list, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		return "", fmt.Errorf("write %s: %w", name, err)
 	}
 	return list, nil
 }
 
-// targetLines returns the job's URLs as nuclei's -l reads them, one per line.
+// targetLines returns the job's URLs as nuclei's -l reads them, a line each.
 // Each must pass job.ParseStartURL.
-func targetLines(urls []string) (string, error) {
+func targetLines(urls []string) ([]string, error) {
 	if len(urls) == 0 {
-		return "", errors.New("the job names no URL")
+		return nil, errors.New("the job names no URL")
 	}
-	var b strings.Builder
+	lines := make([]string, 0, len(urls))
 	for _, raw := range urls {
 		u, err := job.ParseStartURL(raw)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		b.WriteString(u.String())
-		b.WriteByte('\n')
+		lines = append(lines, u.String())
 	}
-	return b.String(), nil
+	return lines, nil
 }
 
 // sessionArgs returns one -H per session header, and a -rd that has nuclei
@@ -351,12 +401,18 @@ func (Adapter) ExitOK(code int) bool {
 
 // result is the part of one line of nuclei's JSONL output that a finding
 // takes. The request, the response and the curl command, which carry the
-// session, are never read.
+// session, are never read. Template, the template's path under templatesDir,
+// TemplatePath, its whole path, and Extracted, what its extractors took from
+// the response, serve sessionKey alone and never reach a finding, so a key a
+// template found stays out of the database.
 type result struct {
-	TemplateID  string `json:"template-id"`
-	Info        info   `json:"info"`
-	MatcherName string `json:"matcher-name"`
-	MatchedAt   string `json:"matched-at"`
+	Template     string   `json:"template"`
+	TemplatePath string   `json:"template-path"`
+	TemplateID   string   `json:"template-id"`
+	Info         info     `json:"info"`
+	MatcherName  string   `json:"matcher-name"`
+	MatchedAt    string   `json:"matched-at"`
+	Extracted    []string `json:"extracted-results"`
 }
 
 // info is the template's own description of what it finds.
@@ -373,25 +429,43 @@ type classification struct {
 	CWEID []string `json:"cwe-id"`
 }
 
-// Findings reads the findings nuclei left in work, one per line of its
-// results. A missing file is a run that found nothing. It returns the findings
-// of every line it read, with an error for each malformed line, and for a file
-// that ends early, as a run that was killed may leave it.
-func (Adapter) Findings(_ context.Context, _ job.Job, work string) ([]finding.Finding, error) {
-	f, err := os.Open(filepath.Join(work, resultsFile))
+// Findings reads the findings each of the job's nuclei runs left in work, a
+// file each: nuclei's own run, and at Attack the key check and the fuzzing.
+// It leaves out a key template's result that may be the job's own session
+// (sessionKey). A missing file is a run that found nothing or never ran. It
+// returns the findings of every line it read, with an error for each
+// malformed line, and for a file that ends early, as a run that was killed
+// may leave it.
+func (Adapter) Findings(_ context.Context, j job.Job, work string) ([]finding.Finding, error) {
+	redact := runner.Redactor(j.Headers)
+	files := []string{resultsFile, keysFile, dastFile}
+	var found []finding.Finding
+	errs := make([]error, 0, len(files))
+	for _, name := range files {
+		results, err := readResults(work, name, func(r result) bool { return !r.sessionKey(j.Headers, redact) })
+		found = append(found, results...)
+		errs = append(errs, err)
+	}
+	return found, errors.Join(errs...)
+}
+
+// readResults reads the findings of the results file name in work whose
+// result keep takes, as Findings describes.
+func readResults(work, name string, keep func(result) bool) ([]finding.Finding, error) {
+	f, err := os.Open(filepath.Join(work, name))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("open the results: %w", err)
+		return nil, fmt.Errorf("open %s: %w", name, err)
 	}
 	defer f.Close()
 	stat, err := f.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("stat the results: %w", err)
+		return nil, fmt.Errorf("stat %s: %w", name, err)
 	}
 	if stat.Size() > maxResultsSize {
-		return nil, fmt.Errorf("%s is larger than %d bytes", resultsFile, maxResultsSize)
+		return nil, fmt.Errorf("%s is larger than %d bytes", name, maxResultsSize)
 	}
 	var (
 		found []finding.Finding
@@ -405,17 +479,52 @@ func (Adapter) Findings(_ context.Context, _ job.Job, work string) ([]finding.Fi
 			break
 		}
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%s ends early: %w", resultsFile, err))
+			errs = append(errs, fmt.Errorf("%s ends early: %w", name, err))
 			break
+		}
+		if !keep(r) {
+			continue
 		}
 		fd, err := r.finding()
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%s, result %d: %w", resultsFile, line, err))
+			errs = append(errs, fmt.Errorf("%s, result %d: %w", name, line, err))
 			continue
 		}
 		found = append(found, fd)
 	}
 	return found, errors.Join(errs...)
+}
+
+// sessionKey reports whether r, in a job with the session h, is a key
+// template's result that may be the owner's own session, which a page that
+// echoes it hands the template and a bearer token or a cookie's value can
+// look like: one whose key holds a value or piece of the session, in a form
+// redact replaces, or lies inside one of its values, or one that names no
+// key, since then nothing shows what it matched. Another template's result
+// stands, whatever it names, and the runner takes the session out of its
+// text. A key template is known by either of the two paths nuclei writes, so
+// a release that stops writing one still has its keys checked.
+func (r result) sessionKey(h job.Headers, redact *strings.Replacer) bool {
+	keyTemplate := strings.HasPrefix(r.Template, keyTemplates+"/") ||
+		strings.HasPrefix(r.TemplatePath, templatesDir+"/"+keyTemplates+"/")
+	if len(h) == 0 || !keyTemplate {
+		return false
+	}
+	if len(r.Extracted) == 0 {
+		return true
+	}
+	for _, key := range r.Extracted {
+		if redact.Replace(key) != key {
+			return true
+		}
+		core := strings.Trim(key, keyEdges)
+		for _, hd := range h {
+			if len(core) >= minKey && strings.Contains(hd.Value, core) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // finding returns r as a finding on the host of the URL it matched at.
