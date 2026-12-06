@@ -44,24 +44,39 @@ const (
 
 // Proxy is the scanners' only way out. It is an HTTP forward proxy that
 // admits a CONNECT tunnel, or a plain HTTP request in absolute form, only to
-// a host and port in the current scan's scope, and only when every address
-// the host resolves to is public or inside TestAllow. It reads the scope file
-// on every request, so no scope file refuses everything.
+// a host and port in the current scan's scope. It reads the scope file on
+// every request, so no scope file refuses everything. It runs in one of two
+// modes.
 //
-// It resolves a host once per connection and dials the addresses it checked,
-// so a second DNS answer cannot swap in a private address, and it never
-// resolves a host out of scope. It never follows a redirect: a client that
-// follows one sends a new request, which is checked afresh. An origin-form
-// GET /healthz answers 200, for the image's health check.
+// In direct mode, with SOCKS unset, it admits a host only when every address
+// the host resolves to is public or inside TestAllow. It resolves a host once
+// per connection and dials the addresses it checked, so a second DNS answer
+// cannot swap in a private address, and it never resolves a host out of
+// scope.
+//
+// In Tor mode, with SOCKS set, it never resolves a name and dials nothing but
+// SOCKS, Tor's SOCKS5 port. It asks Tor for each host by name, so the exit
+// resolves it, with the scope's Isolation as the user name and the client's
+// address as the password, which gives each scan and each scanner circuits
+// of their own. It refuses everything under a scope without Isolation,
+// judges an address only when the host is an IP literal, sends plain HTTP
+// through one transport per scan and client, and answers a refusal or a
+// failure with its status alone.
+//
+// It never follows a redirect: a client that follows one sends a new
+// request, which is checked afresh. An origin-form GET /healthz answers 200,
+// for the image's health check.
 //
 // Every decision is a JSON log line. Each refused host, port and reason also
 // goes once per scan into that scan's refusal log in LogDir, at most
 // maxRefusals of them, and the logs of other scans are removed when the scope
 // names a new scan. A CONNECT tunnel belongs to the scan whose scope admitted
-// it, and closes once egress reads a scope that names another scan or none.
+// it, and closes once egress reads a scope that names another scan or none,
+// as do the pooled connections of Tor mode's plain HTTP.
 //
 // Set the exported fields before the first request and leave them alone
-// after: Resolver, Dial and Logger are required. A Proxy is safe for
+// after: Logger is required, Resolver and Dial in direct mode, and SOCKSDial
+// in Tor mode, which never calls Resolver or Dial. A Proxy is safe for
 // concurrent use and must not be copied after first use.
 type Proxy struct {
 	// ScopePath is the scope file the server writes.
@@ -78,6 +93,10 @@ type Proxy struct {
 	TestAllow netip.Prefix
 	// Logger receives every decision.
 	Logger *slog.Logger
+	// SOCKS is Tor's SOCKS5 port. Set, it puts the proxy in Tor mode.
+	SOCKS netip.AddrPort
+	// SOCKSDial connects to SOCKS, (&net.Dialer{}).DialContext in production.
+	SOCKSDial DialFunc
 
 	transportOnce sync.Once
 	transport     *http.Transport
@@ -90,6 +109,8 @@ type Proxy struct {
 	scanID  int64
 	logged  map[refusalKey]struct{}
 	tunnels map[*tunnel]struct{}
+	// torTransports carry Tor mode's plain HTTP, one per scan and client.
+	torTransports map[torClient]*http.Transport
 	// closed is set by CloseTunnels, and refuses every tunnel after it.
 	closed bool
 }
@@ -139,12 +160,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && r.URL.Path == "/healthz":
 		w.WriteHeader(http.StatusOK)
 	default:
-		http.Error(w, "egress serves CONNECT host:port and plain HTTP requests in absolute form", http.StatusBadRequest)
+		p.answer(w, "egress serves CONNECT host:port and plain HTTP requests in absolute form", http.StatusBadRequest)
 	}
 }
 
-// serveConnect checks a CONNECT, dials the vetted upstream and tunnels the
-// client's connection to it.
+// serveConnect checks a CONNECT, connects upstream and tunnels the client's
+// connection to it.
 func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	d, err := connectDestination(r)
@@ -156,7 +177,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	upstream, err := p.dialVetted(ctx, d.host, d.port)
+	upstream, err := p.dialUpstream(ctx, s, r, d)
 	if err != nil {
 		p.failed(ctx, w, s, d, err)
 		return
@@ -167,8 +188,9 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 }
 
 // serveForward checks a plain HTTP request in absolute form and forwards it
-// through the transport, whose dial vets the host's addresses. The scope is
-// checked here on every request, since a pooled connection skips the dial.
+// through a transport, whose dial vets the host's addresses or goes through
+// Tor. The scope is checked here on every request, since a pooled connection
+// skips the dial.
 func (p *Proxy) serveForward(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	d, err := forwardDestination(r)
@@ -180,10 +202,15 @@ func (p *Proxy) serveForward(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	transport, err := p.roundTripper(s, r)
+	if err != nil {
+		p.failed(ctx, w, s, d, err)
+		return
+	}
 	ctx, cancel := context.WithTimeout(ctx, forwardTimeout)
 	defer cancel()
 	// A Transport never follows a redirect, only a Client does.
-	resp, err := p.forwarder().RoundTrip(outbound(ctx, r))
+	resp, err := transport.RoundTrip(outbound(ctx, r))
 	if err != nil {
 		p.failed(ctx, w, s, d, err)
 		return
@@ -253,7 +280,7 @@ func (p *Proxy) admit(ctx context.Context, w http.ResponseWriter, d destination)
 	if err != nil {
 		p.Logger.ErrorContext(ctx, "cannot read the scope, refusing", "method", d.method, "host", d.host,
 			"port", d.port, "error", err)
-		http.Error(w, "egress cannot read the scan's scope", http.StatusServiceUnavailable)
+		p.answer(w, "egress cannot read the scan's scope", http.StatusServiceUnavailable)
 		return Scope{}, false
 	}
 	if !found {
@@ -262,11 +289,43 @@ func (p *Proxy) admit(ctx context.Context, w http.ResponseWriter, d destination)
 		return Scope{}, false
 	}
 	p.noteScan(ctx, s.ScanID)
-	if ok, reason := s.Admits(d.host, d.port, d.plainHTTP); !ok {
+	if ok, reason := p.admits(s, d); !ok {
 		p.refuse(ctx, w, &s, d, reason, nil)
 		return Scope{}, false
 	}
 	return s, true
+}
+
+// admits reports whether s admits d in the proxy's mode, and when it does
+// not, the Reason constant that says why.
+func (p *Proxy) admits(s Scope, d destination) (bool, string) {
+	if p.torMode() {
+		return p.admitsThroughTor(s, d)
+	}
+	return s.Admits(d.host, d.port, d.plainHTTP)
+}
+
+// dialUpstream connects to d for r under s: through Tor in Tor mode, else to
+// d's vetted addresses.
+func (p *Proxy) dialUpstream(ctx context.Context, s Scope, r *http.Request, d destination) (net.Conn, error) {
+	if !p.torMode() {
+		return p.dialVetted(ctx, d.host, d.port)
+	}
+	auth, err := torAuth(s, r)
+	if err != nil {
+		return nil, err
+	}
+	return p.dialThroughTor(ctx, auth, d.String())
+}
+
+// roundTripper is the transport r's plain HTTP goes upstream through under s:
+// in Tor mode the one of its scan and client, else the one every request
+// shares.
+func (p *Proxy) roundTripper(s Scope, r *http.Request) (http.RoundTripper, error) {
+	if p.torMode() {
+		return p.torTransport(s, r)
+	}
+	return p.forwarder(), nil
 }
 
 // failed answers a request whose connection upstream failed: with a 403 for
@@ -284,7 +343,7 @@ func (p *Proxy) failed(ctx context.Context, w http.ResponseWriter, s Scope, d de
 	if errors.Is(err, errUnreachable) && ctx.Err() == nil && slices.Contains(s.Targets, d.String()) {
 		p.record(ctx, s.ScanID, d, ReasonUnreachable)
 	}
-	http.Error(w, "egress could not reach "+d.String(), http.StatusBadGateway)
+	p.answer(w, "egress could not reach "+d.String(), http.StatusBadGateway)
 }
 
 // refuse logs the refusal of d, records it in the scan's refusal log when a
@@ -300,25 +359,27 @@ func (p *Proxy) refuse(ctx context.Context, w http.ResponseWriter, s *Scope, d d
 		args = append(args, "error", cause)
 	}
 	p.Logger.InfoContext(ctx, "connection refused", args...)
-	http.Error(w, "egress refused "+d.String()+": "+reason, http.StatusForbidden)
+	p.answer(w, "egress refused "+d.String()+": "+reason, http.StatusForbidden)
 }
 
 func (p *Proxy) badRequest(ctx context.Context, w http.ResponseWriter, r *http.Request, err error) {
 	p.Logger.InfoContext(ctx, "malformed proxy request", "method", r.Method, "error", err)
-	http.Error(w, err.Error(), http.StatusBadRequest)
+	p.answer(w, err.Error(), http.StatusBadRequest)
 }
 
 // noteScan starts a fresh set of logged refusals when the scope names a scan
-// other than the last one seen, closes the tunnels of every other scan, and
-// removes their refusal logs.
+// other than the last one seen, closes the tunnels and drops the Tor
+// transports of every other scan, and removes their refusal logs.
 func (p *Proxy) noteScan(ctx context.Context, scanID int64) {
 	p.mu.Lock()
 	changed := p.logged == nil || p.scanID != scanID
 	var stale []*tunnel
+	var staleTransports []*http.Transport
 	if changed {
 		p.scanID = scanID
 		p.logged = make(map[refusalKey]struct{})
 		stale = p.otherTunnels(scanID)
+		staleTransports = p.dropTransports(scanID)
 	}
 	p.mu.Unlock()
 	if !changed {
@@ -326,21 +387,24 @@ func (p *Proxy) noteScan(ctx context.Context, scanID int64) {
 	}
 	p.Logger.InfoContext(ctx, "scope names a new scan", "scan_id", scanID)
 	p.closeStale(ctx, stale)
+	closeTransports(staleTransports)
 	if err := PruneRefusals(p.LogDir, scanID); err != nil {
 		// What is left goes when the next scan starts.
 		p.Logger.WarnContext(ctx, "cannot remove the refusal logs of other scans", "scan_id", scanID, "error", err)
 	}
 }
 
-// noScan forgets the last scan seen and closes every tunnel, since no scope
-// file means no scan is running. Scan ids start at 1, so no tunnel's scan is
-// the 0 it leaves.
+// noScan forgets the last scan seen, closes every tunnel and drops every Tor
+// transport, since no scope file means no scan is running. Scan ids start at
+// 1, so no tunnel's or transport's scan is the 0 it leaves.
 func (p *Proxy) noScan(ctx context.Context) {
 	p.mu.Lock()
 	p.scanID, p.logged = 0, nil
 	stale := p.otherTunnels(0)
+	staleTransports := p.dropTransports(0)
 	p.mu.Unlock()
 	p.closeStale(ctx, stale)
+	closeTransports(staleTransports)
 }
 
 // record appends the refusal of d to the scan's refusal log, unless the log
@@ -453,22 +517,28 @@ func (p *Proxy) admitsAddr(a netip.Addr) bool {
 	return IsPublic(a) || p.TestAllow.Contains(a.Unmap().WithZone(""))
 }
 
-// forwarder is the transport plain HTTP requests go upstream through. It has
-// no proxy of its own, and it pools connections, which serveForward makes safe
-// by checking the scope on every request.
+// forwarder is the transport direct mode's plain HTTP requests go upstream
+// through.
 func (p *Proxy) forwarder() *http.Transport {
 	p.transportOnce.Do(func() {
-		p.transport = &http.Transport{
-			DialContext: p.dialForward,
-			// The client's Accept-Encoding and the upstream's encoding pass
-			// through untouched.
-			DisableCompression:  true,
-			MaxIdleConns:        64,
-			MaxIdleConnsPerHost: 8,
-			IdleConnTimeout:     90 * time.Second,
-		}
+		p.transport = newForwardTransport(p.dialForward)
 	})
 	return p.transport
+}
+
+// newForwardTransport is a transport for plain HTTP that connects with dial.
+// It has no proxy of its own, and it pools connections, which serveForward
+// makes safe by checking the scope on every request.
+func newForwardTransport(dial DialFunc) *http.Transport {
+	return &http.Transport{
+		DialContext: dial,
+		// The client's Accept-Encoding and the upstream's encoding pass
+		// through untouched.
+		DisableCompression:  true,
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     90 * time.Second,
+	}
 }
 
 // dialForward is the transport's dial. The transport asks for the host and

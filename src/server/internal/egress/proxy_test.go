@@ -47,12 +47,14 @@ func (l *lockedBuffer) String() string {
 type seenRequest struct {
 	host   string
 	path   string
+	uri    string
 	header http.Header
 }
 
 // fixture runs a proxy on a real loopback server. Its resolver answers from
 // answers, and its dialer records the address it was asked for and connects
-// every dial to the upstream test server instead.
+// every dial to target instead, the upstream test server unless dialTo names
+// another.
 type fixture struct {
 	t         *testing.T
 	scopePath string
@@ -64,6 +66,7 @@ type fixture struct {
 
 	mu      sync.Mutex
 	answers map[string][]netip.Addr
+	target  string
 	lookups []string
 	dials   []string
 	seen    []seenRequest
@@ -86,6 +89,7 @@ func newFixture(t *testing.T, opts ...func(*egress.Proxy)) *fixture {
 	}
 	f.upstream = httptest.NewServer(http.HandlerFunc(f.serveUpstream))
 	t.Cleanup(f.upstream.Close)
+	f.target = f.upstream.Listener.Addr().String()
 	f.proxy = &egress.Proxy{
 		ScopePath: f.scopePath,
 		LogDir:    f.logDir,
@@ -105,7 +109,7 @@ func newFixture(t *testing.T, opts ...func(*egress.Proxy)) *fixture {
 
 func (f *fixture) serveUpstream(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
-	f.seen = append(f.seen, seenRequest{host: r.Host, path: r.URL.Path, header: r.Header.Clone()})
+	f.seen = append(f.seen, seenRequest{host: r.Host, path: r.URL.Path, uri: r.RequestURI, header: r.Header.Clone()})
 	f.mu.Unlock()
 	if r.URL.Path == "/redirect" {
 		http.Redirect(w, r, "http://10.0.0.1/", http.StatusFound)
@@ -128,8 +132,16 @@ func (f *fixture) LookupNetIP(_ context.Context, _, host string) ([]netip.Addr, 
 func (f *fixture) dial(ctx context.Context, network, address string) (net.Conn, error) {
 	f.mu.Lock()
 	f.dials = append(f.dials, address)
+	target := f.target
 	f.mu.Unlock()
-	return (&net.Dialer{}).DialContext(ctx, network, f.upstream.Listener.Addr().String())
+	return (&net.Dialer{}).DialContext(ctx, network, target)
+}
+
+// dialTo connects every later dial to target.
+func (f *fixture) dialTo(target string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.target = target
 }
 
 func (f *fixture) scope(s egress.Scope) {
@@ -678,5 +690,178 @@ func TestRefusalLogStopsAtTheServersCeiling(t *testing.T) {
 	}
 	if got := len(f.refusals(7)); got != 10000 {
 		t.Fatalf("refusal log holds %d records, want 10000", got)
+	}
+}
+
+// modes are the proxy's two modes. Each makes a fixture that reaches
+// site.example at the fixture's upstream server, and returns a way to point
+// it at another address instead.
+var modes = []struct {
+	name string
+	new  func(t *testing.T) (f *fixture, upstreamTo func(address string))
+}{
+	{"direct", func(t *testing.T) (*fixture, func(string)) {
+		f := newFixture(t)
+		f.answer("site.example", "93.184.216.34")
+		return f, f.dialTo
+	}},
+	{"tor", func(t *testing.T) (*fixture, func(string)) {
+		f, fake := newTorFixture(t)
+		return f, fake.forwardTo
+	}},
+}
+
+// raw sends request to the proxy as it is written and returns the answer.
+func (f *fixture) raw(request string) (int, string) {
+	f.t.Helper()
+	conn, err := (&net.Dialer{}).DialContext(f.t.Context(), "tcp", f.proxyAddr)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		f.t.Fatal(err)
+	}
+	if _, err := io.WriteString(conn, request); err != nil {
+		f.t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return resp.StatusCode, string(body)
+}
+
+// T4: what the site receives of a plain HTTP request is what the client sent,
+// less what belongs to the client's hop to egress, in either mode.
+func TestForwardedRequestIsTheClients(t *testing.T) {
+	const sent = "GET http://site.example/x?q=1 HTTP/1.1\r\n" +
+		"Host: site.example\r\n" +
+		"Accept: text/html\r\n" +
+		"Accept-Language: en-US\r\n" +
+		"Cookie: a=b\r\n" +
+		"X-Keep: kept\r\n" +
+		"X-Keep: twice\r\n" +
+		"Proxy-Authorization: Basic c2Vjcg==\r\n" +
+		"Proxy-Connection: keep-alive\r\n" +
+		"Connection: X-Hop, close\r\n" +
+		"X-Hop: dropped\r\n" +
+		"Keep-Alive: timeout=5\r\n" +
+		"Te: trailers\r\n" +
+		"\r\n"
+	want := seenRequest{host: "site.example", path: "/x", uri: "/x?q=1", header: http.Header{
+		"Accept":          {"text/html"},
+		"Accept-Language": {"en-US"},
+		"Cookie":          {"a=b"},
+		"X-Keep":          {"kept", "twice"},
+	}}
+	for _, m := range modes {
+		t.Run(m.name, func(t *testing.T) {
+			f, _ := m.new(t)
+			f.scope(torScope)
+
+			code, body := f.raw(sent)
+			wantStatus(t, code, http.StatusOK)
+			if body != "hello" {
+				t.Fatalf("body = %q, want hello", body)
+			}
+			if _, _, seen := f.recorded(); len(seen) != 1 || !reflect.DeepEqual(seen[0], want) {
+				t.Fatalf("upstream saw %+v, want %+v", seen, want)
+			}
+		})
+	}
+}
+
+// rawUpstream accepts one connection on loopback, reads n bytes from it,
+// delivers what it read on got, answers reply and closes. It returns its
+// address.
+func rawUpstream(t *testing.T, n int, reply string, got chan<- string) string {
+	t.Helper()
+	ln := listenLoopback(t)
+	var served sync.WaitGroup
+	t.Cleanup(func() {
+		ln.Close()
+		served.Wait()
+	})
+	served.Go(func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			// The test ended first.
+			return
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			got <- err.Error()
+			return
+		}
+		b := make([]byte, n)
+		k, err := io.ReadFull(conn, b)
+		got <- string(b[:k])
+		if err == nil {
+			io.WriteString(conn, reply)
+		}
+	})
+	return ln.Addr().String()
+}
+
+func listenLoopback(t *testing.T) net.Listener {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ln
+}
+
+// T4: a tunnel carries the client's bytes to the site and the site's back
+// unchanged, in either mode, those the client sent with its CONNECT too.
+func TestTunnelCarriesTheClientsBytes(t *testing.T) {
+	const (
+		first = "\x16\x03\x01\x00\x05hel"
+		rest  = "lo\r\n\r\n\x00\xffend"
+		reply = "\x16\x03\x03\x00\x02ok\x00\xff\r\n"
+	)
+	for _, m := range modes {
+		t.Run(m.name, func(t *testing.T) {
+			f, upstreamTo := m.new(t)
+			f.scope(torScope)
+			got := make(chan string, 1)
+			upstreamTo(rawUpstream(t, len(first)+len(rest), reply, got))
+
+			conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", f.proxyAddr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			fmt.Fprintf(conn, "CONNECT site.example:443 HTTP/1.1\r\nHost: site.example:443\r\n\r\n%s", first)
+			br := bufio.NewReader(conn)
+			resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+			if err != nil {
+				t.Fatalf("CONNECT: %v", err)
+			}
+			resp.Body.Close()
+			wantStatus(t, resp.StatusCode, http.StatusOK)
+			if _, err := io.WriteString(conn, rest); err != nil {
+				t.Fatal(err)
+			}
+			back, err := io.ReadAll(br)
+			if err != nil {
+				t.Fatalf("read the site's answer: %v", err)
+			}
+			if string(back) != reply {
+				t.Fatalf("the client got %q, want %q", back, reply)
+			}
+			if up := <-got; up != first+rest {
+				t.Fatalf("the site got %q, want %q", up, first+rest)
+			}
+		})
 	}
 }

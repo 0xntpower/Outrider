@@ -28,7 +28,7 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
-	want := config{listen: ":3128", scopeFile: "/scope/scope.json", logDir: "/log", logLevel: slog.LevelInfo}
+	want := config{mode: modeDirect, listen: ":3128", scopeFile: "/scope/scope.json", logDir: "/log", logLevel: slog.LevelInfo}
 	if cfg != want {
 		t.Fatalf("cfg = %+v, want %+v", cfg, want)
 	}
@@ -36,6 +36,7 @@ func TestLoadConfigDefaults(t *testing.T) {
 
 func TestLoadConfigReadsTheEnvironment(t *testing.T) {
 	cfg, err := loadConfig(env(map[string]string{
+		"OUTRIDER_EGRESS_MODE":            "direct",
 		"OUTRIDER_EGRESS_LISTEN":          "127.0.0.1:9128",
 		"OUTRIDER_SCOPE_FILE":             "/tmp/scope.json",
 		"OUTRIDER_EGRESS_LOG_DIR":         "/tmp/log",
@@ -46,6 +47,7 @@ func TestLoadConfigReadsTheEnvironment(t *testing.T) {
 		t.Fatalf("loadConfig: %v", err)
 	}
 	want := config{
+		mode:      modeDirect,
 		listen:    "127.0.0.1:9128",
 		scopeFile: "/tmp/scope.json",
 		logDir:    "/tmp/log",
@@ -86,6 +88,95 @@ func TestLoadConfigRefusesABadCIDR(t *testing.T) {
 		if _, err := loadConfig(env(map[string]string{"OUTRIDER_EGRESS_TEST_ALLOW_CIDR": cidr})); err == nil {
 			t.Fatalf("loadConfig accepted OUTRIDER_EGRESS_TEST_ALLOW_CIDR %q", cidr)
 		}
+	}
+}
+
+func TestLoadConfigTorMode(t *testing.T) {
+	cfg, err := loadConfig(env(map[string]string{
+		"OUTRIDER_EGRESS_MODE":      "tor",
+		"OUTRIDER_EGRESS_TOR_SOCKS": "10.234.0.2:9050",
+	}))
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	want := config{
+		mode:      modeTor,
+		torSOCKS:  netip.MustParseAddrPort("10.234.0.2:9050"),
+		listen:    ":3128",
+		scopeFile: "/scope/scope.json",
+		logDir:    "/log",
+		logLevel:  slog.LevelInfo,
+	}
+	if cfg != want {
+		t.Fatalf("cfg = %+v, want %+v", cfg, want)
+	}
+}
+
+// T2: Tor mode never starts without Tor's SOCKS port, since it has no other
+// way out to fall back on.
+func TestLoadConfigTorModeNeedsASOCKSAddress(t *testing.T) {
+	getenv := env(map[string]string{"OUTRIDER_EGRESS_MODE": "tor"})
+	_, err := loadConfig(getenv)
+	if err == nil || !strings.Contains(err.Error(), "OUTRIDER_EGRESS_TOR_SOCKS") {
+		t.Fatalf("loadConfig in Tor mode without a SOCKS address = %v, want an error naming OUTRIDER_EGRESS_TOR_SOCKS", err)
+	}
+	if code := runServer(t.Context(), getenv); code != 1 {
+		t.Fatalf("runServer exit = %d, want 1", code)
+	}
+}
+
+// Tor mode never resolves, so the SOCKS port must be an address already.
+func TestLoadConfigRefusesASOCKSHostName(t *testing.T) {
+	for _, socks := range []string{"outrider-tor:9050", "localhost:9050"} {
+		_, err := loadConfig(env(map[string]string{"OUTRIDER_EGRESS_MODE": "tor", "OUTRIDER_EGRESS_TOR_SOCKS": socks}))
+		if err == nil || !strings.Contains(err.Error(), "OUTRIDER_EGRESS_TOR_SOCKS") {
+			t.Fatalf("loadConfig with OUTRIDER_EGRESS_TOR_SOCKS %q = %v, want an error naming it", socks, err)
+		}
+	}
+}
+
+func TestLoadConfigRefusesABadSOCKSAddress(t *testing.T) {
+	for _, socks := range []string{"10.234.0.2", "10.234.0.2:0", "10.234.0.2:65536", ":9050", "[::1]"} {
+		if _, err := loadConfig(env(map[string]string{"OUTRIDER_EGRESS_MODE": "tor", "OUTRIDER_EGRESS_TOR_SOCKS": socks})); err == nil {
+			t.Fatalf("loadConfig accepted OUTRIDER_EGRESS_TOR_SOCKS %q", socks)
+		}
+	}
+}
+
+// A SOCKS address in direct mode means the install meant Tor mode and named
+// the wrong one, and direct mode would send the scan out from the install's
+// own address.
+func TestLoadConfigRefusesASOCKSAddressInDirectMode(t *testing.T) {
+	for _, mode := range []string{"", "direct"} {
+		_, err := loadConfig(env(map[string]string{"OUTRIDER_EGRESS_MODE": mode, "OUTRIDER_EGRESS_TOR_SOCKS": "10.234.0.2:9050"}))
+		if err == nil || !strings.Contains(err.Error(), "OUTRIDER_EGRESS_TOR_SOCKS") {
+			t.Fatalf("loadConfig in mode %q with a SOCKS address = %v, want an error naming OUTRIDER_EGRESS_TOR_SOCKS", mode, err)
+		}
+	}
+}
+
+func TestLoadConfigRefusesAnUnknownMode(t *testing.T) {
+	for _, mode := range []string{"onion", "Tor", "tor ", "socks"} {
+		_, err := loadConfig(env(map[string]string{"OUTRIDER_EGRESS_MODE": mode, "OUTRIDER_EGRESS_TOR_SOCKS": "10.234.0.2:9050"}))
+		if err == nil || !strings.Contains(err.Error(), "OUTRIDER_EGRESS_MODE") {
+			t.Fatalf("loadConfig with OUTRIDER_EGRESS_MODE %q = %v, want an error naming it", mode, err)
+		}
+	}
+}
+
+// E2: in Tor mode the proxy has no resolver and no dialer but Tor's SOCKS
+// port, so no path in it can leave any other way.
+func TestTorModeBuildsTheProxyWithoutADirectPath(t *testing.T) {
+	socks := netip.MustParseAddrPort("10.234.0.2:9050")
+	proxy := newProxy(config{mode: modeTor, torSOCKS: socks}, slog.New(slog.DiscardHandler))
+	if proxy.Resolver != nil || proxy.Dial != nil || proxy.SOCKS != socks || proxy.SOCKSDial == nil {
+		t.Fatalf("Tor mode's proxy has Resolver %v, Dial set %v, SOCKS %v and SOCKSDial set %v, want only SOCKS %v and SOCKSDial",
+			proxy.Resolver, proxy.Dial != nil, proxy.SOCKS, proxy.SOCKSDial != nil, socks)
+	}
+	direct := newProxy(config{mode: modeDirect}, slog.New(slog.DiscardHandler))
+	if direct.Resolver == nil || direct.Dial == nil || direct.SOCKS.IsValid() || direct.SOCKSDial != nil {
+		t.Fatalf("direct mode's proxy has Resolver %v, Dial set %v, SOCKS %v and SOCKSDial set %v, want a resolver and a dialer only",
+			direct.Resolver, direct.Dial != nil, direct.SOCKS, direct.SOCKSDial != nil)
 	}
 }
 

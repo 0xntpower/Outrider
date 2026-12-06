@@ -34,6 +34,7 @@ const (
 	ReasonPrivate     = "not a public address"
 	ReasonResolve     = "cannot resolve"
 	ReasonUnreachable = "unreachable"
+	ReasonNoIsolation = "tor scope without an isolation nonce"
 )
 
 // OOBDomains are the out-of-band interaction servers nuclei uses: the
@@ -77,6 +78,9 @@ type Scope struct {
 	// unreachable: nothing serving another admitted port cuts the site's
 	// coverage.
 	Targets []string `json:"targets"`
+	// Isolation is a Tor scope's random nonce, which the Tor egress sends as
+	// the SOCKS user name. A direct scope leaves it empty.
+	Isolation string `json:"isolation,omitempty"`
 }
 
 // Admits reports whether egress may connect to host on port for this scope,
