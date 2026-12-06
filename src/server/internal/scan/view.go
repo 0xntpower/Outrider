@@ -4,8 +4,11 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"net/netip"
 	"slices"
 	"time"
+
+	"golang.org/x/net/publicsuffix"
 
 	"outrider/internal/egress"
 	"outrider/internal/finding"
@@ -13,15 +16,26 @@ import (
 )
 
 // View is a scan as its page shows it: the scan with its runs, and the
-// destinations egress refused or could not reach during it. Egress refuses
-// every host the owner did not name, a redirect's target among them, so any
-// refusal means the scanners missed part of what the site serves, as does a
-// host it could not reach, and CoverageWarning says so.
-// Refusals are ordered by host, port and reason, and empty, never nil, when
+// destinations egress refused or could not reach during it, split by whether
+// they cut the scan's coverage.
+//
+// Refusals are the ones about the site itself: every reason but out of scope
+// (a port, plain HTTP in a session scan, an address that is not public, a
+// start URL that could not be reached), and an out-of-scope host on the
+// registrable domain of one of the scan's hosts, as a redirect from
+// example.com to www.example.com gives. Each means the scanners missed part
+// of what the site serves, and CoverageWarning says so.
+//
+// ThirdParty are the out-of-scope hosts of other sites, the fonts, analytics
+// and CDN files a page asks for. They are not the site's, so they never set
+// CoverageWarning.
+//
+// Both are ordered by host, port and reason, and empty, never nil, when
 // there are none.
 type View struct {
 	Scan
 	Refusals        []Refused `json:"refusals"`
+	ThirdParty      []Refused `json:"third_party"`
 	CoverageWarning bool      `json:"coverage_warning"`
 }
 
@@ -70,7 +84,43 @@ func (s *Service) View(ctx context.Context, id int64) (View, error) {
 	if err != nil {
 		return View{}, fmt.Errorf("view scan %d: %w", id, err)
 	}
-	return View{Scan: sc, Refusals: refused, CoverageWarning: len(refused) > 0}, nil
+	cut, thirdParty := splitRefused(refused, sc.Hosts)
+	return View{Scan: sc, Refusals: cut, ThirdParty: thirdParty, CoverageWarning: len(cut) > 0}, nil
+}
+
+// splitRefused splits refused, a scan's, into the ones that cut its coverage
+// and the out-of-scope hosts of other sites (View), each in refused's order.
+// hosts are the scan's hosts.
+func splitRefused(refused []Refused, hosts []string) (cut, thirdParty []Refused) {
+	cut, thirdParty = make([]Refused, 0, len(refused)), make([]Refused, 0, len(refused))
+	for _, r := range refused {
+		domain := domainOf(r.Host)
+		ours := slices.ContainsFunc(hosts, func(h string) bool { return domainOf(h) == domain })
+		if r.Reason == egress.ReasonOutOfScope && !ours {
+			thirdParty = append(thirdParty, r)
+			continue
+		}
+		cut = append(cut, r)
+	}
+	return cut, thirdParty
+}
+
+// domainOf is the registrable domain of host under the public suffix list,
+// example.co.uk for img.shop.example.co.uk, which two hosts of one site
+// share. An IP address is compared whole, since the list would take its last
+// two numbers for a domain. A host the list gives no registrable domain, a
+// bare public suffix or a name with no dot, is compared whole too. Case and
+// a final dot do not count.
+func domainOf(host string) string {
+	host = finding.NormalizeHost(host)
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.String()
+	}
+	domain, err := publicsuffix.EffectiveTLDPlusOne(host)
+	if err != nil {
+		return host
+	}
+	return domain
 }
 
 // liveRefusals reads what egress has refused so far during the scan with id.
@@ -159,7 +209,7 @@ func (s *Service) Report(ctx context.Context, id int64, version string) (report.
 		Findings:        undismissed(found.Findings),
 		DismissedCount:  found.DismissedCount,
 		Refusals:        reportRefusals(v.Refusals),
-		CoverageWarning: v.CoverageWarning,
+		ThirdParty:      reportRefusals(v.ThirdParty),
 		OutriderVersion: version,
 		GeneratedAt:     time.Now().UTC(),
 	}, nil

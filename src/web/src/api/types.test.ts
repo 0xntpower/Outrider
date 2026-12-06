@@ -124,7 +124,8 @@ describe("isScan", () => {
 describe("isScanView", () => {
   const view = {
     ...ended,
-    refusals: [{ host: "cdn.example.net", port: 443, reason: "host out of scope" }],
+    refusals: [{ host: "www.example.com", port: 443, reason: "host out of scope" }],
+    third_party: [{ host: "cdn.example.net", port: 443, reason: "host out of scope" }],
     coverage_warning: true,
   }
 
@@ -133,11 +134,15 @@ describe("isScanView", () => {
   })
 
   test("takes a scan with no refusals", () => {
-    expect(isScanView({ ...queued, refusals: [], coverage_warning: false })).toBe(true)
+    const none = { ...queued, refusals: [], third_party: [], coverage_warning: false }
+    expect(isScanView(none)).toBe(true)
   })
 
   test.each([
     ["missing refusals", { ...view, refusals: undefined }],
+    ["missing other sites' hosts", { ...view, third_party: undefined }],
+    ["other sites' hosts that are not a list", { ...view, third_party: {} }],
+    ["another site's host without a reason", { ...view, third_party: [{ host: "a.example" }] }],
     ["a missing coverage warning", { ...view, coverage_warning: undefined }],
     ["a port that is text", { ...view, refusals: [{ ...view.refusals[0], port: "443" }] }],
     ["a refusal without a reason", { ...view, refusals: [{ host: "cdn.example.net", port: 443 }] }],

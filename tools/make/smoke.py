@@ -4,16 +4,17 @@ were built as, and run a Safe scan of the test target through it.
 
 The scan goes through the API, as the owner's would, and must complete with
 every scanner's run completed, at least one finding from each scanner
-deploy/scanners/scanners.toml bundles, and no destination egress refused or
-could not reach but the third-party host the test target's home page loads a
-stylesheet from. That passes only when the whole scanning path works: the
-server's worker and job volumes, each scanner's runner and tool, and egress
-with the scan's scope. It also keeps the coverage warning meaningful: a
-scanner that always probes outside the scope would put the warning on every
-real scan. The test target's request log must hold no submission of its
-forms, since a Safe scan never submits one. The API client is busybox
-wget in a throwaway container of NGINX_IMAGE on the stack's default network,
-the one network the server is on.
+deploy/scanners/scanners.toml bundles, no coverage warning, and no destination
+egress refused or could not reach but the third-party host the test target's
+home page loads a stylesheet from, which the server must list as another
+site's. That passes only when the whole scanning path works: the server's
+worker and job volumes, each scanner's runner and tool, and egress with the
+scan's scope. It also keeps the coverage warning meaningful: a scanner that
+always probes outside the scope would put the warning on every real scan. The
+test target's request log must hold no submission of its forms, since a Safe
+scan never submits one. The API client is busybox wget in a throwaway
+container of NGINX_IMAGE on the stack's default network, the one network the
+server is on.
 
 It runs as a test stack (teststack), which keeps it apart from a live install
 on the same daemon, and keeps its data in a named volume of its own instead of
@@ -90,14 +91,19 @@ class Refusal:
 @dataclass(frozen=True, slots=True)
 class Scan:
     """A scan as GET /api/v1/scans/{id} answers it, as far as smoke reads it.
-    error is empty where the server leaves it out, and refusals where the
-    answer is the scan alone, as its start's is."""
+    refusals are the destinations that cut the scan's coverage, third_party
+    the hosts of other sites egress refused, which do not. error is empty
+    where the server leaves it out, and refusals, third_party and
+    coverage_warning are empty and false where the answer is the scan alone,
+    as its start's is."""
 
     id: int
     status: str
     error: str
     runs: tuple[ScanRun, ...]
     refusals: tuple[Refusal, ...]
+    third_party: tuple[Refusal, ...]
+    coverage_warning: bool
 
     @property
     def ended(self) -> bool:
@@ -146,28 +152,37 @@ def parse_scan(body: str) -> Scan:
     Raises:
         ValueError: body is not a scan with an id, a status and a list of
             runs, each with a scanner and a state, and with text where it has
-            an error or a phase, or its refusals are not a list of refusals,
-            each with a host, a port and a reason. The message quotes the
-            scan, the run or the refusal.
+            an error or a phase, or its refusals or third-party hosts are not
+            a list of refusals, each with a host, a port and a reason, or its
+            coverage warning is not a boolean. The message quotes the scan,
+            the run or the refusal.
     """
     doc = _decode(body, "the scan")
     scan_id, status, runs = doc.get("id"), doc.get("status"), doc.get("runs")
-    error, refusals = doc.get("error", ""), doc.get("refusals", [])
+    error, warning = doc.get("error", ""), doc.get("coverage_warning", False)
+    refusals, third_party = doc.get("refusals", []), doc.get("third_party", [])
     if not _is_id(scan_id) or not _is_text(status) or not isinstance(error, str):
         msg = f"the scan has no id and status: {body.strip()}"
         raise ValueError(msg)
     if not _is_list(runs):
         msg = f"the scan has no list of runs: {body.strip()}"
         raise ValueError(msg)
-    if not _is_list(refusals):
-        msg = f"the scan's refusals are not a list: {body.strip()}"
+    if not _is_list(refusals) or not _is_list(third_party):
+        msg = f"the scan's refusals or third-party hosts are not a list: {body.strip()}"
         raise ValueError(msg)
+    if not isinstance(warning, bool):
+        msg = f"the scan's coverage warning is not a boolean: {body.strip()}"
+        # A body that is not a scan is a ValueError, the one error every caller
+        # of parse_scan catches, whichever field is wrong.
+        raise ValueError(msg)  # noqa: TRY004
     return Scan(
         id=scan_id,
         status=status,
         error=error,
         runs=tuple(_run(item) for item in runs),
         refusals=tuple(_refusal(item) for item in refusals),
+        third_party=tuple(_refusal(item) for item in third_party),
+        coverage_warning=warning,
     )
 
 
@@ -185,7 +200,8 @@ def _run(item: object) -> ScanRun:
 
 
 def _refusal(item: object) -> Refusal:
-    """One refusal of the scan's refusals, as parse_scan reads it."""
+    """One refusal of the scan's refusals or third-party hosts, as
+    parse_scan reads it."""
     fields = item if _is_object(item) else {}
     host, port, reason = fields.get("host"), fields.get("port"), fields.get("reason")
     if not (_is_text(host) and _is_id(port) and _is_text(reason)):
@@ -225,13 +241,14 @@ def scan_problems(
 ) -> list[str]:
     """How an ended scan falls short: a status other than completed, each run
     other than completed, each with its error, each scanner of expected that
-    counts gives no finding, each destination egress refused or could not
-    reach, and each of submitted, the submissions of the test target's
-    forms, since the scan is Safe. The test target is in scope, so a
-    refusal is a scanner probing outside the scope, which would cut every real
-    scan's coverage short. The one exception is the third-party host the
-    target's home page loads a stylesheet from, which every browser asks for.
-    Empty when it passed."""
+    counts gives no finding, a coverage warning, each destination that cut
+    the scan's coverage, each host of another site egress refused, and each
+    of submitted, the submissions of the test target's forms, since the scan
+    is Safe. The test target is in scope, so a refusal is a scanner probing
+    outside the scope, which would cut every real scan's coverage short. The
+    one exception is the third-party host the target's home page loads a
+    stylesheet from, which every browser asks for, and which the server must
+    list as another site's. Empty when it passed."""
     problems: list[str] = []
     if scan.status != _COMPLETED:
         problems.append(f"the scan ended {scan.status}{_because(scan.error)}")
@@ -241,9 +258,14 @@ def scan_problems(
         if run.state != _COMPLETED
     )
     problems.extend(f"no finding from {name}" for name in expected if not counts.get(name))
+    if scan.coverage_warning:
+        problems.append("the scan warns that its coverage was cut short")
     problems.extend(
-        f"coverage cut short: {r.host} port {r.port}, {r.reason}"
-        for r in scan.refusals
+        f"coverage cut short: {r.host} port {r.port}, {r.reason}" for r in scan.refusals
+    )
+    problems.extend(
+        f"refused another site's host: {r.host} port {r.port}"
+        for r in scan.third_party
         if r.host != teststack.THIRD_PARTY_HOST
     )
     problems.extend(f"the Safe scan submitted a form: {r.method} {r.uri}" for r in submitted)
@@ -429,8 +451,12 @@ def _judge(stack: teststack.Stack, helper: str, scan: Scan, expected: Sequence[s
         return ["the test target's request log could not be read"]
     submitted = teststack.submissions(requests)
     output.detail("findings: " + ", ".join(f"{name} {counts.get(name, 0)}" for name in expected))
-    # Any but the third-party host is a problem, which names each.
-    output.detail(f"refused or unreachable destinations: {len(scan.refusals)}")
+    # Any but the third-party host, listed as another site's, is a problem,
+    # which names each.
+    output.detail(
+        f"refused or unreachable destinations: {len(scan.refusals)} cutting coverage, "
+        f"{len(scan.third_party)} of other sites"
+    )
     output.detail(f"requests to the test target: {len(requests)}, submissions {len(submitted)}")
     return scan_problems(scan, counts, expected, submitted)
 

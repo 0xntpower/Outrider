@@ -169,6 +169,9 @@ function ScanBody(props: { scan: ScanView }) {
       <Show when={props.scan.coverage_warning}>
         <Refusals refusals={props.scan.refusals} />
       </Show>
+      <Show when={props.scan.third_party.length > 0}>
+        <OtherSites refused={props.scan.third_party} />
+      </Show>
       <Findings scan={props.scan} />
     </>
   )
@@ -517,5 +520,22 @@ function Refusals(props: { refusals: Refusal[] }) {
         </Table>
       </div>
     </Section>
+  )
+}
+
+/** The hosts of other sites egress refused, the fonts, analytics and CDN
+ *  files the site's pages ask for, once each in the server's order. They
+ *  are not the site's and never cut its coverage, so they show in muted text
+ *  with no alert. */
+function OtherSites(props: { refused: Refusal[] }) {
+  const labelId = createUniqueId()
+  const hosts = createMemo(() => [...new Set(props.refused.map((r) => r.host))])
+  return (
+    <div class="flex flex-col gap-1 text-muted-foreground">
+      <p id={labelId}>Not fetched from other sites</p>
+      <ul aria-labelledby={labelId} class="flex flex-col gap-0.5 font-mono text-data">
+        <For each={hosts()}>{(host) => <li class="wrap-anywhere">{host}</li>}</For>
+      </ul>
+    </div>
   )
 }

@@ -48,6 +48,7 @@ const running = {
     },
   ],
   refusals: [],
+  third_party: [],
   coverage_warning: false,
 }
 
@@ -508,6 +509,50 @@ test("a scan with no refused destinations shows no coverage warning", async () =
   expect(
     screen.queryByRole("heading", { name: "Destinations not reached" }),
   ).not.toBeInTheDocument()
+  expect(screen.queryByText("Not fetched from other sites")).not.toBeInTheDocument()
+})
+
+// The fonts, analytics and CDN files a page loads from other sites are not
+// the site's, so the page lists their hosts apart, once each, and they never
+// cut its coverage.
+test("hosts of other sites are listed apart, with no coverage warning", async () => {
+  const outOfScope = "host out of scope"
+  openScan({
+    "GET /api/v1/scans/9": json({
+      ...completed,
+      third_party: [
+        { host: "fonts.example.net", port: 443, reason: outOfScope },
+        { host: "static.third-party.invalid", port: 80, reason: outOfScope },
+        { host: "static.third-party.invalid", port: 443, reason: outOfScope },
+      ],
+    }),
+  })
+  const list = await screen.findByRole("list", { name: "Not fetched from other sites" })
+  const hosts = within(list)
+    .getAllByRole("listitem")
+    .map((item) => item.textContent)
+  expect(hosts).toEqual(["fonts.example.net", "static.third-party.invalid"])
+  expect(screen.queryByText("Coverage cut short")).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole("heading", { name: "Destinations not reached" }),
+  ).not.toBeInTheDocument()
+})
+
+test("hosts of other sites show beside a coverage warning about the site's own", async () => {
+  openScan({
+    "GET /api/v1/scans/9": json({
+      ...completed,
+      refusals: [{ host: "www.example.com", port: 8443, reason: "port not allowed" }],
+      third_party: [{ host: "fonts.example.net", port: 443, reason: "host out of scope" }],
+      coverage_warning: true,
+    }),
+  })
+  expect(await screen.findByText("Coverage cut short")).toBeInTheDocument()
+  const site = screen.getByRole("row", { name: /www\.example\.com/ })
+  expect(within(site).getByText("Port 8443, port not allowed")).toBeInTheDocument()
+  expect(screen.queryByRole("row", { name: /fonts\.example\.net/ })).not.toBeInTheDocument()
+  const list = screen.getByRole("list", { name: "Not fetched from other sites" })
+  expect(within(list).getByText("fonts.example.net")).toBeInTheDocument()
 })
 
 test("the scan page lists the scan's findings", async () => {

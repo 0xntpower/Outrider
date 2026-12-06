@@ -42,7 +42,12 @@ const noFindings = { has_baseline: false, findings: [], fixed: [], dismissed_cou
 // The site page's latest completed scan as its own page reads it, and every
 // scan's findings.
 const scanRoutes = {
-  "GET /api/v1/scans/8": json({ ...completed, refusals: [], coverage_warning: false }),
+  "GET /api/v1/scans/8": json({
+    ...completed,
+    refusals: [],
+    third_party: [],
+    coverage_warning: false,
+  }),
   "GET /api/v1/scans/8/findings": json(noFindings),
   "GET /api/v1/scans/9/findings": json(noFindings),
 }
@@ -359,6 +364,7 @@ test("the site page says what its latest completed scan may have missed", async 
             Response.json({
               ...partly,
               refusals: [{ host: "example.com", port: 443, reason: "unreachable" }],
+              third_party: [],
               coverage_warning: true,
             }),
           )

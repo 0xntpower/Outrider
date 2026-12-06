@@ -30,7 +30,12 @@ const started = {
   ],
 }
 
-const view = (scan: typeof started) => ({ ...scan, refusals: [], coverage_warning: false })
+const view = (scan: typeof started) => ({
+  ...scan,
+  refusals: [],
+  third_party: [],
+  coverage_warning: false,
+})
 
 function openNewScan(routes: Record<string, Handler>): SentRequest[] {
   const requests = stubApi({

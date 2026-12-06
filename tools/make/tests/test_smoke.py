@@ -25,6 +25,7 @@ RUNNING = {
         {"scanner": "zap", "state": "pending"},
     ],
     "refusals": [],
+    "third_party": [],
     "coverage_warning": False,
 }
 
@@ -160,6 +161,8 @@ def test_scan_status_parsing() -> None:
     assert scan.status == "running"
     assert scan.error == ""
     assert scan.refusals == ()
+    assert scan.third_party == ()
+    assert not scan.coverage_warning
     assert not scan.ended
     assert scan.runs == (
         smoke.ScanRun(scanner="nuclei", state="running", phase="templates 40%", error=""),
@@ -208,17 +211,27 @@ def test_parse_scan_rejects_a_document_that_is_not_a_scan(doc: str) -> None:
 
 def test_parse_scan_reads_the_refusals() -> None:
     refusals = [
-        {"host": "cdn.example", "port": 443, "reason": "host out of scope"},
         {"host": "testtarget", "port": 80, "reason": "unreachable"},
+        {"host": "www.testtarget", "port": 443, "reason": "host out of scope"},
     ]
-    scan = smoke.parse_scan(json.dumps({**RUNNING, "refusals": refusals}))
+    third_party = [{"host": "cdn.example", "port": 443, "reason": "host out of scope"}]
+    doc = {**RUNNING, "refusals": refusals, "third_party": third_party, "coverage_warning": True}
+    scan = smoke.parse_scan(json.dumps(doc))
     assert scan.refusals == (
-        smoke.Refusal(host="cdn.example", port=443, reason="host out of scope"),
         smoke.Refusal(host="testtarget", port=80, reason="unreachable"),
+        smoke.Refusal(host="www.testtarget", port=443, reason="host out of scope"),
     )
-    # A scan as its start answers it is no view, and has none.
-    started = {key: value for key, value in RUNNING.items() if key != "refusals"}
-    assert smoke.parse_scan(json.dumps(started)).refusals == ()
+    assert scan.third_party == (
+        smoke.Refusal(host="cdn.example", port=443, reason="host out of scope"),
+    )
+    assert scan.coverage_warning
+    # A scan as its start answers it is no view, and has none of them.
+    view_only = ("refusals", "third_party", "coverage_warning")
+    started = {key: value for key, value in RUNNING.items() if key not in view_only}
+    scan = smoke.parse_scan(json.dumps(started))
+    assert scan.refusals == ()
+    assert scan.third_party == ()
+    assert not scan.coverage_warning
 
 
 @pytest.mark.parametrize(
@@ -234,19 +247,28 @@ def test_parse_scan_rejects_refusals_it_cannot_read(refusals: str) -> None:
     doc = json.dumps(RUNNING).replace('"refusals": []', f'"refusals": {refusals}')
     with pytest.raises(ValueError, match="refus"):
         smoke.parse_scan(doc)
+    doc = json.dumps(RUNNING).replace('"third_party": []', f'"third_party": {refusals}')
+    with pytest.raises(ValueError, match="refus"):
+        smoke.parse_scan(doc)
+
+
+@pytest.mark.parametrize("warning", ["null", "1", '"false"'])
+def test_parse_scan_rejects_a_coverage_warning_that_is_not_a_boolean(warning: str) -> None:
+    doc = json.dumps(RUNNING).replace('"coverage_warning": false', f'"coverage_warning": {warning}')
+    with pytest.raises(ValueError, match="coverage warning"):
+        smoke.parse_scan(doc)
 
 
 def test_scan_problems_name_each_refusal() -> None:
-    runs = [{"scanner": name, "state": "completed"} for name in SCANNERS]
-    refusals = [
-        {"host": "cdn.example", "port": 443, "reason": "host out of scope"},
+    refusals: list[dict[str, object]] = [
         {"host": "testtarget", "port": 8443, "reason": "port not allowed"},
+        {"host": "www.testtarget", "port": 443, "reason": "host out of scope"},
     ]
-    doc = {**RUNNING, "status": "completed", "runs": runs, "refusals": refusals}
     counts: dict[str, int] = dict.fromkeys(SCANNERS, 1)
-    assert smoke.scan_problems(smoke.parse_scan(json.dumps(doc)), counts, SCANNERS, []) == [
-        "coverage cut short: cdn.example port 443, host out of scope",
+    assert smoke.scan_problems(completed_scan(refusals), counts, SCANNERS, []) == [
+        "the scan warns that its coverage was cut short",
         "coverage cut short: testtarget port 8443, port not allowed",
+        "coverage cut short: www.testtarget port 443, host out of scope",
     ]
 
 
@@ -308,9 +330,20 @@ def test_count_findings_rejects_a_document_that_is_not_findings(doc: str) -> Non
         smoke.count_findings(doc)
 
 
-def completed_scan(refusals: list[dict[str, object]]) -> smoke.Scan:
+def completed_scan(
+    refusals: list[dict[str, object]], third_party: list[dict[str, object]] | None = None
+) -> smoke.Scan:
+    """A completed scan as the server answers it, with refusals, which set
+    its coverage warning, and third_party, the other sites' hosts."""
     runs = [{"scanner": name, "state": "completed"} for name in SCANNERS]
-    doc = {**RUNNING, "status": "completed", "runs": runs, "refusals": refusals}
+    doc = {
+        **RUNNING,
+        "status": "completed",
+        "runs": runs,
+        "refusals": refusals,
+        "third_party": third_party or [],
+        "coverage_warning": bool(refusals),
+    }
     return smoke.parse_scan(json.dumps(doc))
 
 
@@ -324,19 +357,26 @@ def test_scan_problems_name_a_form_submission() -> None:
 
 def test_scan_problems_allow_the_third_party_host_alone() -> None:
     # The test target's home page loads a stylesheet from a host outside the
-    # scope, which egress refuses whenever a browser loads the page.
+    # scope, which egress refuses whenever a browser loads the page. The
+    # server lists it apart from the refusals that cut coverage.
     counts: dict[str, int] = dict.fromkeys(SCANNERS, 1)
-    third_party: dict[str, object] = {
+    stylesheet: dict[str, object] = {
         "host": "static.third-party.invalid",
         "port": 443,
         "reason": "host out of scope",
     }
-    assert smoke.scan_problems(completed_scan([third_party]), counts, SCANNERS, []) == []
+    assert smoke.scan_problems(completed_scan([], [stylesheet]), counts, SCANNERS, []) == []
     portal: dict[str, object] = {
         "host": "detectportal.firefox.com",
         "port": 443,
         "reason": "host out of scope",
     }
-    assert smoke.scan_problems(completed_scan([third_party, portal]), counts, SCANNERS, []) == [
-        "coverage cut short: detectportal.firefox.com port 443, host out of scope",
+    assert smoke.scan_problems(completed_scan([], [stylesheet, portal]), counts, SCANNERS, []) == [
+        "refused another site's host: detectportal.firefox.com port 443"
+    ]
+    # Listed as cutting coverage, the stylesheet's host is a problem: the
+    # server should have counted it as another site's.
+    assert smoke.scan_problems(completed_scan([stylesheet]), counts, SCANNERS, []) == [
+        "the scan warns that its coverage was cut short",
+        "coverage cut short: static.third-party.invalid port 443, host out of scope",
     ]

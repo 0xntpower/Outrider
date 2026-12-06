@@ -71,11 +71,15 @@ export interface Refusal {
   reason: string
 }
 
-/** A scan as its page shows it. refusals are sorted by host, port and
- *  reason, and coverage_warning is set when there is any, since each one is
- *  part of what the site serves that the scanners could not reach. */
+/** A scan as its page shows it. refusals are the destinations that cut the
+ *  scan's coverage, each part of what the site serves that the scanners
+ *  could not reach, and coverage_warning is set when there is any.
+ *  third_party are the hosts of other sites egress refused, the fonts,
+ *  analytics and CDN files a page asks for, which never set the warning.
+ *  Both are sorted by host, port and reason. */
 export interface ScanView extends Scan {
   refusals: Refusal[]
+  third_party: Refusal[]
   coverage_warning: boolean
 }
 
@@ -260,6 +264,8 @@ export function isScanView(value: unknown): value is ScanView {
     isRecord(value) &&
     Array.isArray(value.refusals) &&
     value.refusals.every(isRefusal) &&
+    Array.isArray(value.third_party) &&
+    value.third_party.every(isRefusal) &&
     typeof value.coverage_warning === "boolean"
   )
 }
