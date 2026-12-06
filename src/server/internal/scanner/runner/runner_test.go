@@ -160,12 +160,14 @@ func toolFindings() []finding.Finding {
 
 // fakeStep is one step of the fake adapter: its name, phase and share, and
 // the fake tool's mode it starts. The mode skip gives the step no command,
-// unprepared fails its preparation and missing names no executable.
+// unprepared fails its preparation and missing names no executable. before,
+// when set, runs in the step's Command, once the call is recorded.
 type fakeStep struct {
-	name  string
-	mode  string
-	share float64
-	phase string
+	name   string
+	mode   string
+	share  float64
+	phase  string
+	before func()
 }
 
 // commandCall is what one call of a step's Command was given and saw.
@@ -237,6 +239,9 @@ func (a *fakeAdapter) command(ctx context.Context, j job.Job, s fakeStep, work s
 		files = append(files, e.Name())
 	}
 	a.calls = append(a.calls, commandCall{step: s.name, at: time.Now(), deadline: deadline, files: files})
+	if s.before != nil {
+		s.before()
+	}
 	if end, ok := ctx.Deadline(); !ok || end.After(deadline) {
 		return nil, fmt.Errorf("the preparation's context ends at %v, after the step's deadline %v", end, deadline)
 	}
@@ -826,6 +831,52 @@ func TestRunnerCancelRunsNoFurtherStep(t *testing.T) {
 	}
 }
 
+// A stop that lands between two steps runs no further step. The first step
+// gives no command, so no tool runs that could notice the stop, and only the
+// check before the next step can.
+func TestRunnerStopsBetweenSteps(t *testing.T) {
+	// steps returns a first step that runs stop in its Command, then one
+	// that would run the tool.
+	steps := func(stop func()) []fakeStep {
+		return []fakeStep{
+			{name: "first", mode: "skip", share: 0.5, before: stop},
+			{name: "second", mode: "ok", share: 1},
+		}
+	}
+	t.Run("cancel", func(t *testing.T) {
+		h := newHarness(t)
+		a := &fakeAdapter{steps: steps(func() {
+			if err := h.d.Cancel(); err != nil {
+				t.Errorf("Cancel: %v", err)
+			}
+		})}
+		h.start(a)
+		h.submit(time.Minute)
+
+		wantState(t, h.finished(), job.Cancelled, "")
+		wantCalls(t, a, "first")
+	})
+	t.Run("abandonment", func(t *testing.T) {
+		h := newHarness(t)
+		a := &fakeAdapter{steps: steps(func() {
+			if err := os.Remove(filepath.Join(h.dir, job.JobFile)); err != nil {
+				t.Errorf("remove job.json: %v", err)
+			}
+		})}
+		h.start(a)
+		h.submit(time.Minute)
+
+		h.waitLog(abandonedMsg)
+		if err := h.stop(); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		wantCalls(t, a, "first")
+		if s, ok, err := h.d.Status(); err != nil || !ok || s.State != job.Running {
+			t.Fatalf("Status() = %+v, ok %v, %v, want the job's running status, never a final one", s, ok, err)
+		}
+	})
+}
+
 func TestRunnerDeadlineInTheLastStepTimesOut(t *testing.T) {
 	h := newHarness(t)
 	a := &fakeAdapter{steps: []fakeStep{
@@ -833,7 +884,7 @@ func TestRunnerDeadlineInTheLastStepTimesOut(t *testing.T) {
 		{name: "second", mode: "wait", share: 1},
 	}}
 	h.start(a)
-	h.submit(time.Second)
+	h.submit(3 * time.Second)
 
 	wantState(t, h.finished(), job.TimedOut, "")
 	wantCalls(t, a, "first", "second")

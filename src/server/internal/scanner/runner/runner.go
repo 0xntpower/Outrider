@@ -405,7 +405,12 @@ func (r *Runner) runStep(ctx context.Context, logger *slog.Logger, j job.Job, s 
 		res.err = errors.Join(res.err, err)
 		return 0
 	}
-	r.writeRunning(ctx, logger, j, t.phase())
+	// As at a heartbeat, the job.json check keeps the write out of a
+	// directory the server cleared, and supervise's first poll then stops
+	// the tool.
+	if !r.abandoned(ctx, logger, j) {
+		r.writeRunning(ctx, logger, j, t.phase())
+	}
 	stop, waitErr := r.supervise(ctx, logger, j, t, deadline)
 	t.end(ctx, logger)
 	res.phase = t.phase()
@@ -583,8 +588,8 @@ func redactFindings(found []finding.Finding, redact *strings.Replacer) {
 
 // supervise waits for a step's tool to exit. Meanwhile it rewrites
 // status.json every Heartbeat, and stops the tool when the server cancels or
-// abandons the job, the job's deadline or deadline, the step's own, passes,
-// or ctx ends: SIGTERM to the tool's process group, then SIGKILL once
+// abandons the job, the job's deadline or the step's own passes, or ctx
+// ends: SIGTERM to the tool's process group, then SIGKILL once
 // StopGrace runs out. It returns why it stopped the tool, zero when the tool
 // exited by itself, and the tool's exit error. A stop of the whole job
 // overrides the step's own stop under way, and an abandonment any stop. No
@@ -740,7 +745,8 @@ func exitErr(s Step, ps *os.ProcessState, waitErr error) error {
 }
 
 // stopped is how a job ends that the runner stopped for stop, before its
-// findings are read, given res, what its steps showed until then.
+// findings are read, given res, what its steps showed until then. stop is a
+// reason that ends the job, never zero or stopStep.
 func stopped(stop stopReason, res result) result {
 	switch stop {
 	case stopAbandoned:
@@ -749,11 +755,9 @@ func stopped(stop stopReason, res result) result {
 		res.state = job.Cancelled
 	case stopDeadline:
 		res.state = job.TimedOut
-	case stopShutdown:
+	default:
+		// stopShutdown, the one reason left that ends a job.
 		res.state, res.err = job.Failed, errors.Join(res.err, errStopped)
-	case stopStep:
-		// It stops a step alone, and runSteps goes on to the next.
-		return res
 	}
 	res.partial = true
 	return res
