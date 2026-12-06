@@ -85,7 +85,7 @@ func TestServerOffersToolsOnly(t *testing.T) {
 func TestStatusViewAnswersTheStatusRoute(t *testing.T) {
 	api := statusAPI(t)
 	session := connect(t, api)
-	res := callTool(t, session, "status_view")
+	res := callTool(t, session, "status_view", nil)
 	if res.IsError {
 		t.Fatalf("status_view refused: %s", text(t, res))
 	}
@@ -120,10 +120,21 @@ func TestStatusViewAnswersTheStatusRoute(t *testing.T) {
 	}
 }
 
+func TestAToolRefusesAnArgumentItDoesNotTake(t *testing.T) {
+	api := statusAPI(t)
+	res := callTool(t, connect(t, api), "status_view", map[string]any{"headers": map[string]string{}})
+	if !res.IsError || !strings.Contains(text(t, res), "headers") {
+		t.Fatalf("status_view with headers = %v %q, want a refusal naming headers", res.IsError, text(t, res))
+	}
+	if got := api.requests(); len(got) != 0 {
+		t.Fatalf("the API saw %+v, want nothing", got)
+	}
+}
+
 func TestAnAPIRefusalIsAToolError(t *testing.T) {
 	api := newFakeAPI(t)
 	api.answer("GET /api/v1/status", http.StatusConflict, `{"error":"Tor is not ready.","fields":{}}`)
-	res := callTool(t, connect(t, api), "status_view")
+	res := callTool(t, connect(t, api), "status_view", nil)
 	if !res.IsError {
 		t.Fatalf("status_view on a refusal = %s, want a tool error", text(t, res))
 	}
@@ -137,12 +148,12 @@ func TestAPanicInAToolIsAToolError(t *testing.T) {
 	panicking.handle("GET /api/v1/status", func(http.ResponseWriter, *http.Request) {
 		panic("the status route broke")
 	})
-	res := callTool(t, connect(t, panicking), "status_view")
+	res := callTool(t, connect(t, panicking), "status_view", nil)
 	if !res.IsError || !strings.Contains(text(t, res), "status_view") {
 		t.Fatalf("status_view on a panic = %v %q, want a tool error naming status_view", res.IsError, text(t, res))
 	}
 
-	res = callTool(t, connect(t, statusAPI(t)), "status_view")
+	res = callTool(t, connect(t, statusAPI(t)), "status_view", nil)
 	if res.IsError {
 		t.Fatalf("status_view after a panic refused: %s", text(t, res))
 	}

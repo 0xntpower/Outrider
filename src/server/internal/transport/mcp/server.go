@@ -17,6 +17,7 @@ package mcptransport
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -77,6 +78,10 @@ type Deps struct {
 	// API is the server's own mux, which the tools call in process, so an
 	// agent reads and changes exactly what the dashboard's requests do.
 	API http.Handler
+	// Key signs the confirmation an Attack start waits for: 32 bytes from
+	// db.Key, the same after a restart. It is a secret, never logged and
+	// never in an answer.
+	Key []byte
 	// Version is the running build, reported as the server's identity.
 	Version string
 	// Log takes one line per tool call. Nil logs through slog.Default.
@@ -85,9 +90,23 @@ type Deps struct {
 
 // server is the MCP face.
 //
-// Safe for concurrent use: its one field is read-only after construction.
+// Safe for concurrent use: every field is read-only after construction.
 type server struct {
 	deps Deps
+	// signer signs and checks the confirmation of a question put to the
+	// owner, and now is the clock a confirmation's expiry is checked against.
+	signer signer
+	now    func() time.Time
+}
+
+// newServer is the server on d. A key that is not 32 bytes is a wiring
+// fault, and it panics on one rather than take confirmations signed with a
+// key anyone could guess.
+func newServer(d Deps) *server {
+	if len(d.Key) != sha256.Size {
+		panic(fmt.Sprintf("mcptransport: the confirmation key is %d bytes, want %d", len(d.Key), sha256.Size))
+	}
+	return &server{deps: d, signer: signer{key: d.Key}, now: time.Now}
 }
 
 // Handler is the endpoint: one protocol server, built once, that answers
@@ -97,7 +116,7 @@ type server struct {
 // and refuses cross-site and non-JSON writes, so a page the owner has open
 // never reaches a tool. The handler is safe for concurrent use.
 func Handler(d Deps) http.Handler {
-	s := &server{deps: d}
+	s := newServer(d)
 	protocol := s.newProtocolServer()
 	return mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return protocol },
@@ -198,6 +217,12 @@ func failure(message string) *mcp.CallToolResult {
 		Content: []mcp.Content{&mcp.TextContent{Text: message}},
 		IsError: true,
 	}
+}
+
+// notDone is a result that says a call did nothing and what happens next. It
+// is not an error: the call was understood, and waits for the owner.
+func notDone(text string) *mcp.CallToolResult {
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}
 }
 
 func (s *server) logger() *slog.Logger {

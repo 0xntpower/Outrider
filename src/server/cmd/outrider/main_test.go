@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"outrider/internal/platform/buildinfo"
+	"outrider/internal/platform/db"
 	"outrider/internal/platform/httpserve"
 )
 
@@ -350,7 +351,11 @@ func testServerWith(t *testing.T, logger *slog.Logger, vars map[string]string) *
 			t.Errorf("close the database: %v", err)
 		}
 	})
-	srv, _, err := newServer(logger, cfg, database)
+	key, err := db.Key(t.Context(), database, mcpConfirmKey)
+	if err != nil {
+		t.Fatalf("read the MCP confirmation key: %v", err)
+	}
+	srv, _, err := newServer(logger, cfg, database, key)
 	if err != nil {
 		t.Fatalf("newServer: %v", err)
 	}
