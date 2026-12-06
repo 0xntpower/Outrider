@@ -105,7 +105,7 @@ tbody th { font-weight: 600 }
 </section>
 {{end}}{{with .ThirdParty}}<section>
 <h2>Not fetched from other sites</h2>
-<p>Outrider scans only the site's own hosts, so it did not fetch what the site's pages load from these other sites, such as fonts and analytics. That does not cut the scan's coverage.</p>
+<p>Outrider scans only the site's own hosts, so it did not fetch what the site's pages load from these other sites, such as fonts and analytics. Outrider does not count them as cutting the scan's coverage. If a start URL redirects to one of these sites, that site's pages were not scanned.</p>
 <table>
 <thead><tr><th scope="col">Host</th><th scope="col">Port</th></tr></thead>
 <tbody>

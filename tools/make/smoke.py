@@ -93,9 +93,7 @@ class Scan:
     """A scan as GET /api/v1/scans/{id} answers it, as far as smoke reads it.
     refusals are the destinations that cut the scan's coverage, third_party
     the hosts of other sites egress refused, which do not. error is empty
-    where the server leaves it out, and refusals, third_party and
-    coverage_warning are empty and false where the answer is the scan alone,
-    as its start's is."""
+    where the server leaves it out."""
 
     id: int
     status: str
@@ -147,20 +145,24 @@ def parse_id(body: str, what: str) -> int:
 
 
 def parse_scan(body: str) -> Scan:
-    """The scan the API answered, at its start or on a GET.
+    """The scan as GET /api/v1/scans/{id} answered it, its view. Only error,
+    and a run's phase and error, may be left out, as the server leaves them
+    out when they are empty. The view always holds its refusals, its
+    third-party hosts and its coverage warning, so smoke never reads a
+    missing one as none.
 
     Raises:
         ValueError: body is not a scan with an id, a status and a list of
             runs, each with a scanner and a state, and with text where it has
-            an error or a phase, or its refusals or third-party hosts are not
-            a list of refusals, each with a host, a port and a reason, or its
-            coverage warning is not a boolean. The message quotes the scan,
-            the run or the refusal.
+            an error or a phase, or it has no refusals or third-party hosts
+            that are a list of refusals, each with a host, a port and a
+            reason, or no coverage warning that is a boolean. The message
+            quotes the scan, the run or the refusal.
     """
     doc = _decode(body, "the scan")
     scan_id, status, runs = doc.get("id"), doc.get("status"), doc.get("runs")
-    error, warning = doc.get("error", ""), doc.get("coverage_warning", False)
-    refusals, third_party = doc.get("refusals", []), doc.get("third_party", [])
+    error, warning = doc.get("error", ""), doc.get("coverage_warning")
+    refusals, third_party = doc.get("refusals"), doc.get("third_party")
     if not _is_id(scan_id) or not _is_text(status) or not isinstance(error, str):
         msg = f"the scan has no id and status: {body.strip()}"
         raise ValueError(msg)
@@ -168,10 +170,10 @@ def parse_scan(body: str) -> Scan:
         msg = f"the scan has no list of runs: {body.strip()}"
         raise ValueError(msg)
     if not _is_list(refusals) or not _is_list(third_party):
-        msg = f"the scan's refusals or third-party hosts are not a list: {body.strip()}"
+        msg = f"the scan has no list of refusals and of third-party hosts: {body.strip()}"
         raise ValueError(msg)
     if not isinstance(warning, bool):
-        msg = f"the scan's coverage warning is not a boolean: {body.strip()}"
+        msg = f"the scan has no coverage warning that is a boolean: {body.strip()}"
         # A body that is not a scan is a ValueError, the one error every caller
         # of parse_scan catches, whichever field is wrong.
         raise ValueError(msg)  # noqa: TRY004
@@ -397,8 +399,10 @@ def _start_scan(stack: teststack.Stack, helper: str) -> int | None:
     started = _request(stack, helper, f"/api/v1/sites/{site_id}/scans", level)
     if started is None:
         return None
+    # The start answers the scan alone, which is no view, so only its id is
+    # read. Every read after it is a view, which parse_scan checks whole.
     try:
-        scan_id = parse_scan(started).id
+        scan_id = parse_id(started, "the scan")
     except ValueError as exc:
         output.error("cannot read the scan the API started", str(exc))
         return None

@@ -157,6 +157,24 @@ func TestCoverageCountsOnlyTheSitesOwnDomain(t *testing.T) {
 			}
 		})
 	}
+
+	// A site's start URLs may lie on more than one registrable domain, and
+	// each is the site's own, the second's as much as the first's.
+	t.Run("a site on two domains", func(t *testing.T) {
+		f := newFixture(t)
+		sc := running(t, f, f.site("Site", "https://example.com/", "https://shop.example.org/"), names)
+		f.scope.refuse(
+			egress.Refusal{ScanID: sc.ID, Host: "www.example.org", Port: 443, Reason: out},
+			egress.Refusal{ScanID: sc.ID, Host: "cdn.other.net", Port: 443, Reason: out},
+		)
+		wantCut := []refusedJSON{{Host: "www.example.org", Port: 443, Reason: out}}
+		wantOther := []refusedJSON{{Host: "cdn.other.net", Port: 443, Reason: out}}
+		v := f.api().view(sc.ID)
+		if !v.CoverageWarning || !reflect.DeepEqual(v.Refusals, wantCut) || !reflect.DeepEqual(v.ThirdParty, wantOther) {
+			t.Fatalf("scanning example.com and shop.example.org gives %+v, want the warning, refusals %+v and third party %+v",
+				v, wantCut, wantOther)
+		}
+	})
 }
 
 // ran is a completed scan of the site, stored as the worker would leave it:

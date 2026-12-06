@@ -6,9 +6,9 @@
 // deadline. An Attack job runs four steps, each on its share of the time
 // left: katana crawls every start URL in the image's Chromium and keeps the
 // requests it made and found in the work directory, nuclei's key templates
-// fetch the pages and scripts it found and look for leaked keys, nuclei runs
-// once over every start URL, and its DAST templates fuzz the parameters of
-// the URLs the crawl found. Every request goes through egress, which also
+// fetch the pages and scripts it found and look for leaked keys, its DAST
+// templates fuzz the parameters of the URLs the crawl found, and nuclei runs
+// once over every start URL. Every request goes through egress, which also
 // resolves the hosts' names, since the scan network resolves none. Neither
 // tool fetches templates or checks for updates. Each nuclei run's findings
 // land in a JSONL file of its own in the work directory as it finds them, so
@@ -70,10 +70,9 @@ const (
 	// maxResultsSize bounds each results file. Its findings quote the
 	// templates, and a larger file is an error, never a truncated read.
 	maxResultsSize = 64 << 20
-	// scanShare is the part of an Attack job's time left after the crawl and
-	// the key check that nuclei's own run may take. The fuzzing gets the
-	// rest.
-	scanShare = 0.75
+	// scanPhase is the phase of nuclei's own run, over the start URLs, which
+	// names it apart from the key check and the fuzzing.
+	scanPhase = "scanning the start URLs"
 	// minKey is the shortest key, its edges trimmed, that sessionKey looks
 	// for inside the session's values. Every key format a key template
 	// matches is longer, and a shorter match is a word such as "Key:", which
@@ -96,13 +95,15 @@ var excludedTags = map[job.Level]string{
 // offScopeTemplates are the templates, by id, that send a request to a host
 // or port no start URL names, whatever the target: to the target on a fixed
 // port of their own, or to a third party with the target's name in it.
-// Egress refuses such a request unless a start URL names that host and port,
-// so each would cut nearly every scan's coverage short and the warning would
-// mean nothing. Neither level runs them, and the few of them that also check
-// a path on the target's own port lose that check. smoke fails on any
-// refusal in its scan of the test target, which is how a templates release
-// that adds one shows it. The Attack-only ones were found by reading the
-// templates, since smoke scans at Safe.
+// Egress refuses such a request unless a start URL names that host and port.
+// A fixed-port one is on the target's own host, so each of those would cut
+// nearly every scan's coverage short and the warning would mean nothing. A
+// third party's host is another site's, which a scan lists apart without
+// the warning. Neither level runs any of them, and the few of them that also
+// check a path on the target's own port lose that check. smoke fails on a
+// refusal of either kind in its scan of the test target, which is how a
+// templates release that adds one shows it. The Attack-only ones were found
+// by reading the templates, since smoke scans at Safe.
 var offScopeTemplates = []string{
 	// The target on a port of the template's own.
 	"CVE-2018-8024",               // 4040
@@ -192,8 +193,9 @@ func New() Adapter {
 // Steps returns j's steps. A Safe job runs the nuclei run Command prepares
 // alone, to the job's deadline. An Attack job crawls with katana on a fifth
 // of its time, checks the crawled pages for keys on a tenth of what is left,
-// runs Command's nuclei on scanShare of what is left then, and fuzzes the
-// crawled parameters to the deadline. katana cannot crawl at Safe: its
+// fuzzes the crawled parameters on a quarter of what is left then, and runs
+// Command's nuclei to the deadline, last, so it also gets the time of a
+// fuzzing the crawl left nothing to fuzz. katana cannot crawl at Safe: its
 // headless crawl clicks every <input type="submit"> it finds, which submits
 // the form around it, and its standard engine sends a POST, PUT or PATCH for
 // each htmx attribute that names one and asks the proxy for
@@ -202,6 +204,7 @@ func New() Adapter {
 func (a Adapter) Steps(j job.Job) ([]runner.Step, error) {
 	run := runner.Step{
 		Name:  tool,
+		Phase: scanPhase,
 		Share: 1,
 		Command: func(ctx context.Context, work string, _ time.Time) (*exec.Cmd, error) {
 			return a.Command(ctx, j, work)
@@ -212,8 +215,7 @@ func (a Adapter) Steps(j job.Job) ([]runner.Step, error) {
 	if j.Level != job.Attack {
 		return []runner.Step{run}, nil
 	}
-	run.Share = scanShare
-	return []runner.Step{crawlStep(j), keysStep(j), run, dastStep(j)}, nil
+	return []runner.Step{crawlStep(j), keysStep(j), dastStep(j), run}, nil
 }
 
 // Command writes the job's URLs to the work directory and returns the nuclei

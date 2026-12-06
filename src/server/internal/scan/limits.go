@@ -64,20 +64,22 @@ var limits = map[limitKey]Limits{
 	// finishes, in 38.
 	{scanner: "nuclei", level: job.Safe}: {Deadline: 45 * time.Minute, Rate: gentle},
 	// An Attack job runs four steps, each on its share of the time left.
-	// nuclei's own run sends about 20,700 requests, about 17 minutes at 20 a
-	// second (14 measured) and 43 at 8. Before it katana crawls on up to a
-	// fifth of the time (57 s on the test target, its whole share when it
-	// stalls after a form post), and the key check sends about 34 requests a
-	// crawled URL, up to 100 URLs, 3 minutes at 20 a second (204 for the
-	// test target's 6). After it the fuzzing sends about 150 a crawled URL
-	// with one parameter, up to 100 URLs (154 for each of the test target's
-	// 2). 90 minutes leave nuclei's run at least 48, three quarters of what a
-	// crawl and a key check that use their whole shares leave, so a site at 8
-	// a second still finishes it, and the fuzzing at least 16, about 19,000
+	// katana crawls on up to a fifth of the time (57 s on the test target,
+	// its whole share when it stalls after a form post). The key check, on a
+	// tenth of what is left, sends about 34 requests a crawled URL, up to
+	// 100 URLs, 3 minutes at 20 a second (204 for the test target's 6). The
+	// fuzzing, on a quarter of what is left then, sends about 150 a crawled
+	// URL with one parameter, up to 100 URLs (154 for each of the test
+	// target's 2). nuclei's own run goes last, to the deadline, and sends
+	// about 20,700 requests, about 17 minutes at 20 a second (14 measured)
+	// and 43 at 8. 90 minutes leave the fuzzing at least 16, about 19,000
 	// requests at 20 a second, which covers 100 URLs of one parameter (about
-	// 15,000). A step that runs out of its share times the job out with its
-	// findings partial. feroxbuster's Attack job runs up to four hours, so
-	// this one makes no scan longer.
+	// 15,000), and nuclei's run at least 48, what a crawl, a key check and a
+	// fuzzing that use their whole shares leave, so a site at 8 a second
+	// still finishes it. When the crawl found nothing to fuzz, nuclei's run
+	// gets the fuzzing's time too. A step after the crawl that runs out of
+	// its share times the job out with its findings partial. feroxbuster's
+	// Attack job runs up to four hours, so this one makes no scan longer.
 	{scanner: "nuclei", level: job.Attack}: {Deadline: 90 * time.Minute, Rate: gentle},
 	// testssl.sh runs the same checks at both levels, about 105 s for one
 	// host on the test target, and tests a job's hosts and ports one after

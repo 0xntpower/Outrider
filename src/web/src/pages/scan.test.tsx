@@ -514,7 +514,8 @@ test("a scan with no refused destinations shows no coverage warning", async () =
 
 // The fonts, analytics and CDN files a page loads from other sites are not
 // the site's, so the page lists their hosts apart, once each, and they never
-// cut its coverage.
+// set the coverage warning. A start URL that redirects to one of them leaves
+// that site unscanned, which the list says.
 test("hosts of other sites are listed apart, with no coverage warning", async () => {
   const outOfScope = "host out of scope"
   openScan({
@@ -532,6 +533,11 @@ test("hosts of other sites are listed apart, with no coverage warning", async ()
     .getAllByRole("listitem")
     .map((item) => item.textContent)
   expect(hosts).toEqual(["fonts.example.net", "static.third-party.invalid"])
+  expect(
+    screen.getByText(
+      "Not counted as cut coverage. If a start URL redirects to one of these sites, that site's pages were not scanned.",
+    ),
+  ).toBeInTheDocument()
   expect(screen.queryByText("Coverage cut short")).not.toBeInTheDocument()
   expect(
     screen.queryByRole("heading", { name: "Destinations not reached" }),

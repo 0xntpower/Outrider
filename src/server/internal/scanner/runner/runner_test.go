@@ -790,7 +790,7 @@ func TestRunnerTimesOutAJobWhoseStepRanOutOfItsShare(t *testing.T) {
 	h.start(a)
 	h.submit(10 * time.Second)
 
-	wantState(t, h.finished(), job.TimedOut, "first, checking, ran out of its share of the job's time")
+	wantState(t, h.finished(), job.TimedOut, "first (checking) ran out of its share of the job's time")
 	wantCalls(t, a, "first", "second")
 	if got := h.findings(); !reflect.DeepEqual(got, partial(toolFindings())) {
 		t.Fatalf("findings = %+v, want %+v, every one partial", got, partial(toolFindings()))
@@ -798,23 +798,25 @@ func TestRunnerTimesOutAJobWhoseStepRanOutOfItsShare(t *testing.T) {
 }
 
 // A step that fails adds its error, and the steps after it still run, since
-// they may still find something. The job then fails with every step's error.
+// they may still find something. The job then fails with every step's error,
+// which names the step's tool and its phase where it has one, so two steps of
+// one tool are told apart.
 func TestRunnerRunsLaterStepsAfterAFailedStep(t *testing.T) {
 	cases := []struct {
 		name          string
 		first, second string
 		errs          []string
 	}{
-		{"exits 1", "fail", "ok", []string{"first exited with code 1"}},
-		{"cannot start", "missing", "ok", []string{"start first: "}},
-		{"cannot be prepared", "unprepared", "ok", []string{"prepare first: no plan for the step"}},
-		{"both fail", "fail", "fail", []string{"first exited with code 1", "second exited with code 1"}},
+		{"exits 1", "fail", "ok", []string{"first (checking) exited with code 1"}},
+		{"cannot start", "missing", "ok", []string{"start first (checking): "}},
+		{"cannot be prepared", "unprepared", "ok", []string{"prepare first (checking): no plan for the step"}},
+		{"both fail", "fail", "fail", []string{"first (checking) exited with code 1", "second exited with code 1"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
 			a := &fakeAdapter{steps: []fakeStep{
-				{name: "first", mode: tc.first, share: 0.5},
+				{name: "first", mode: tc.first, share: 0.5, phase: "checking"},
 				{name: "second", mode: tc.second, share: 1},
 			}}
 			h.start(a)

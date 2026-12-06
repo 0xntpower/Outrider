@@ -65,7 +65,7 @@ func lastEnv(env []string, key string) string {
 // The indexes of an Attack job's key check and fuzzing among its steps.
 const (
 	keysStep = 1
-	dastStep = 3
+	dastStep = 2
 )
 
 // A Safe job runs nuclei alone: katana's headless crawl clicks every
@@ -80,18 +80,20 @@ func TestStepsSafe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Steps: %v", err)
 	}
-	if len(steps) != 1 || steps[0].Name != "nuclei" || steps[0].Share != 1 {
-		t.Fatalf("steps = %+v, want nuclei alone with a share of 1", steps)
+	if len(steps) != 1 || steps[0].Name != "nuclei" || steps[0].Phase != "scanning the start URLs" || steps[0].Share != 1 {
+		t.Fatalf("steps = %+v, want nuclei alone, scanning the start URLs with a share of 1", steps)
 	}
 	wantCommandsRun(t, j, steps[0])
 }
 
 // An Attack job crawls the site with katana on a fifth of its time, checks
-// the crawled pages for keys on a tenth of what is left, runs nuclei's
-// templates on three quarters of what is left then, and fuzzes the crawled
-// parameters to the deadline. The crawl alone only gathers input, so a crawl
-// stopped at its share leaves the job's findings whole, and any other step
-// stopped at its share times the job out.
+// the crawled pages for keys on a tenth of what is left, fuzzes the crawled
+// parameters on a quarter of what is left then, and runs nuclei's templates
+// over the start URLs to the deadline, last, so they get the fuzzing's time
+// when the crawl found nothing to fuzz. Each step of nuclei has a phase of
+// its own, which its errors name. The crawl alone only gathers input, so a
+// crawl stopped at its share leaves the job's findings whole, and any other
+// step stopped at its share times the job out.
 func TestStepsAttack(t *testing.T) {
 	j := testJob(job.Attack, "https://site.example/")
 	j.Headers = fixtureSession
@@ -107,8 +109,8 @@ func TestStepsAttack(t *testing.T) {
 	want := []step{
 		{"katana", "crawling", 0.2, true},
 		{"nuclei", "checking crawled pages for keys", 0.1, false},
-		{"nuclei", "", 0.75, false},
-		{"nuclei", "fuzzing crawled parameters", 1, false},
+		{"nuclei", "fuzzing crawled parameters", 0.25, false},
+		{"nuclei", "scanning the start URLs", 1, false},
 	}
 	got := make([]step, 0, len(steps))
 	for _, s := range steps {
@@ -117,7 +119,7 @@ func TestStepsAttack(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("steps %+v, want %+v", got, want)
 	}
-	wantCommandsRun(t, j, steps[2])
+	wantCommandsRun(t, j, steps[3])
 }
 
 // wantCommandsRun fails t unless s, a step of j, runs the nuclei run Command

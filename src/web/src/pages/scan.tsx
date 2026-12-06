@@ -524,9 +524,10 @@ function Refusals(props: { refusals: Refusal[] }) {
 }
 
 /** The hosts of other sites egress refused, the fonts, analytics and CDN
- *  files the site's pages ask for, once each in the server's order. They
- *  are not the site's and never cut its coverage, so they show in muted text
- *  with no alert. */
+ *  files the site's pages ask for, once each in the server's order. Outrider
+ *  does not count them as cutting its coverage, so they show in muted text
+ *  with no alert, and a note that a start URL redirected to one of them left
+ *  that site unscanned. */
 function OtherSites(props: { refused: Refusal[] }) {
   const labelId = createUniqueId()
   const hosts = createMemo(() => [...new Set(props.refused.map((r) => r.host))])
@@ -536,6 +537,10 @@ function OtherSites(props: { refused: Refusal[] }) {
       <ul aria-labelledby={labelId} class="flex flex-col gap-0.5 font-mono text-data">
         <For each={hosts()}>{(host) => <li class="wrap-anywhere">{host}</li>}</For>
       </ul>
+      <p>
+        Not counted as cut coverage. If a start URL redirects to one of these sites, that site's
+        pages were not scanned.
+      </p>
     </div>
   )
 }

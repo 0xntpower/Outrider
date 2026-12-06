@@ -63,7 +63,8 @@ type Step struct {
 	// Name names the step's tool in the job's errors and the log, such as "katana".
 	Name string
 	// Phase is the job's phase from the step's start until a line of its
-	// output shows another. Empty shows none.
+	// output shows another. Empty shows none. The job's errors name it
+	// after Name, so two steps of one tool are told apart.
 	Phase string
 	// Share is the part of the time left before the job's deadline, at the
 	// step's start, that the step may run: above 0 and at most 1. The last
@@ -114,15 +115,15 @@ type Adapter interface {
 // that fails or outlives its share does not stop the job, and the next step
 // runs. A step that outlives its share and is no crawl (Step.Crawl) may have
 // left findings unreached, so the job then ends timed out with every finding
-// partial, as at the deadline. A cancel, the deadline, the runner's shutdown or the job's
-// abandonment stops the running step and runs no further one. The runner
-// never retries a job. A job ends once, in a fixed order: findings.json, then
-// the final status, then job.json and work/ are removed. A job.json whose
-// status.json is already its own ran before, so the runner settles it and
-// never runs it again. At start-up every job found is one an earlier runner
-// left, and it fails with "runner restarted" unless its own status was
-// already final. A cancel that arrives after the last step's tool exited
-// changes nothing.
+// partial, as at the deadline. A cancel, the deadline, the runner's shutdown
+// or the job's abandonment stops the running step and runs no further one.
+// The runner never retries a job. A job ends once, in a fixed order:
+// findings.json, then the final status, then job.json and work/ are removed.
+// A job.json whose status.json is already its own ran before, so the runner
+// settles it and never runs it again. At start-up every job found is one an
+// earlier runner left, and it fails with "runner restarted" unless its own
+// status was already final. A cancel that arrives after the last step's tool
+// exited changes nothing.
 //
 // The server abandons a job by clearing the directory, as it does when it
 // restarts. A job whose job.json disappears or names another job while its
@@ -389,13 +390,18 @@ func (r *Runner) runSteps(ctx context.Context, logger *slog.Logger, j job.Job, s
 }
 
 // outOfShare is the error of s, a step that is no crawl and ran out of its
-// share. It names the step's tool, and its phase where it has one, since
-// several steps can run one tool.
+// share.
 func outOfShare(s Step) error {
+	return fmt.Errorf("%s ran out of its share of the job's time", s.label())
+}
+
+// label names s in the job's errors: its tool, and its phase where it has
+// one, since several steps can run one tool.
+func (s Step) label() string {
 	if s.Phase == "" {
-		return fmt.Errorf("%s ran out of its share of the job's time", s.Name)
+		return s.Name
 	}
-	return fmt.Errorf("%s, %s, ran out of its share of the job's time", s.Name, s.Phase)
+	return s.Name + " (" + s.Phase + ")"
 }
 
 // interrupted returns why the job must stop before its next step starts, or
@@ -422,7 +428,7 @@ func (r *Runner) runStep(ctx context.Context, logger *slog.Logger, j job.Job, s 
 	deadline := stepDeadline(time.Now(), j.Deadline, s.Share)
 	cmd, err := prepare(ctx, s, work, deadline)
 	if err != nil {
-		res.err = errors.Join(res.err, fmt.Errorf("prepare %s: %w", s.Name, err))
+		res.err = errors.Join(res.err, fmt.Errorf("prepare %s: %w", s.label(), err))
 		return 0
 	}
 	if cmd == nil {
@@ -487,7 +493,7 @@ type tool struct {
 func start(ctx context.Context, logger *slog.Logger, s Step, cmd *exec.Cmd, redact *strings.Replacer) (*tool, error) {
 	pr, pw, err := os.Pipe()
 	if err != nil {
-		return nil, fmt.Errorf("open %s's output pipe: %w", s.Name, err)
+		return nil, fmt.Errorf("open the output pipe of %s: %w", s.label(), err)
 	}
 	cmd.Stdout, cmd.Stderr = pw, pw
 	ownGroup(cmd)
@@ -498,7 +504,7 @@ func start(ctx context.Context, logger *slog.Logger, s Step, cmd *exec.Cmd, reda
 		logger.WarnContext(ctx, "cannot close the runner's copy of the tool's output", "error", err)
 	}
 	if startErr != nil {
-		return nil, errors.Join(fmt.Errorf("start %s: %w", s.Name, startErr), pr.Close())
+		return nil, errors.Join(fmt.Errorf("start %s: %w", s.label(), startErr), pr.Close())
 	}
 	t := &tool{cmd: cmd, out: pr}
 	first := s.Phase
@@ -786,11 +792,11 @@ func (t *tool) closeOutput(ctx context.Context, logger *slog.Logger) {
 func exitErr(s Step, ps *os.ProcessState, waitErr error) error {
 	switch {
 	case ps == nil:
-		return fmt.Errorf("wait for %s: %w", s.Name, waitErr)
+		return fmt.Errorf("wait for %s: %w", s.label(), waitErr)
 	case !ps.Exited():
-		return fmt.Errorf("%s was killed: %s", s.Name, ps)
+		return fmt.Errorf("%s was killed: %s", s.label(), ps)
 	case !s.ExitOK(ps.ExitCode()):
-		return fmt.Errorf("%s exited with code %d", s.Name, ps.ExitCode())
+		return fmt.Errorf("%s exited with code %d", s.label(), ps.ExitCode())
 	}
 	return nil
 }
