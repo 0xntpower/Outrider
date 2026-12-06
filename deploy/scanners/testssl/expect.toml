@@ -9,7 +9,10 @@
 #   cert_chain_of_trust  the certificate is self-signed.
 #   HSTS                 no Strict-Transport-Security header.
 #
-# testssl.sh runs the same checks at both levels.
+# testssl.sh runs the same checks at both levels. It sends no session, so the
+# requests it makes of the target are not held to carry one.
+
+takes_session = false
 
 [safe]
 rules = ["TLS1", "TLS1_1", "BEAST_CBC_TLS1", "cipherlist_aNULL", "cert_chain_of_trust", "HSTS"]

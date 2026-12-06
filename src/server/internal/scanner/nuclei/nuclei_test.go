@@ -154,16 +154,7 @@ func TestCommandLeavesOutTemplatesThatReachOutsideTheScope(t *testing.T) {
 func TestCommandWithASessionLeavesOutTemplatesThatNeedPlainHTTP(t *testing.T) {
 	plain := []string{"exposed-docker-api", "anonymous-distribution-point-sccm"}
 	for _, withSession := range []bool{true, false} {
-		j := testJob(job.Safe, "https://site.example/")
-		if withSession {
-			j.Headers = job.Headers{{Name: "Cookie", Value: "sid=1"}}
-		}
-		args, _ := command(t, j)
-		excluded := valuesOf(args, "-eid")
-		if len(excluded) != 1 {
-			t.Fatalf("args %q give -eid %q, want one list", args, excluded)
-		}
-		ids := strings.Split(excluded[0], ",")
+		ids := leftOutIDs(t, withSession)
 		for _, id := range plain {
 			if left := slices.Contains(ids, id); left != withSession {
 				t.Errorf("with a session %v, -eid %q leaves out %s: %v, want %v", withSession, ids, id, left, withSession)
@@ -173,6 +164,38 @@ func TestCommandWithASessionLeavesOutTemplatesThatNeedPlainHTTP(t *testing.T) {
 			t.Errorf("with a session %v, the run leaves out %q, not the off-scope templates", withSession, ids)
 		}
 	}
+}
+
+// nuclei sends the requests of a template that logs in with digest
+// authentication through a client that drops the -H headers, so in a session
+// scan they would reach the site without the owner's session. A session job
+// leaves those templates out. A job without a session runs them.
+func TestCommandWithASessionLeavesOutDigestAuthTemplates(t *testing.T) {
+	digest := []string{"CVE-2017-5689", "wildfly-default-login"}
+	for _, withSession := range []bool{true, false} {
+		ids := leftOutIDs(t, withSession)
+		for _, id := range digest {
+			if left := slices.Contains(ids, id); left != withSession {
+				t.Errorf("with a session %v, -eid %q leaves out %s: %v, want %v", withSession, ids, id, left, withSession)
+			}
+		}
+	}
+}
+
+// leftOutIDs returns the template ids of the -eid list of a Safe job, given
+// a session when withSession.
+func leftOutIDs(t *testing.T, withSession bool) []string {
+	t.Helper()
+	j := testJob(job.Safe, "https://site.example/")
+	if withSession {
+		j.Headers = job.Headers{{Name: "Cookie", Value: "sid=1"}}
+	}
+	args, _ := command(t, j)
+	excluded := valuesOf(args, "-eid")
+	if len(excluded) != 1 {
+		t.Fatalf("args %q give -eid %q, want one list", args, excluded)
+	}
+	return strings.Split(excluded[0], ",")
 }
 
 func TestCommandPassesHeadersButOmitsRaw(t *testing.T) {

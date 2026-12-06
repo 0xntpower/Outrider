@@ -112,6 +112,19 @@ var plainHTTPTemplates = []string{
 	"anonymous-distribution-point-sccm", // <target>:80 when the target's own port has no SCCM share
 }
 
+// digestAuthTemplates are the templates that log in with HTTP digest
+// authentication (digest-username). nuclei sends their requests through its
+// digest client, which drops the -H headers, so in a session job they would
+// reach the site without the owner's session: unauthenticated requests the
+// owner did not ask for. A session job leaves them out. A job without a
+// session runs them. These are every template of the pinned release that
+// sets digest-username, and the contract test, which fails a session job
+// whose requests lack the session, is how a release that adds one shows it.
+var digestAuthTemplates = []string{
+	"CVE-2017-5689",         // Intel AMT, digest login as admin
+	"wildfly-default-login", // WildFly's management console, digest login as admin
+}
+
 // severities maps nuclei's severities onto finding's. A template of unknown
 // severity, or none, is information.
 var severities = map[string]finding.Severity{
@@ -146,7 +159,7 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 	}
 	leftOut := offScopeTemplates
 	if len(j.Headers) > 0 {
-		leftOut = slices.Concat(offScopeTemplates, plainHTTPTemplates)
+		leftOut = slices.Concat(offScopeTemplates, plainHTTPTemplates, digestAuthTemplates)
 	}
 	proxyHost, proxyPort, err := j.ProxyAddress()
 	if err != nil {

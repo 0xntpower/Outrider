@@ -1,6 +1,7 @@
 import ipaddress
 import random
 
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -94,3 +95,52 @@ def test_override_without_ci_run_declares_volumes_bare_and_leaves_outrider_out()
 def test_override_without_volumes_has_no_volumes_section() -> None:
     doc = teststack.override("outrider-smoke-ab12", ["outrider"], SUBNETS, volumes=[])
     assert "volumes:" not in doc
+
+
+def request(
+    method: str, uri: str, *, at: float = 0.0, session: str = "", status: int = 200
+) -> teststack.Request:
+    return teststack.Request(time=at, method=method, uri=uri, session=session, status=status)
+
+
+def test_parse_requests_reads_each_line() -> None:
+    # Lines as nginx writes them to the request log. The last is a request
+    # line nginx could not parse, which it logs empty and answers with 400.
+    text = (
+        '{"time": 1796509353.558, "method": "POST", "uri": "/contact/send", "session": "", '
+        '"status": 200}\n'
+        '{"time": 1796509353.808, "method": "GET", "uri": "/contact?a=1", "session": "abc", '
+        '"status": 404}\n'
+        '{"time": 1796509353.9, "method": "", "uri": "", "session": "", "status": 400}\n'
+    )
+    assert teststack.parse_requests(text) == [
+        request("POST", "/contact/send", at=1796509353.558),
+        request("GET", "/contact?a=1", at=1796509353.808, session="abc", status=404),
+        request("", "", at=1796509353.9, status=400),
+    ]
+    assert teststack.parse_requests("") == []
+    assert request("GET", "/a?b=c").path() == "/a"
+    assert request("GET", "/a").path() == "/a"
+
+
+def test_parse_requests_rejects_a_line_that_is_not_a_request() -> None:
+    text = (
+        '{"time": 1.5, "method": "GET", "uri": "/", "session": "", "status": 200}\n{"time": "x"}\n'
+    )
+    with pytest.raises(ValueError, match="line 2"):
+        teststack.parse_requests(text)
+
+
+def test_submissions_finds_a_post_and_a_get_with_the_field() -> None:
+    # The test target's contact form, posted, and its action requested with
+    # its field in the query.
+    posted = request("POST", "/contact/send")
+    in_query = request("GET", "/contact/send?message=x")
+    requests = [
+        request("GET", "/contact/send"),
+        posted,
+        request("POST", "/search"),
+        in_query,
+        request("GET", "/contact"),
+    ]
+    assert teststack.submissions(requests) == [posted, in_query]

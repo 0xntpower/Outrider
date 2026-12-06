@@ -4,9 +4,10 @@ from pathlib import Path
 
 import pytest
 
-from tools.make import contract, scanners
+from tools.make import contract, scanners, teststack
 
 SAFE, ATTACK = contract.LEVELS
+SESSION = "s3cret"
 STATUS = {"job_id": "1-testssl", "state": "completed", "updated_at": "2026-12-03T10:00:00Z"}
 FINDINGS = [
     {"scanner": "testssl", "rule_id": "tls1", "host": "testtarget", "title": "TLS 1.0 offered"},
@@ -55,34 +56,223 @@ def test_parse_status_rejects_a_document_that_is_not_a_status(doc: str) -> None:
 
 def test_job_and_scope_documents_follow_the_contract() -> None:
     now = datetime(2026, 12, 3, 10, 0, 0, tzinfo=UTC)
-    job = json.loads(contract.job_document("nuclei", ATTACK, now))
+    job = json.loads(contract.job_document("nuclei", ATTACK, now, rate=20, session="s3cret"))
     assert job == {
         "id": "2-nuclei",
         "scan_id": 2,
         "scanner": "nuclei",
         "level": "attack",
         "urls": ["https://testtarget/"],
+        "headers": [{"name": "Cookie", "value": "outrider_session=s3cret"}],
         "proxy": "http://outrider-egress:3128",
         "deadline": "2026-12-03T10:40:00+00:00",
-        "rate": job["rate"],
+        "rate": {"requests_per_second": 20, "concurrency": 4},
     }
-    assert set(job["rate"]) == {"requests_per_second", "concurrency"}
+    # A job with a session reaches the target over HTTPS alone, as the
+    # server's scope for a session scan allows.
     assert json.loads(contract.scope_document(SAFE)) == {
         "scan_id": 1,
         "hosts": ["testtarget"],
-        "ports": [80, 443],
+        "ports": [443],
         "allow_oob": False,
-        "https_only": False,
+        "https_only": True,
     }
     assert json.loads(contract.scope_document(ATTACK))["allow_oob"] is True
 
 
-def test_load_expectations_reads_both_levels(tmp_path: Path) -> None:
-    path = tmp_path / scanners.DIR / "nuclei" / contract.EXPECT_FILE
-    path.parent.mkdir(parents=True)
-    path.write_text('[safe]\nrules = ["a"]\n\n[attack]\nrules = ["a", "b"]\n', encoding="utf-8")
-    assert contract.load_expectations(tmp_path, "nuclei") == {"safe": ("a",), "attack": ("a", "b")}
+def test_job_document_carries_the_session_and_the_rate() -> None:
+    now = datetime(2026, 12, 3, 10, 0, 0, tzinfo=UTC)
+    job = json.loads(contract.job_document("zap", SAFE, now, rate=2, session="s3cret"))
+    assert job["headers"] == [{"name": "Cookie", "value": "outrider_session=s3cret"}]
+    assert job["rate"] == {"requests_per_second": 2, "concurrency": 4}
 
-    path.write_text('[safe]\nrules = ["a"]\n', encoding="utf-8")
+
+def test_scope_document_is_https_only() -> None:
+    for level in contract.LEVELS:
+        scope = json.loads(contract.scope_document(level))
+        assert scope["ports"] == [443], level.name
+        assert scope["https_only"] is True, level.name
+        assert scope["allow_oob"] is level.allow_oob, level.name
+    assert not SAFE.allow_oob
+    assert ATTACK.allow_oob
+
+
+def write_expect(root: Path, text: str) -> None:
+    path = root / scanners.DIR / "nuclei" / contract.EXPECT_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def test_load_expectations_reads_both_levels(tmp_path: Path) -> None:
+    write_expect(tmp_path, '[safe]\nrules = ["a"]\n\n[attack]\nrules = ["a", "b"]\n')
+    assert contract.load_expectations(tmp_path, "nuclei") == contract.Expectations(
+        takes_session=True,
+        levels={
+            "safe": contract.LevelExpectation(rules=("a",)),
+            "attack": contract.LevelExpectation(rules=("a", "b")),
+        },
+    )
+
+    write_expect(tmp_path, '[safe]\nrules = ["a"]\n')
     with pytest.raises(ValueError, match=r"\[attack\]"):
         contract.load_expectations(tmp_path, "nuclei")
+
+
+def test_load_expectations_reads_paths_rates_and_takes_session(tmp_path: Path) -> None:
+    write_expect(
+        tmp_path,
+        "takes_session = false\n\n"
+        '[safe]\nrules = ["a"]\npaths = ["/api/js-only", "/contact"]\n'
+        "rate = 2\nrate_check = true\n\n"
+        '[attack]\nrules = ["b"]\nrate = 5\n',
+    )
+    assert contract.load_expectations(tmp_path, "nuclei") == contract.Expectations(
+        takes_session=False,
+        levels={
+            "safe": contract.LevelExpectation(
+                rules=("a",), paths=("/api/js-only", "/contact"), rate=2, rate_check=True
+            ),
+            "attack": contract.LevelExpectation(rules=("b",), rate=5),
+        },
+    )
+
+
+def test_load_expectations_defaults(tmp_path: Path) -> None:
+    write_expect(tmp_path, '[safe]\nrules = ["a"]\n\n[attack]\nrules = ["b"]\n')
+    assert contract.load_expectations(tmp_path, "nuclei") == contract.Expectations(
+        takes_session=True,
+        levels={
+            "safe": contract.LevelExpectation(rules=("a",), paths=(), rate=20, rate_check=False),
+            "attack": contract.LevelExpectation(rules=("b",), paths=(), rate=20, rate_check=False),
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("head", "level", "field"),
+    [
+        ("", "rate = 0", "rate"),
+        ("", 'rate = "2"', "rate"),
+        ("", "rate = true", "rate"),
+        ("", 'rate_check = "yes"', "rate_check"),
+        ("", 'paths = "/api/js-only"', "paths"),
+        ("takes_session = 1\n\n", "", "takes_session"),
+    ],
+)
+def test_load_expectations_rejects_a_bad_rate(
+    tmp_path: Path, head: str, level: str, field: str
+) -> None:
+    write_expect(tmp_path, f'{head}[safe]\nrules = ["a"]\n{level}\n\n[attack]\nrules = ["b"]\n')
+    # The message names the field, and rate's names no other.
+    with pytest.raises(ValueError, match=rf"\b{field}\b"):
+        contract.load_expectations(tmp_path, "nuclei")
+
+
+def requests_of(
+    *uris: str, session: str = SESSION, method: str = "GET", status: int = 200
+) -> list[teststack.Request]:
+    return [
+        teststack.Request(time=0.0, method=method, uri=uri, session=session, status=status)
+        for uri in uris
+    ]
+
+
+def requests_at(*times: float) -> list[teststack.Request]:
+    return [
+        teststack.Request(time=t, method="GET", uri="/", session=SESSION, status=200) for t in times
+    ]
+
+
+def problems_of(
+    requests: list[teststack.Request],
+    *,
+    level: contract.Level = SAFE,
+    expect: contract.LevelExpectation | None = None,
+    takes_session: bool = True,
+) -> list[str]:
+    return contract.request_problems(
+        level,
+        expect or contract.LevelExpectation(rules=()),
+        takes_session=takes_session,
+        requests=requests,
+        session=SESSION,
+    )
+
+
+def test_request_problems_name_a_missing_path() -> None:
+    expect = contract.LevelExpectation(rules=(), paths=("/api/js-only", "/contact"))
+    requests = requests_of("/", "/api/js-only?n=3")
+    [problem] = problems_of(requests, expect=expect)
+    assert "/contact" in problem
+    assert problems_of([*requests, *requests_of("/contact")], expect=expect) == []
+
+
+def test_request_problems_name_a_safe_submission_but_not_an_attack_one() -> None:
+    requests = [*requests_of("/", "/contact"), *requests_of("/contact/send", method="POST")]
+    [problem] = problems_of(requests, level=SAFE)
+    assert "POST /contact/send" in problem
+    assert problems_of(requests, level=ATTACK) == []
+
+
+def test_request_problems_name_requests_without_the_session() -> None:
+    without = requests_of(*(f"/page{n}" for n in range(7)), session="")
+    requests = [*requests_of("/"), *without, *requests_of("/x", session="other")]
+    [problem] = problems_of(requests)
+    assert "8 of 9 requests" in problem
+    # At most five of their URIs.
+    assert [f"/page{n}" in problem for n in range(7)] == [True] * 5 + [False] * 2
+    assert "/x" not in problem
+    assert problems_of(requests, takes_session=False) == []
+
+
+def test_request_problems_leave_rejected_requests_out_of_the_session_check() -> None:
+    # nginx answers 400 to a request it rejects at its request line or a
+    # header, before it reads the Cookie, so the log shows no session on it
+    # whatever the scanner sent.
+    rejected = [
+        *requests_of("", session="", method="", status=400),
+        *requests_of("/cs/x", session="", status=400),
+    ]
+    assert problems_of([*requests_of("/"), *rejected]) == []
+    [problem] = problems_of([*rejected, *requests_of("/management", session="", status=200)])
+    assert "1 of 1 requests" in problem
+    assert "/management" in problem
+    # Every other check reads the rejected lines too.
+    posted = requests_of("/contact/send", method="POST", status=400)
+    [submitted] = problems_of(posted, level=SAFE)
+    assert "POST /contact/send" in submitted
+    expect = contract.LevelExpectation(rules=(), paths=("/cs/x",))
+    assert problems_of(rejected, expect=expect) == []
+
+
+def test_request_problems_hold_the_rate() -> None:
+    expect = contract.LevelExpectation(rules=(), rate=2, rate_check=True)
+    burst = requests_at(0.0, 0.3, 0.6, 0.9)
+    [problem] = problems_of(burst, expect=expect)
+    assert "4" in problem
+    # Two a second for ten seconds.
+    steady = requests_at(*(n * 0.5 for n in range(21)))
+    assert problems_of(steady, expect=expect) == []
+    unchecked = contract.LevelExpectation(rules=(), rate=2)
+    assert problems_of(burst, expect=unchecked) == []
+
+
+def test_parse_refused_hosts_reads_egress_lines() -> None:
+    # Lines as egress appends them to /log/<scan id>.jsonl.
+    text = (
+        '{"scan_id":1,"host":"static.third-party.invalid","port":443,'
+        '"reason":"host out of scope","time":"2026-12-05T10:00:00Z"}\n'
+        '{"scan_id":1,"host":"testtarget","port":80,'
+        '"reason":"port not allowed","time":"2026-12-05T10:00:01Z"}\n'
+    )
+    assert contract.parse_refused_hosts(text) == {"static.third-party.invalid", "testtarget"}
+    assert contract.parse_refused_hosts("") == set()
+    with pytest.raises(ValueError, match="line 1"):
+        contract.parse_refused_hosts('{"scan_id":1,"port":443}\n')
+
+
+def test_refusal_problems_allow_the_target_and_the_third_party_host() -> None:
+    allowed = {"testtarget", "static.third-party.invalid"}
+    assert contract.refusal_problems(allowed) == []
+    [problem] = contract.refusal_problems({*allowed, "detectportal.firefox.com"})
+    assert "detectportal.firefox.com" in problem
