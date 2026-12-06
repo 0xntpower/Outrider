@@ -80,6 +80,31 @@ func TestCommandUsesProxyAndProxyDNS(t *testing.T) {
 	}
 }
 
+// A testssl.sh job is one step, testssl.sh's run over the job's TLS hosts, to
+// the job's deadline.
+func TestStepsAreTheWholeJob(t *testing.T) {
+	j := testJob("https://site.example/", "https://other.example:8443/")
+	steps, err := testssl.New().Steps(j)
+	if err != nil {
+		t.Fatalf("Steps: %v", err)
+	}
+	if len(steps) != 1 || steps[0].Name != "testssl.sh" || steps[0].Share != 1 {
+		t.Fatalf("steps = %+v, want one named testssl.sh with a share of 1", steps)
+	}
+	work := t.TempDir()
+	got, err := steps[0].Command(t.Context(), work, j.Deadline)
+	if err != nil {
+		t.Fatalf("the step's Command: %v", err)
+	}
+	want, err := testssl.New().Command(t.Context(), j, work)
+	if err != nil {
+		t.Fatalf("Command: %v", err)
+	}
+	if got.Path != want.Path || !slices.Equal(got.Args, want.Args) || got.Dir != want.Dir || !slices.Equal(got.Env, want.Env) {
+		t.Fatalf("the step runs %q %q in %q, want Command's %q %q in %q", got.Path, got.Args, got.Dir, want.Path, want.Args, want.Dir)
+	}
+}
+
 // job.Job.ProxyAddress's tests hold every proxy it refuses.
 func TestCommandRefusesABadProxy(t *testing.T) {
 	j := testJob("https://site.example/")
