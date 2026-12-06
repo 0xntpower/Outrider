@@ -20,9 +20,8 @@ const (
 	// crawler is katana's command, on the image's PATH.
 	crawler = "katana"
 	// crawlFile, in the work directory, is where katana writes each request
-	// it made and its response, body included, as a line of JSON. The
-	// requests carry the session, so the file never leaves work/, which the
-	// runner removes.
+	// it made and its response, body included and headers left out, as a
+	// line of JSON. It never leaves work/, which the runner removes.
 	crawlFile = "katana.jsonl"
 	// crawlShare is the part of the job's time the crawl may take. nuclei
 	// gets the rest.
@@ -144,6 +143,13 @@ func crawlCommand(j job.Job, work string, left time.Duration) (*exec.Cmd, error)
 		"-xhr",
 		"-jsonl",
 		"-o", filepath.Join(work, crawlFile),
+		// katana prints each result to its output as well as to crawlFile,
+		// and the runner logs that output. A request's headers carry the
+		// session, so no result holds a header or a raw message: the
+		// requests' endpoints, methods and bodies and the responses' status
+		// and bodies stay, and nothing katana writes quotes the session.
+		"-or",
+		"-eof", "headers",
 		"-ct", strconv.Itoa(perURL) + "s",
 		"-duc",
 		"-silent",

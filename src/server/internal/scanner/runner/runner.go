@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
@@ -496,18 +497,21 @@ func start(ctx context.Context, logger *slog.Logger, s Step, cmd *exec.Cmd, reda
 // the session. A tool may echo a header whole or in part, so the redactor
 // replaces each header's whole value and its secret pieces: the value of each
 // name=value pair of a Cookie, and the credentials after the scheme of an
-// Authorization or Proxy-Authorization header. Each goes as it stands, and URL-
-// and HTML-escaped. Names and schemes stay in clear, and so does a value or a
+// Authorization or Proxy-Authorization header. Each goes as it stands, URL-
+// and HTML-escaped, and as JSON writes it inside a string, with and without
+// the escapes of <, > and & that encoding/json adds by default, since a tool
+// that prints JSON, as katana does, escapes a ", a \ and a control character
+// in it. Names and schemes stay in clear, and so does a value or a
 // piece under minSecret bytes, which would match all over what it is applied
 // to: X-Tenant: 1 would rewrite every 1. Longer strings go first: at one
 // position the Replacer takes the first that matches, so a string that starts
 // another would leave the other's tail in clear.
 //
-// ponytail: exact strings of 4 bytes or more in those three forms only. A
-// shorter value or piece, a value a tool prints in another encoding (JSON's
-// \u escapes, Basic credentials decoded from base64), cut short or split
-// across lines gets through. That is why tool output is logged at debug level
-// alone.
+// ponytail: exact strings of 4 bytes or more in those five forms only. A
+// shorter value or piece, a value a tool prints in another encoding (Basic
+// credentials decoded from base64, a JSON encoder that escapes more than
+// encoding/json does), cut short or split across lines gets through. That is
+// why tool output is logged at debug level alone.
 func redactor(h job.Headers) *strings.Replacer {
 	seen := make(map[string]bool)
 	var secrets []string
@@ -515,7 +519,10 @@ func redactor(h job.Headers) *strings.Replacer {
 		if len(s) < minSecret {
 			return
 		}
-		for _, form := range []string{s, url.QueryEscape(s), url.PathEscape(s), html.EscapeString(s)} {
+		for _, form := range []string{
+			s, url.QueryEscape(s), url.PathEscape(s), html.EscapeString(s),
+			jsonString(s, true), jsonString(s, false),
+		} {
 			if form != "" && !seen[form] {
 				seen[form] = true
 				secrets = append(secrets, form)
@@ -534,6 +541,21 @@ func redactor(h job.Headers) *strings.Replacer {
 		pairs = append(pairs, s, redacted)
 	}
 	return strings.NewReplacer(pairs...)
+}
+
+// jsonString returns s as encoding/json writes it inside a string, without
+// the quotes, with <, > and & escaped when escapeHTML.
+func jsonString(s string, escapeHTML bool) string {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(escapeHTML)
+	if err := enc.Encode(s); err != nil {
+		// encoding/json fails only on a type or value it cannot encode, and
+		// every string encodes, whatever its bytes.
+		panic("runner: encode a string as JSON: " + err.Error())
+	}
+	quoted := strings.TrimSuffix(b.String(), "\n")
+	return quoted[1 : len(quoted)-1]
 }
 
 // secretPieces returns the parts of hd's value that a tool may echo on their
