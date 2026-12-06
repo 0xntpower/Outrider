@@ -194,7 +194,13 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 	}
 	args := []string{
 		"-l", list,
-		// The baked-in templates alone, and of those the HTTP ones.
+		// The baked-in templates alone, and of those the HTTP ones. nuclei
+		// 3.11.1's headless engine looks up each page's host itself and
+		// denies the page when the lookup fails (protocolstate's
+		// ValidateNFailRequest, through networkpolicy's ValidateHost), and the
+		// scan network resolves no names by design. It also reads a host
+		// without a dot as a path. Browser coverage comes from katana's crawl
+		// instead.
 		"-t", templatesDir,
 		"-pt", "http",
 		"-etags", tags,
