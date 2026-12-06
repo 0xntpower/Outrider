@@ -2,9 +2,8 @@
 // templates of the nuclei-templates release baked into its image against the
 // URLs a job names, and for katana, which crawls them first.
 //
-// A job runs two steps. katana crawls every start URL in the image's
-// Chromium, on a fifth of the job's time, and keeps what it fetched in the
-// work directory. nuclei then runs once over every start URL, to the job's
+// A job runs two steps. katana crawls every start URL, on a fifth of the
+// job's time, and keeps what it fetched in the work directory. nuclei then runs once over every start URL, to the job's
 // deadline. Every request goes through egress, which also resolves the
 // hosts' names, since the scan network resolves none. Neither tool fetches
 // templates or checks for updates. nuclei's findings land in a JSONL file in
@@ -12,10 +11,11 @@
 // what it found.
 //
 // A Safe job leaves out the intrusive, dos and fuzz templates and every
-// out-of-band check, and its crawl fills in no form. An Attack job runs the
-// intrusive templates and the out-of-band checks, which reach nuclei's
-// interactsh servers through egress, since egress admits them for an attack
-// scan alone, and its crawl fills in and submits forms. Neither runs the few
+// out-of-band check, and its crawl runs no browser and fills in no form. An
+// Attack job runs the intrusive templates and the out-of-band checks, which
+// reach nuclei's interactsh servers through egress, since egress admits them
+// for an attack scan alone, and its crawl runs in the image's Chromium and
+// fills in and submits forms. Neither runs the few
 // templates that reach outside every scan's scope (offScopeTemplates).
 package nuclei
 
@@ -203,7 +203,7 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 		// ValidateNFailRequest, through networkpolicy's ValidateHost), and the
 		// scan network resolves no names by design. It also reads a host
 		// without a dot as a path. Browser coverage comes from katana's crawl
-		// in this job and ZAP's Client Spider at Attack instead.
+		// in this job and ZAP's Client Spider instead, both at Attack alone.
 		"-t", templatesDir,
 		"-pt", "http",
 		"-etags", tags,

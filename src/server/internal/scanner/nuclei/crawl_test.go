@@ -87,21 +87,20 @@ func TestStepsCrawlWithKatanaFirst(t *testing.T) {
 func TestCrawlCommandSafe(t *testing.T) {
 	cmd, work := crawl(t, testJob(job.Safe, "https://site.example/", "http://site.example:8080/login?next=/"), 10*time.Minute)
 	args := cmd.Args[1:]
-	// Headless in the image's Chromium, every request through egress, one
-	// start URL and one page at a time, the start URL's host alone, script
-	// and XHR endpoints, each request and its response written as JSON
-	// without a header or a raw message, no update check and no colour.
+	// Every request through egress at the job's rate, one start URL and one
+	// page at a time, the start URL's host alone, endpoints in scripts, each
+	// request and its response written as JSON without a header or a raw
+	// message, no update check and no colour.
 	wantArgs(t, args, map[string]string{
-		"-list":               filepath.Join(work, "targets.txt"),
-		"-system-chrome-path": "/usr/bin/chromium",
-		"-proxy":              proxy,
-		"-rl":                 "20",
-		"-c":                  "1",
-		"-p":                  "1",
-		"-fs":                 "fqdn",
-		"-o":                  filepath.Join(work, "katana.jsonl"),
-		"-eof":                "headers",
-	}, "-headless", "-no-sandbox", "-jc", "-xhr", "-jsonl", "-or", "-duc", "-silent", "-nc")
+		"-list":  filepath.Join(work, "targets.txt"),
+		"-proxy": proxy,
+		"-rl":    "20",
+		"-c":     "1",
+		"-p":     "1",
+		"-fs":    "fqdn",
+		"-o":     filepath.Join(work, "katana.jsonl"),
+		"-eof":   "headers",
+	}, "-jc", "-jsonl", "-or", "-duc", "-silent", "-nc")
 	targets, err := os.ReadFile(filepath.Join(work, "targets.txt"))
 	if err != nil {
 		t.Fatal(err)
@@ -109,9 +108,12 @@ func TestCrawlCommandSafe(t *testing.T) {
 	if want := "https://site.example/\nhttp://site.example:8080/login?next=/\n"; string(targets) != want {
 		t.Errorf("targets.txt = %q, want %q", targets, want)
 	}
-	// Safe fills in no form. No level turns on the knowledge base, and the
-	// responses keep their bodies, which nuclei reads.
+	// Safe runs no browser, since katana's headless crawl clicks every
+	// <input type="submit"> it finds, which submits its form, and fills in
+	// no form. No level turns on the knowledge base, and the responses keep
+	// their bodies, which nuclei reads.
 	for _, flag := range []string{
+		"-headless", "-hl", "-hybrid", "-hh", "-system-chrome-path", "-no-sandbox", "-ho", "-xhr",
 		"-aff", "-automatic-form-fill", "-kb", "-knowledge-base", "-kb-secrets", "-kb-validate-secrets", "-kb-endpoints",
 		"-ob", "-omit-body", "-H",
 	} {
@@ -169,7 +171,7 @@ func TestCrawlDurationIsSharedByTheStartURLs(t *testing.T) {
 // egress, and Chromium fails each name itself, so no lookup is made and no
 // connection opened.
 func TestCrawlCommandFailsChromiumsOwnHosts(t *testing.T) {
-	cmd, _ := crawl(t, testJob(job.Safe, "https://site.example/"), 10*time.Minute)
+	cmd, _ := crawl(t, testJob(job.Attack, "https://site.example/"), 10*time.Minute)
 	options := valuesOf(cmd.Args, "-ho")
 	if len(options) != 2 {
 		t.Fatalf("-ho %q, want two", options)
@@ -194,11 +196,13 @@ func TestCrawlCommandFailsChromiumsOwnHosts(t *testing.T) {
 	}
 }
 
-func TestCrawlCommandAttackFillsForms(t *testing.T) {
+// At Attack katana crawls in the image's Chromium, which runs the pages'
+// scripts, so it finds the endpoints a script builds as it runs and the XHRs
+// it sends, and it fills in and submits each form it finds.
+func TestCrawlCommandAttackCrawlsInABrowserAndFillsForms(t *testing.T) {
 	cmd, _ := crawl(t, testJob(job.Attack, "https://site.example/"), 10*time.Minute)
-	if !slices.Contains(cmd.Args, "-aff") {
-		t.Errorf("args %q fill in no form", cmd.Args)
-	}
+	wantArgs(t, cmd.Args[1:], map[string]string{"-system-chrome-path": "/usr/bin/chromium", "-proxy": proxy},
+		"-headless", "-no-sandbox", "-xhr", "-aff", "-jc", "-or")
 	if slices.Contains(cmd.Args, "-kb") {
 		t.Errorf("args %q turn on the knowledge base", cmd.Args)
 	}
