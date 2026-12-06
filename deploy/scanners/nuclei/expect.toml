@@ -30,6 +30,12 @@
 # submitted at Safe covers both: the contact form's <button type="submit"> and
 # the account form's <input type="submit">, which a browser's click submits.
 #
+# Every contract job carries a session, so a request to a logout path, such
+# as the /logout the home page links to, fails it. katana's crawl puts every
+# logout path out of its scope (-cos) and never follows that link, the key
+# check and the fuzzing leave out the logout URLs katana found, and nuclei's
+# own run leaves out the templates that request a logout path.
+#
 # rate_check holds the job to its rate. nuclei's limiter, projectdiscovery's
 # ratelimit as nuclei 3.11.1 builds it, refills a bucket of rate tokens each
 # second, so one second that spans a refill can hold twice the rate: 38 at 20

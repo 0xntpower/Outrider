@@ -458,6 +458,39 @@ func TestPlanExcludesEveryURLOffTheHosts(t *testing.T) {
 	}
 }
 
+// A plan with a session excludes every URL on a path job.LogoutPath matches,
+// at both levels, so neither spider ever requests one, and the Client
+// Spider's strict scope check answers its browser's request to one itself, a
+// form's post included. A plan without a session excludes the URLs off its
+// hosts alone.
+func TestPlanWithASessionExcludesLogoutPaths(t *testing.T) {
+	for _, level := range []job.Level{job.Safe, job.Attack} {
+		j := testJob(level, 40*time.Minute, "https://a.example/")
+		if paths := buildPlan(t, j, "/job/work").Env.Contexts[0].ExcludePaths; len(paths) != 1 {
+			t.Errorf("%v without a session, exclude paths %q, want the one off the hosts", level, paths)
+		}
+		j.Headers = job.Headers{{Name: "Cookie", Value: "session=s3cr3t"}}
+		paths := buildPlan(t, j, "/job/work").Env.Contexts[0].ExcludePaths
+		if len(paths) != 2 || paths[1] != job.LogoutPath.String() {
+			t.Fatalf("%v with a session, exclude paths %q, want the one off the hosts and %q", level, paths, job.LogoutPath)
+		}
+		// ZAP matches an exclude path against the whole URL.
+		re := regexp.MustCompile(paths[1])
+		for u, want := range map[string]bool{
+			"https://a.example/logout":              true,
+			"https://a.example/Account/LogOff?r=/":  true,
+			"https://a.example:443/sign-out.php":    true,
+			"https://a.example/login":               false,
+			"https://a.example/search?next=/logout": false,
+			"https://logout.example/":               false,
+		} {
+			if got := re.MatchString(u); got != want {
+				t.Errorf("%v: the exclude path %q matches %q: %v, want %v", level, paths[1], u, got, want)
+			}
+		}
+	}
+}
+
 func TestPlanReplacerOnlyForHTTPS(t *testing.T) {
 	j := testJob(job.Attack, 40*time.Minute, "https://a.example/", "https://b.example:8443/")
 	j.Headers = job.Headers{

@@ -253,6 +253,53 @@ func TestParseStartURL(t *testing.T) {
 	}
 }
 
+// LogoutPath is the one pattern every adapter keeps a session job off, so no
+// scan with a session asks for the path that ends it. It reads a path alone,
+// as feroxbuster's words and the contract's request log give one, and a whole
+// URL, as ZAP's context and katana's crawl test one.
+func TestLogoutPath(t *testing.T) {
+	for _, p := range []string{
+		"/logout",
+		"/Account/LogOut",
+		"/auth/sign-out?next=/",
+		"/logout.php",
+		"/log-out",
+		"/log_out",
+		"/logoff",
+		"/signout",
+		"/sign_out",
+		"/SIGNOFF",
+		"/logout/",
+		"/user/logout#top",
+		"//a//logout",
+		"https://site.example/logout",
+		"https://site.example:8443/a/b/Logoff.aspx?x=1",
+	} {
+		if !job.LogoutPath.MatchString(p) {
+			t.Errorf("LogoutPath does not match %q", p)
+		}
+	}
+	for _, p := range []string{
+		"/blog/outdoors",
+		"/catalog/offers",
+		"/signup",
+		"/",
+		"/login",
+		"/log/out",
+		"/logouts",
+		"/logout-button",
+		"/lat_signout",
+		"/.bash_logout",
+		"/home?next=/logout",
+		"https://logout.example/",
+		"https://signout.example/home",
+	} {
+		if job.LogoutPath.MatchString(p) {
+			t.Errorf("LogoutPath matches %q", p)
+		}
+	}
+}
+
 // Proxy is the egress address every scanner sends through, which each passes
 // to its tool in a shape of its own, so it must be http://host:port and
 // nothing more. A comma in the host would split it into a list for nuclei.

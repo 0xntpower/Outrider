@@ -14,7 +14,8 @@
 // lacks many of common.txt's file names, and requests them again in each
 // directory it finds, two levels deep. Both send GET alone and
 // keep feroxbuster's wildcard filter on, so a catch-all route that answers
-// every path is reported once, not once a word.
+// every path is reported once, not once a word. A job with a session leaves
+// out the words of a logout path (job.LogoutPath), which would end it.
 package feroxbuster
 
 import (
@@ -128,12 +129,16 @@ func (a Adapter) Steps(j job.Job) ([]runner.Step, error) {
 		Phase: phase,
 		Share: 1,
 		Command: func(_ context.Context, work string, _ time.Time) (*exec.Cmd, error) {
+			lists, err := a.wordlistArgs(j, work)
+			if err != nil {
+				return nil, err
+			}
 			// The arguments are this adapter's own flags and the job's values,
 			// checked by args, each an argument of its own with no shell
 			// between. The results open with feroxbuster's configuration,
 			// session included, and stay in work/, which the runner removes
 			// with the job.
-			cmd := exec.Command(tool, slices.Concat(args, []string{"--output", filepath.Join(work, resultsFile)})...) //nolint:gosec,noctx // gosec G204: see above. noctx: the runner owns the process and stops it itself
+			cmd := exec.Command(tool, slices.Concat(args, lists, []string{"--output", filepath.Join(work, resultsFile)})...) //nolint:gosec,noctx // gosec G204: see above. noctx: the runner owns the process and stops it itself
 			// feroxbuster saves its state, session included, to its working
 			// directory on SIGINT. The runner stops it with SIGTERM, which
 			// ends it at once and saves nothing, and work/ goes either way.
@@ -146,11 +151,10 @@ func (a Adapter) Steps(j job.Job) ([]runner.Step, error) {
 	}}, nil
 }
 
-// args returns feroxbuster's arguments for j but its output file, and its
-// URLs as --stdin reads them, one per line.
-func (a Adapter) args(j job.Job) (args []string, targets string, err error) {
-	names, ok := wordlists[j.Level]
-	if !ok {
+// args returns feroxbuster's arguments for j but its wordlists and its
+// output file, and its URLs as --stdin reads them, one per line.
+func (Adapter) args(j job.Job) (args []string, targets string, err error) {
+	if _, ok := wordlists[j.Level]; !ok {
 		return nil, "", fmt.Errorf("the job's level %v is not one feroxbuster runs", j.Level)
 	}
 	proxyHost, proxyPort, err := j.ProxyAddress()
@@ -166,9 +170,6 @@ func (a Adapter) args(j job.Job) (args []string, targets string, err error) {
 		return nil, "", err
 	}
 	args = []string{"--stdin"}
-	for _, name := range names {
-		args = append(args, "--wordlist", filepath.Join(a.wordlists, name))
-	}
 	if j.Level == job.Attack {
 		args = append(args, "--depth", attackDepth)
 	} else {
@@ -199,6 +200,49 @@ func (a Adapter) args(j job.Job) (args []string, targets string, err error) {
 		args = append(args, "--headers="+h.Name+": "+h.Value)
 	}
 	return args, targets, nil
+}
+
+// wordlistArgs returns a --wordlist for each of the wordlists of j's level.
+// A job with a session reads a copy of each in work, without the words
+// job.LogoutPath matches as a path, such as common.txt's logoff, logout,
+// signoff and signout: many sites end the session on a GET of one. work goes
+// with the job.
+func (a Adapter) wordlistArgs(j job.Job, work string) ([]string, error) {
+	names := wordlists[j.Level]
+	args := make([]string, 0, 2*len(names))
+	for _, name := range names {
+		list := filepath.Join(a.wordlists, name)
+		if len(j.Headers) > 0 {
+			kept := filepath.Join(work, name)
+			if err := withoutLogout(list, kept); err != nil {
+				return nil, err
+			}
+			list = kept
+		}
+		args = append(args, "--wordlist", list)
+	}
+	return args, nil
+}
+
+// withoutLogout writes the wordlist at src to dst, but each word that
+// job.LogoutPath matches as a path. The image's lists are small, so each is
+// read whole.
+func withoutLogout(src, dst string) error {
+	b, err := os.ReadFile(src)
+	if err != nil {
+		return fmt.Errorf("read the wordlist: %w", err)
+	}
+	var kept strings.Builder
+	kept.Grow(len(b))
+	for line := range strings.Lines(string(b)) {
+		if !job.LogoutPath.MatchString("/" + strings.TrimRight(line, "\r\n")) {
+			kept.WriteString(line)
+		}
+	}
+	if err := os.WriteFile(dst, []byte(kept.String()), 0o600); err != nil {
+		return fmt.Errorf("write the wordlist: %w", err)
+	}
+	return nil
 }
 
 // targetLines returns the job's URLs as --stdin reads them, one per line.

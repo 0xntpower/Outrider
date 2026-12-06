@@ -92,7 +92,10 @@ type replacerRule struct {
 
 // Plan builds the Automation Framework plan that scans j's URLs and writes
 // ZAP's findings into work. Its one context holds the job's URLs, and each of
-// their hosts on any port, and excludes every other URL. Its jobs, in order:
+// their hosts on any port, and excludes every other URL. With a session it
+// also excludes every URL on a logout path (job.LogoutPath), which would end
+// the session: neither spider requests one, and the Client Spider's strict
+// scope check answers its browser's request to one itself. Its jobs, in order:
 // a replacer that sets the session's headers on every https request to those
 // hosts and takes them off every plain HTTP request, when the job has a
 // session, the traditional spider, at Attack the Client Spider, which crawls
@@ -119,12 +122,16 @@ func Plan(j job.Job, work string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	exclude := excludePaths(hosts)
+	if len(j.Headers) > 0 {
+		exclude = append(exclude, job.LogoutPath.String())
+	}
 	p := plan{Env: environment{
 		Contexts: []planContext{{
 			Name:         contextName,
 			URLs:         urls,
 			IncludePaths: includePaths(hosts),
-			ExcludePaths: excludePaths(hosts),
+			ExcludePaths: exclude,
 		}},
 		Parameters: planParameters{
 			FailOnError:      true,

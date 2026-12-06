@@ -52,10 +52,10 @@ func valuesOf(args []string, flag string) []string {
 }
 
 // run returns the arguments and the standard input of the one step's run for
-// j, and the work directory it runs in.
-func run(t *testing.T, j job.Job) (args []string, stdin, work string) {
+// j by a, and the work directory it runs in.
+func run(t *testing.T, a feroxbuster.Adapter, j job.Job) (args []string, stdin, work string) {
 	t.Helper()
-	steps, err := feroxbuster.New().Steps(j)
+	steps, err := a.Steps(j)
 	if err != nil {
 		t.Fatalf("Steps: %v", err)
 	}
@@ -134,7 +134,7 @@ func TestStepsSafe(t *testing.T) {
 	if len(steps) != 1 || steps[0].Name != "feroxbuster" || steps[0].Share != 1 || steps[0].Phase != "content discovery" {
 		t.Fatalf("steps = %+v, want one named feroxbuster with a share of 1", steps)
 	}
-	args, stdin, work := run(t, j)
+	args, stdin, work := run(t, feroxbuster.New(), j)
 	pairs := commonArgs(work)
 	pairs["--wordlist"] = "/wordlists/common.txt"
 	wantArgs(t, args, pairs, slices.Concat(commonFlags, []string{"--no-recursion"}), slices.Concat(neverFlags, []string{"--depth", "--headers"}))
@@ -146,7 +146,7 @@ func TestStepsSafe(t *testing.T) {
 // An Attack job adds raft-small-words.txt to Safe's common.txt, whose file
 // names, web.config among them, it lacks.
 func TestStepsAttackRecursesTwoDeep(t *testing.T) {
-	args, _, work := run(t, testJob(job.Attack, "https://site.example/"))
+	args, _, work := run(t, feroxbuster.New(), testJob(job.Attack, "https://site.example/"))
 	pairs := commonArgs(work)
 	pairs["--depth"] = "2"
 	wantArgs(t, args, pairs, commonFlags, slices.Concat(neverFlags, []string{"--no-recursion"}))
@@ -161,7 +161,7 @@ func TestStepsAttackRecursesTwoDeep(t *testing.T) {
 func TestStepsPassTheSession(t *testing.T) {
 	j := testJob(job.Safe, "https://site.example/")
 	j.Headers = append(slices.Clone(fixtureSession), job.Header{Name: "-Odd", Value: "a, b"})
-	args, _, _ := run(t, j)
+	args, _, _ := run(t, feroxbuster.NewWithWordlists(wordlists(t)), j)
 	var got []string
 	for _, arg := range args {
 		if value, ok := strings.CutPrefix(arg, "--headers="); ok {
@@ -178,6 +178,64 @@ func TestStepsPassTheSession(t *testing.T) {
 	}
 	if slices.Contains(args, "--headers") || slices.Contains(args, "-H") {
 		t.Errorf("args %q pass a header as a separate argument", args)
+	}
+}
+
+// SecLists 2026.2's common.txt, the Safe wordlist, holds logoff, logout,
+// signoff and signout, and many sites end the session on a GET of one. A job
+// with a session reads a copy of each wordlist in its work directory, which
+// the runner removes, without the words job.LogoutPath matches as a path, and
+// keeps every other word, lat_signout among them. A job without a session
+// reads the image's lists as they are.
+func TestWordlistWithASessionLeavesOutLogout(t *testing.T) {
+	dir := t.TempDir()
+	lists := map[string]string{
+		"common.txt":           "admin\nlat_signout\nlogoff\nlogin\nlogout\nsignoff\nsignout\nsignup\n",
+		"raft-small-words.txt": "LogOut\nlog_out\nSign-Out\nlogout.php\nlogo\nblog",
+	}
+	for name, words := range lists {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(words), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kept := map[string]string{
+		"common.txt":           "admin\nlat_signout\nlogin\nsignup\n",
+		"raft-small-words.txt": "logo\nblog",
+	}
+	j := testJob(job.Attack, "https://site.example/")
+	j.Headers = fixtureSession
+	args, _, work := run(t, feroxbuster.NewWithWordlists(dir), j)
+	want := []string{filepath.Join(work, "common.txt"), filepath.Join(work, "raft-small-words.txt")}
+	if got := valuesOf(args, "--wordlist"); !slices.Equal(got, want) {
+		t.Fatalf("args %q give --wordlist %q, want the copies %q", args, got, want)
+	}
+	for name, words := range kept {
+		if b, err := os.ReadFile(filepath.Join(work, name)); err != nil || string(b) != words {
+			t.Errorf("the copy of %s holds %q, %v, want %q", name, b, err, words)
+		}
+		if b, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(b) != lists[name] {
+			t.Errorf("the image's %s holds %q, %v, want it whole", name, b, err)
+		}
+	}
+
+	j.Headers = nil
+	args, _, work = run(t, feroxbuster.NewWithWordlists(dir), j)
+	want = []string{filepath.Join(dir, "common.txt"), filepath.Join(dir, "raft-small-words.txt")}
+	if got := valuesOf(args, "--wordlist"); !slices.Equal(got, want) {
+		t.Errorf("without a session, args %q give --wordlist %q, want the image's %q", args, got, want)
+	}
+	if entries, err := os.ReadDir(work); err != nil || len(entries) != 0 {
+		t.Errorf("without a session, the work directory holds %v, %v, want nothing", entries, err)
+	}
+
+	// A session job whose wordlist cannot be read never runs.
+	j.Headers = fixtureSession
+	steps, err := feroxbuster.NewWithWordlists(t.TempDir()).Steps(j)
+	if err != nil {
+		t.Fatalf("Steps: %v", err)
+	}
+	if cmd, err := steps[0].Command(t.Context(), t.TempDir(), j.Deadline); err == nil {
+		t.Errorf("the step's Command = %q, want an error for the missing wordlist", cmd.Args)
 	}
 }
 
