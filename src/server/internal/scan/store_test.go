@@ -13,6 +13,7 @@ import (
 
 	"outrider/internal/platform/db"
 	"outrider/internal/scan"
+	"outrider/internal/scanner/feroxbuster"
 	"outrider/internal/scanner/job"
 	"outrider/internal/scanner/nuclei"
 	"outrider/internal/scanner/testssl"
@@ -22,7 +23,7 @@ import (
 
 // scanners are the bundled scanners, by their adapters' names, in an order
 // that is not sorted, so a test can tell Enqueue's order from the names'.
-var scanners = []string{zap.Name, nuclei.Name, testssl.Name}
+var scanners = []string{zap.Name, nuclei.Name, testssl.Name, feroxbuster.Name}
 
 // openDB opens a migrated database in a fresh temporary directory and closes
 // it when the test ends.

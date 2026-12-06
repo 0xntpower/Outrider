@@ -51,6 +51,7 @@ import (
 	"outrider/internal/platform/logging"
 	"outrider/internal/platform/safego"
 	"outrider/internal/scan"
+	"outrider/internal/scanner/feroxbuster"
 	"outrider/internal/scanner/job"
 	"outrider/internal/scanner/nuclei"
 	"outrider/internal/scanner/testssl"
@@ -116,7 +117,7 @@ func run(args []string) int {
 // scanners are the bundled scanners. Each has its job directory under
 // OUTRIDER_JOBS_DIR by its adapter's name, the name its runner and its
 // findings carry.
-var scanners = []string{nuclei.Name, testssl.Name, zap.Name}
+var scanners = []string{feroxbuster.Name, nuclei.Name, testssl.Name, zap.Name}
 
 // config is the server's environment, validated.
 type config struct {

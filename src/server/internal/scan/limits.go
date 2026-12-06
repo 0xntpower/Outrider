@@ -33,11 +33,11 @@ type limitKey struct {
 
 // gentle is the rate of every job: 20 requests a second, 4 at a time. It is
 // the rate the contract tests ran each scanner at, under a seventh of
-// nuclei's own default of 150 a second. ZAP and nuclei run side by side, so a
-// site sees about 40 a second from the two, which a small production site
-// carries. 20 divides 1000, so ZAP's limiter, which spaces requests in whole
-// milliseconds, keeps to it exactly. Any rate stays at most 1000 a second,
-// since ZAP reads more as no limit at all.
+// nuclei's own default of 150 a second. ZAP, nuclei and feroxbuster run side
+// by side, so a site sees about 60 a second from the three, which a small
+// production site carries. 20 divides 1000, so ZAP's limiter, which spaces
+// requests in whole milliseconds, keeps to it exactly. Any rate stays at most
+// 1000 a second, since ZAP reads more as no limit at all.
 var gentle = job.Rate{RequestsPerSecond: 20, Concurrency: 4}
 
 // limits is the table LimitsFor reads, with the reason for each number.
@@ -71,4 +71,22 @@ var limits = map[limitKey]Limits{
 	// keeps its job's rate positive.
 	{scanner: "testssl", level: job.Safe}:   {Deadline: 10 * time.Minute, Rate: gentle},
 	{scanner: "testssl", level: job.Attack}: {Deadline: 10 * time.Minute, Rate: gentle},
+	// At Safe feroxbuster requests each of common.txt's 4,751 words in the
+	// start URL's directory and goes no deeper, about 4 minutes at 20 a
+	// second: a run in the contract's test stack sent the test target 4,760
+	// requests in 245 s. 20 minutes is five times that, so a site that
+	// answers 8 a second still finishes, in 10. It scans a job's start URLs
+	// one after another.
+	{scanner: "feroxbuster", level: job.Safe}: {Deadline: 20 * time.Minute, Rate: gentle},
+	// At Attack it requests raft-small-words.txt's 43,007 words with
+	// common.txt's, 43,897 once each, about 37 minutes at 20 a second, and
+	// then again in each directory it finds there (depth 2). A run in the
+	// contract's test stack scanned four directories of the test target,
+	// 175,621 requests in 356 s at 500 a second, which take 2 hours 26
+	// minutes at 20. The deadline is ZAP's Attack deadline, so feroxbuster
+	// never makes a scan longer. It finishes the start URL's directory and two
+	// under it at 20 a second, or the first alone at 8 (91 minutes). A site
+	// with more directories ends timed out with the paths found so far, since
+	// the recursion's time grows with every directory it finds.
+	{scanner: "feroxbuster", level: job.Attack}: {Deadline: 2 * time.Hour, Rate: gentle},
 }
