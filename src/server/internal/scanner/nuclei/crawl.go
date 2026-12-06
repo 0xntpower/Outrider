@@ -179,17 +179,16 @@ func backgroundArgs() []string {
 	}
 }
 
-// crawlSessionArgs returns one -H per session header. katana splits a -H
-// value at each comma a backslash does not escape, so each comma goes
-// escaped. A Cookie becomes cookies of the start URL's host, which Chromium
-// sends on every request to it, and katana adds every other header to each
-// request inside the crawl's scope alone. The runner has checked the session
-// with job.ValidateHeaders, which refuses a # that katana would cut a header
-// at.
+// crawlSessionArgs returns one -H per session header, which katana takes
+// whole, commas and quotes included. A Cookie becomes cookies of the start
+// URL's host, which Chromium sends on every request to it, and katana adds
+// every other header to each request inside the crawl's scope alone. The
+// runner has checked the session with job.ValidateHeaders, which refuses a #
+// that katana would cut a header at.
 func crawlSessionArgs(h job.Headers) []string {
 	args := make([]string, 0, 2*len(h))
 	for _, hd := range h {
-		args = append(args, "-H", hd.Name+": "+strings.ReplaceAll(hd.Value, ",", `\,`))
+		args = append(args, "-H", hd.Name+": "+hd.Value)
 	}
 	return args
 }
