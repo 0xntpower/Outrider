@@ -246,9 +246,7 @@ def scan_problems(
         for r in scan.refusals
         if r.host != teststack.THIRD_PARTY_HOST
     )
-    problems.extend(
-        f"the Safe scan submitted a form: {r.method} {r.uri}" for r in submitted
-    )
+    problems.extend(f"the Safe scan submitted a form: {r.method} {r.uri}" for r in submitted)
     return problems
 
 
