@@ -172,7 +172,7 @@ internal/
   scanner/           # the scanner side
     job/             #   the job contract shared by the server and the runner
     runner/          #   the runner loop
-    zap/ nuclei/ testssl/   # one adapter per scanner
+    zap/ nuclei/ testssl/ feroxbuster/   # one adapter per scanner
   egress/            # scope file, address policy, refusal log, proxy
   report/            # the HTML export
   platform/          # buildinfo, db, httpguard, httpjson, httpserve, logging, safego

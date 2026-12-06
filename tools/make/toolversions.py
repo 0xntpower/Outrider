@@ -8,11 +8,14 @@ and NODE_IMAGE tags to GO_VERSION and NODE_VERSION. It only reads files, so it c
 well under a second wherever the gate runs. A consumer that does not exist yet
 is skipped: there is nothing to drift.
 
-A scanner's upstream image is pinned in deploy/scanners/scanners.toml instead,
+A scanner's upstream build is pinned in deploy/scanners/scanners.toml instead,
 which only /scanner-upgrade moves. Each deploy/scanners/<name>/Dockerfile takes
-that image as ARG SCANNER_IMAGE, and nuclei's takes its templates release as
-ARG TEMPLATES_VERSION and TEMPLATES_SHA256. check_versions holds each to the
-scanner's entry, and every entry to having a Dockerfile.
+an upstream image as ARG SCANNER_IMAGE, or a release file as ARG
+SCANNER_VERSION, RELEASE_FILE and RELEASE_FILE_SHA256. nuclei's takes its
+templates release as ARG TEMPLATES_VERSION and TEMPLATES_SHA256, and
+feroxbuster's its wordlists as ARG WORDLISTS_VERSION, WORDLIST_SAFE_SHA256 and
+WORDLIST_ATTACK_SHA256. check_versions holds each to the scanner's entry, and
+every entry to having a Dockerfile.
 
 Imported on the host through cli.py, so it stays on the standard library and
 Python 3.11.
@@ -275,9 +278,11 @@ def _check_scanner_dockerfile(
     manifest: Mapping[str, str],
 ) -> list[str]:
     """A scanner's Dockerfile: its base images as every Dockerfile's, except
-    ARG SCANNER_IMAGE, which with ARG TEMPLATES_VERSION and TEMPLATES_SHA256
-    must equal the scanner's entry in scanners.toml. Only an ARG with a default
-    pins anything: a bare `ARG KEY` in a stage brings the global into scope."""
+    ARG SCANNER_IMAGE, which with the release file, templates and wordlist
+    ARGs must equal the scanner's entry in scanners.toml. An ARG for a field
+    the entry leaves out must not be there. SCANNER_VERSION is held only for a
+    release file, which the version names. Only an ARG with a default pins
+    anything: a bare `ARG KEY` in a stage brings the global into scope."""
     problems = _check_dockerfile(rel, text, manifest, exempt=(_SCANNER_IMAGE_ARG,))
     if pins is None:
         return problems
@@ -287,11 +292,18 @@ def _check_scanner_dockerfile(
             f"{rel} builds the scanner {name}, which has no entry in {scanners.MANIFEST}"
         )
         return problems
-    pinned = (
+    pinned = [
         (_SCANNER_IMAGE_ARG, "image@digest", pin.ref()),
+        ("RELEASE_FILE", "release_file", pin.release_file),
+        ("RELEASE_FILE_SHA256", "release_file_sha256", pin.release_file_sha256),
         ("TEMPLATES_VERSION", "templates_version", pin.templates_version),
         ("TEMPLATES_SHA256", "templates_sha256", pin.templates_sha256),
-    )
+        ("WORDLISTS_VERSION", "wordlists_version", pin.wordlists_version),
+        ("WORDLIST_SAFE_SHA256", "wordlist_safe_sha256", pin.wordlist_safe_sha256),
+        ("WORDLIST_ATTACK_SHA256", "wordlist_attack_sha256", pin.wordlist_attack_sha256),
+    ]
+    if pin.release_file:
+        pinned.append(("SCANNER_VERSION", "version", pin.version))
     defaults = _arg_defaults(text)
     for key, field, want in pinned:
         entry_says = (

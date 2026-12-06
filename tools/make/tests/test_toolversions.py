@@ -246,3 +246,91 @@ def test_unreadable_scanners_manifest_is_a_problem(tmp_path: Path) -> None:
     write_scanner_tree(tmp_path, "[[scanner]]\nname = 'nuclei'\n", {})
     [problem] = toolversions.check_versions(tmp_path)
     assert SCANNERS_TOML in problem
+
+
+FEROXBUSTER_DOCKERFILE = "deploy/scanners/feroxbuster/Dockerfile"
+FEROXBUSTER_ENTRY = """
+[[scanner]]
+name = "feroxbuster"
+releases = "github:epi052/feroxbuster"
+channel = "stable"
+version = "9.9.9"
+release_file = "x86_64-linux-feroxbuster.tar.gz"
+release_file_sha256 = "ddd"
+wordlists_version = "2099.1"
+wordlist_safe_sha256 = "eee"
+wordlist_attack_sha256 = "fff"
+"""
+FEROXBUSTER_ARGS = {
+    "SCANNER_VERSION": "9.9.9",
+    "RELEASE_FILE": "x86_64-linux-feroxbuster.tar.gz",
+    "RELEASE_FILE_SHA256": "ddd",
+    "WORDLISTS_VERSION": "2099.1",
+    "WORDLIST_SAFE_SHA256": "eee",
+    "WORDLIST_ATTACK_SHA256": "fff",
+}
+
+
+def feroxbuster_dockerfile(**changes: str | None) -> str:
+    """feroxbuster's Dockerfile with FEROXBUSTER_ARGS, each changed or, when
+    None, left out."""
+    args = {**FEROXBUSTER_ARGS, **changes}
+    lines = [f"ARG GO_IMAGE={GO_IMAGE}"]
+    lines.extend(f"ARG {key}={value}" for key, value in args.items() if value is not None)
+    lines.extend(["FROM ${GO_IMAGE} AS runner", "ARG SCANNER_VERSION", ""])
+    return "\n".join(lines)
+
+
+def test_scanner_release_file_dockerfile_matching_its_entry_is_clean(tmp_path: Path) -> None:
+    write_scanner_tree(
+        tmp_path, FEROXBUSTER_ENTRY, {FEROXBUSTER_DOCKERFILE: feroxbuster_dockerfile()}
+    )
+    assert toolversions.check_versions(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("changes", "key", "says"),
+    [
+        ({"SCANNER_VERSION": "9.9.8"}, "SCANNER_VERSION", "version"),
+        ({"RELEASE_FILE": "x86-linux-feroxbuster.zip"}, "RELEASE_FILE", "release_file"),
+        ({"RELEASE_FILE_SHA256": "ccc"}, "RELEASE_FILE_SHA256", "release_file_sha256"),
+        ({"RELEASE_FILE_SHA256": None}, "RELEASE_FILE_SHA256", "release_file_sha256"),
+        ({"SCANNER_IMAGE": NUCLEI_REF}, "SCANNER_IMAGE", "feroxbuster has no image@digest"),
+    ],
+    ids=["version", "file", "sha256", "missing", "an-image-as-well"],
+)
+def test_scanner_release_file_args_must_match(
+    tmp_path: Path, changes: dict[str, str | None], key: str, says: str
+) -> None:
+    write_scanner_tree(
+        tmp_path, FEROXBUSTER_ENTRY, {FEROXBUSTER_DOCKERFILE: feroxbuster_dockerfile(**changes)}
+    )
+    [problem] = toolversions.check_versions(tmp_path)
+    assert FEROXBUSTER_DOCKERFILE in problem
+    assert f"ARG {key}" in problem
+    assert says in problem
+
+
+@pytest.mark.parametrize(
+    "key", ["WORDLISTS_VERSION", "WORDLIST_SAFE_SHA256", "WORDLIST_ATTACK_SHA256"]
+)
+def test_scanner_wordlist_args_must_match(tmp_path: Path, key: str) -> None:
+    write_scanner_tree(
+        tmp_path,
+        FEROXBUSTER_ENTRY,
+        {FEROXBUSTER_DOCKERFILE: feroxbuster_dockerfile(**{key: "stale"})},
+    )
+    [problem] = toolversions.check_versions(tmp_path)
+    assert f"ARG {key}=stale" in problem
+    assert key.lower() in problem
+
+
+def test_scanner_image_dockerfile_must_not_take_a_release_file(tmp_path: Path) -> None:
+    write_scanner_tree(
+        tmp_path,
+        NUCLEI_ENTRY,
+        {NUCLEI_DOCKERFILE: nuclei_dockerfile() + "ARG RELEASE_FILE_SHA256=ddd\n"},
+    )
+    [problem] = toolversions.check_versions(tmp_path)
+    assert "ARG RELEASE_FILE_SHA256=ddd" in problem
+    assert "nuclei has no release_file_sha256" in problem

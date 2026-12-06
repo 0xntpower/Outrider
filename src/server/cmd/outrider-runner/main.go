@@ -31,6 +31,7 @@ import (
 
 	"outrider/internal/platform/buildinfo"
 	"outrider/internal/platform/logging"
+	"outrider/internal/scanner/feroxbuster"
 	"outrider/internal/scanner/job"
 	"outrider/internal/scanner/nuclei"
 	"outrider/internal/scanner/runner"
@@ -53,9 +54,10 @@ const (
 
 // adapters maps each OUTRIDER_SCANNER value to its adapter's constructor.
 var adapters = map[string]func() runner.Adapter{
-	nuclei.Name:  func() runner.Adapter { return nuclei.New() },
-	testssl.Name: func() runner.Adapter { return testssl.New() },
-	zap.Name:     func() runner.Adapter { return zap.New() },
+	feroxbuster.Name: func() runner.Adapter { return feroxbuster.New() },
+	nuclei.Name:      func() runner.Adapter { return nuclei.New() },
+	testssl.Name:     func() runner.Adapter { return testssl.New() },
+	zap.Name:         func() runner.Adapter { return zap.New() },
 }
 
 func main() {

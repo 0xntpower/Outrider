@@ -1,0 +1,31 @@
+# What feroxbuster must report on the test target, deploy/testtarget, in its
+# contract test (`make.py scanners test feroxbuster`). Rule ids are the
+# adapter's own. Each comes from one of the target's deliberate weaknesses:
+#
+#   sensitive-file   /web.config, linked from nowhere and a line of
+#                    common.txt, which both levels request, is served.
+#   discovered-path  /app, linked from nowhere, which redirects to /app/, a
+#                    single-page catch-all, and the other paths the
+#                    wordlists name.
+#
+# The wildcard filter keeps every path under /app/ but /app/ itself out,
+# which the adapter's fixture tests pin.
+
+# No rate_check: feroxbuster goes past its rate limit in short bursts. The
+# requests it sends first in each directory, to the directory itself and its
+# wildcard probes, are not limited, its limiter starts each directory with a
+# burst, and at 500 a second it also ran ahead mid-directory. A contract run's
+# busiest second held 25 at Safe's 20, and recorded Attack runs at 500 held
+# 515 to 563.
+
+[safe]
+rules = ["discovered-path", "sensitive-file"]
+
+[attack]
+rules = ["discovered-path", "sensitive-file"]
+# An Attack job requests 43,897 words, raft-small-words.txt with common.txt,
+# in the start URL's directory and again in each directory it finds there. At
+# the default 20 a second that is 37 minutes for the first directory alone,
+# past the contract's 40 minute budget once it recurses, so the job runs at
+# 500.
+rate = 500

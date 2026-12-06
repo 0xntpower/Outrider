@@ -12,12 +12,16 @@ tests.
 ## What it relies on
 
 - **`deploy/scanners/scanners.toml`**, one `[[scanner]]` table per scanner:
-  `name`, `image` (the upstream image as `repo:tag`), `releases`
-  (`"github:<owner>/<repo>"` or `"registry"`), `channel`, `version` and
-  `digest`, and for nuclei `templates_version` and `templates_sha256`, the
-  nuclei-templates release baked into its image. The comment at the top of
-  the file defines each field. `make.py pins` holds each scanner's Dockerfile
-  to its entry.
+  `name`, `releases` (`"github:<owner>/<repo>"` or `"registry"`), `channel`
+  and `version`, and the upstream build in one of two forms: `image` (the
+  upstream image as `repo:tag`) and `digest`, or, for a scanner whose upstream
+  image lags its releases, `release_file` (a GitHub release asset's name) and
+  `release_file_sha256`. nuclei adds `templates_version` and
+  `templates_sha256`, the nuclei-templates release baked into its image, and
+  feroxbuster `wordlists_version`, `wordlist_safe_sha256` and
+  `wordlist_attack_sha256`, the SecLists release and the two wordlists baked
+  into its. The comment at the top of the file defines each field.
+  `make.py pins` holds each scanner's Dockerfile to its entry.
 - **The channel rule:** `lts` when the project publishes an LTS line, and then
   the newest release on that line. Otherwise `stable`: the newest stable
   release, never a pre-release, nightly or weekly build. Most scanners publish
@@ -50,7 +54,7 @@ import tomllib
 with open("deploy/scanners/scanners.toml", "rb") as f:
     scanners = tomllib.load(f).get("scanner", [])
 for s in scanners:
-    print(s["name"], s["image"], s["releases"], s["channel"], s["version"], s["digest"])
+    print(*(f"{k}={v}" for k, v in s.items()))
 if not scanners:
     print("no scanner is bundled yet")
 PY
@@ -109,8 +113,8 @@ output.
 For each scanner that moves:
 
 1. Change `version` in its `scanners.toml` entry, and the tag in `image` when
-   the version is part of it. Resolve the new digest from the registry, never
-   by hand:
+   the version is part of it. For an entry with an `image`, resolve the new
+   digest from the registry, never by hand:
 
    ```bash
    docker buildx imagetools inspect <repo>:<tag> --format '{{json .Manifest}}'
@@ -139,6 +143,39 @@ For each scanner that moves:
 
    Move the Dockerfile's `ARG TEMPLATES_VERSION` and `ARG TEMPLATES_SHA256`
    to the same two values. `python make.py pins` fails until they match.
+
+   An entry with `release_file` in place of `image` and `digest`, as
+   feroxbuster's, is built from a file of the GitHub release its `version`
+   names. Read the SHA-256 GitHub records for that asset of the new release,
+   whose tag may carry a `v` the version leaves out, then download the asset
+   and check it hashes the same, so a changed record never goes in unchecked:
+
+   ```bash
+   gh api 'repos/<owner>/<repo>/releases/tags/<tag>' \
+     --jq '.assets[] | select(.name == "<release_file>") | .digest'
+   curl -fsSL 'https://github.com/<owner>/<repo>/releases/download/<tag>/<release_file>' | sha256sum
+   ```
+
+   If the release no longer has an asset of that name, stop and read its
+   asset list: the build has moved, and the Dockerfile's unpacking with it.
+   Put the SHA-256, without the `sha256:` GitHub writes before it, in
+   `release_file_sha256`, and move the Dockerfile's
+   `ARG SCANNER_VERSION` and `ARG RELEASE_FILE_SHA256` with `version` and it.
+
+   feroxbuster's wordlists move with feroxbuster. Take the newest
+   `danielmiessler/SecLists` release by the `stable` rule, as in Step 2, and
+   put its tag in `wordlists_version`. Hash both files at that tag and put
+   them in `wordlist_safe_sha256` and `wordlist_attack_sha256`:
+
+   ```bash
+   for f in common.txt raft-small-words.txt
+   do
+     curl -fsSL "https://raw.githubusercontent.com/danielmiessler/SecLists/<tag>/Discovery/Web-Content/$f" | sha256sum
+   done
+   ```
+
+   Move the Dockerfile's `ARG WORDLISTS_VERSION`, `ARG WORDLIST_SAFE_SHA256`
+   and `ARG WORDLIST_ATTACK_SHA256` to the same three values.
 
 2. Rebuild the images:
 

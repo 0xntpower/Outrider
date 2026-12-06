@@ -95,8 +95,8 @@ Dropped during the build (2026-12-06). nuclei 3.11.1's headless engine looks up 
 
 ### A3. feroxbuster, a fourth scanner
 
-- New image `ghcr.io/0xntpower/outrider-feroxbuster` from the digest-pinned official `epi052/feroxbuster`, with the runner, uid 65532, a read-only root and a job volume `job-feroxbuster`, like the other scanners. `scanners.toml` pins it and `/scanner-upgrade` moves it.
-- Safe: SecLists `common.txt` (4,751 words, pinned by checksum), no recursion, GETs only. Attack: `raft-small-words.txt` (43,007 words), recursion depth 2.
+- New image `ghcr.io/0xntpower/outrider-feroxbuster` built from the official release binary pinned by checksum, on distroless static, because the upstream image `epi052/feroxbuster` lags the releases, with the runner, uid 65532, a read-only root and a job volume `job-feroxbuster`, like the other scanners. `scanners.toml` pins it and `/scanner-upgrade` moves it.
+- Safe: SecLists `common.txt` (4,751 words, pinned by checksum), no recursion, GETs only. Attack: `raft-small-words.txt` (43,007 words) with `common.txt`, whose file names (`web.config`, `.env`) it lacks, 43,897 words together, recursion depth 2.
 - `--silent` so it makes no update check, `--proxy`, `--headers` for the session, `--rate-limit` and `--threads` from the job's rate, `--time-limit` from the deadline, scope limited to the job's hosts, wildcard filtering on (catch-all routes of single-page sites answer 200 to every path).
 - Findings: one rule per kind (a discovered path, and a higher severity for backup and configuration extensions), collapsed per host with the paths as locations, as the finding model already does.
 - Limits: Safe 20 minutes per start URL, Attack 2 hours.
