@@ -43,14 +43,15 @@ const (
 )
 
 // backgroundHosts are the hosts Chromium sends requests of its own to,
-// whatever page it loads, which katana's switches do not stop: network
-// time, the account list, the GCM check-in, the autofill server, the
-// optimization models and the search page's prefetch. Through egress each
-// would be refused and listed against the scan. backgroundArgs sends them
-// direct and has Chromium fail each name itself, so no lookup is made and
-// no connection opened. The cost is that a page's own request to one of
-// them fails in the browser instead of being listed as refused. A Chromium
-// that adds a host shows as a refusal in the contract test.
+// which katana's switches do not stop: network time, the account list, the
+// GCM check-in, the autofill server, the optimization models and the search
+// page's prefetch, whatever page it loads, and its connectivity check, which
+// a contract run saw while a navigation after a form post hung. Through
+// egress each would be refused and listed against the scan. backgroundArgs
+// sends them direct and has Chromium fail each name itself, so no lookup is
+// made and no connection opened. The cost is that a page's own request to
+// one of them fails in the browser instead of being listed as refused. A
+// Chromium that adds a host shows as a refusal in the contract test.
 var backgroundHosts = []string{
 	"clients2.google.com",
 	"accounts.google.com",
@@ -58,6 +59,7 @@ var backgroundHosts = []string{
 	"content-autofill.googleapis.com",
 	"optimizationguide-pa.googleapis.com",
 	"www.google.com",
+	"connectivitycheck.gstatic.com",
 }
 
 // crawlStep is the job's first step: katana crawls the job's URLs headless
