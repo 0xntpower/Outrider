@@ -32,6 +32,7 @@ type (
 		ID              int64         `json:"id"`
 		Status          string        `json:"status"`
 		Refusals        []refusedJSON `json:"refusals"`
+		ThirdParty      []refusedJSON `json:"third_party"`
 		CoverageWarning bool          `json:"coverage_warning"`
 	}
 	markedJSON struct {
@@ -56,7 +57,7 @@ type (
 func (a api) view(id int64) viewJSON {
 	a.t.Helper()
 	rec := a.do(http.MethodGet, scanPath(id), "")
-	for _, key := range []string{`"refusals":`, `"coverage_warning":`} {
+	for _, key := range []string{`"refusals":`, `"third_party":`, `"coverage_warning":`} {
 		if !strings.Contains(rec.Body.String(), key) {
 			a.t.Fatalf("scan view %s has no %s", rec.Body.String(), key)
 		}
@@ -72,40 +73,90 @@ func TestScanViewWarnsWhenEgressRefused(t *testing.T) {
 		shop := f.site("Shop", "https://example.com/")
 		sc := f.start(shop.ID, job.Safe, false, nil)
 
-		if v := a.view(sc.ID); v.Status != "running" || v.Refusals == nil || len(v.Refusals) != 0 || v.CoverageWarning {
-			t.Fatalf("a running scan egress refused nothing for = %+v, want no refusals and no warning", v)
+		if v := a.view(sc.ID); v.Status != "running" || v.Refusals == nil || len(v.Refusals) != 0 ||
+			v.ThirdParty == nil || len(v.ThirdParty) != 0 || v.CoverageWarning {
+			t.Fatalf("a running scan egress refused nothing for = %+v, want empty lists and no warning", v)
 		}
 
 		// The start URL redirects to a host the owner did not name, and egress
-		// refuses it while the scan runs. Egress logs a refusal once per scan
-		// until it restarts, so the log can repeat one. Another scan's refusal
-		// is not this one's.
+		// refuses it while the scan runs, as it does the CDN the page loads a
+		// file from. Egress logs a refusal once per scan until it restarts, so
+		// the log can repeat one. Another scan's refusal is not this one's.
+		out := egress.ReasonOutOfScope
 		f.scope.refuse(
-			egress.Refusal{ScanID: sc.ID, Host: "www.example.com", Port: 443, Reason: "host not in scope"},
-			egress.Refusal{ScanID: sc.ID, Host: "cdn.example.net", Port: 443, Reason: "host not in scope"},
-			egress.Refusal{ScanID: sc.ID, Host: "www.example.com", Port: 80, Reason: "host not in scope"},
-			egress.Refusal{ScanID: sc.ID, Host: "www.example.com", Port: 443, Reason: "host not in scope"},
-			egress.Refusal{ScanID: sc.ID + 1, Host: "other.example", Port: 443, Reason: "host not in scope"},
+			egress.Refusal{ScanID: sc.ID, Host: "www.example.com", Port: 443, Reason: out},
+			egress.Refusal{ScanID: sc.ID, Host: "cdn.example.net", Port: 443, Reason: out},
+			egress.Refusal{ScanID: sc.ID, Host: "www.example.com", Port: 80, Reason: out},
+			egress.Refusal{ScanID: sc.ID, Host: "www.example.com", Port: 443, Reason: out},
+			egress.Refusal{ScanID: sc.ID + 1, Host: "other.example", Port: 443, Reason: out},
 		)
 		want := []refusedJSON{
-			{Host: "cdn.example.net", Port: 443, Reason: "host not in scope"},
-			{Host: "www.example.com", Port: 80, Reason: "host not in scope"},
-			{Host: "www.example.com", Port: 443, Reason: "host not in scope"},
+			{Host: "www.example.com", Port: 80, Reason: out},
+			{Host: "www.example.com", Port: 443, Reason: out},
 		}
-		if v := a.view(sc.ID); !v.CoverageWarning || !reflect.DeepEqual(v.Refusals, want) {
-			t.Fatalf("while running, the view = %+v, want the warning and refusals %+v", v, want)
+		wantOther := []refusedJSON{{Host: "cdn.example.net", Port: 443, Reason: out}}
+		if v := a.view(sc.ID); !v.CoverageWarning || !reflect.DeepEqual(v.Refusals, want) || !reflect.DeepEqual(v.ThirdParty, wantOther) {
+			t.Fatalf("while running, the view = %+v, want the warning, refusals %+v and third party %+v", v, want, wantOther)
 		}
 
 		f.endAll(job.Completed, "")
 		f.advance(poll)
-		// Once the scan has ended its refusals are the stored ones, so what
-		// egress's log holds later changes nothing.
-		f.scope.refuse(egress.Refusal{ScanID: sc.ID, Host: "late.example", Port: 443, Reason: "host not in scope"})
+		// Once the scan has ended its refusals are the stored ones, split the
+		// same way, so what egress's log holds later changes nothing.
+		f.scope.refuse(egress.Refusal{ScanID: sc.ID, Host: "late.example", Port: 443, Reason: out})
 		v := a.view(sc.ID)
-		if v.Status != "completed" || !v.CoverageWarning || !reflect.DeepEqual(v.Refusals, want) {
-			t.Fatalf("once ended, the view = %+v, want completed with the warning and refusals %+v", v, want)
+		if v.Status != "completed" || !v.CoverageWarning || !reflect.DeepEqual(v.Refusals, want) || !reflect.DeepEqual(v.ThirdParty, wantOther) {
+			t.Fatalf("once ended, the view = %+v, want completed with the warning, refusals %+v and third party %+v", v, want, wantOther)
 		}
 	})
+}
+
+// Pages load fonts, analytics and CDN files from other sites, which egress
+// refuses as out of scope. Those are not the site's, so they are listed apart
+// and never warn. A refusal cuts coverage when it is about the site itself:
+// any reason but out of scope, or an out-of-scope host on the registrable
+// domain of one of the scan's hosts, under the public suffix list. An IP
+// address has no such domain and is compared whole.
+func TestCoverageCountsOnlyTheSitesOwnDomain(t *testing.T) {
+	const out = egress.ReasonOutOfScope
+	cases := []struct {
+		name, url, host string
+		port            int
+		reason          string
+		cuts            bool
+	}{
+		{"another site's stylesheet", "https://example.com/", "static.third-party.invalid", 443, out, false},
+		{"the site's own subdomain", "https://example.com/", "www.example.com", 443, out, true},
+		{"the site's subdomain in capitals with a final dot", "https://example.com/", "WWW.Example.COM.", 443, out, true},
+		{"the site's host on a port egress refuses", "https://example.com/", "example.com", 8443, egress.ReasonPort, true},
+		{"the site's host unreachable", "https://example.com/", "example.com", 443, egress.ReasonUnreachable, true},
+		{"another site's host at an address that is not public", "https://example.com/", "cdn.example.net", 443, egress.ReasonPrivate, true},
+		{"another domain under the same public suffix", "https://shop.example.co.uk/", "cdn.other.co.uk", 443, out, false},
+		{"a sibling under the site's registrable domain", "https://shop.example.co.uk/", "cdn.example.co.uk", 443, out, true},
+		{"a name under the scan's host", "https://shop.example.co.uk/", "img.shop.example.co.uk", 443, out, true},
+		{"another IP address", "https://203.0.113.5/", "203.0.113.6", 443, out, false},
+		{"an IP address sharing the last two octets", "https://203.0.113.5/", "10.0.113.5", 443, out, false},
+		{"the scan's IP address on another port", "https://203.0.113.5/", "203.0.113.5", 8443, egress.ReasonPort, true},
+		{"another IPv6 address", "https://[2001:db8::1]/", "2001:db8::2", 443, out, false},
+		{"another site while scanning a name with no dot", "https://testtarget/", "static.third-party.invalid", 443, out, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			sc := running(t, f, f.site("Site", tc.url), names)
+			f.scope.refuse(egress.Refusal{ScanID: sc.ID, Host: tc.host, Port: tc.port, Reason: tc.reason})
+			refused := []refusedJSON{{Host: tc.host, Port: tc.port, Reason: tc.reason}}
+			wantCut, wantOther := refused, []refusedJSON{}
+			if !tc.cuts {
+				wantCut, wantOther = []refusedJSON{}, refused
+			}
+			v := f.api().view(sc.ID)
+			if v.CoverageWarning != tc.cuts || !reflect.DeepEqual(v.Refusals, wantCut) || !reflect.DeepEqual(v.ThirdParty, wantOther) {
+				t.Fatalf("scanning %s, %s refused for %q gives %+v, want warning %v, refusals %+v and third party %+v",
+					tc.url, tc.host, tc.reason, v, tc.cuts, wantCut, wantOther)
+			}
+		})
+	}
 }
 
 // ran is a completed scan of the site, stored as the worker would leave it:

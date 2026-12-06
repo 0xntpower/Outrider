@@ -93,13 +93,23 @@ tbody th { font-weight: 600 }
 {{end}}</tbody>
 </table>
 </section>
-{{if .CoverageWarning}}<section>
+{{if .Refusals}}<section>
 <h2>Coverage cut short</h2>
 <p class="notice">Outrider kept the scan to the site's own hosts, and refused or could not reach the destinations below, so what they serve was not scanned.</p>
 <table>
 <thead><tr><th scope="col">Host</th><th scope="col">Port</th><th scope="col">Reason</th></tr></thead>
 <tbody>
 {{range .Refusals}}<tr><td class="url">{{.Host}}</td><td>{{.Port}}</td><td>{{.Reason}}</td></tr>
+{{end}}</tbody>
+</table>
+</section>
+{{end}}{{with .ThirdParty}}<section>
+<h2>Not fetched from other sites</h2>
+<p>Outrider scans only the site's own hosts, so it did not fetch what the site's pages load from these other sites, such as fonts and analytics. That does not cut the scan's coverage.</p>
+<table>
+<thead><tr><th scope="col">Host</th><th scope="col">Port</th></tr></thead>
+<tbody>
+{{range .}}<tr><td class="url">{{.Host}}</td><td>{{.Port}}</td></tr>
 {{end}}</tbody>
 </table>
 </section>

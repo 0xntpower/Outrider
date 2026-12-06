@@ -11,6 +11,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"outrider/internal/egress"
 	"outrider/internal/report"
 	"outrider/internal/scan"
 	"outrider/internal/scanner/job"
@@ -210,9 +211,10 @@ func TestScanRoutes(t *testing.T) {
 	}
 
 	// GET one, and its findings.
-	if got := decode[scan.View](t, a.do(http.MethodGet, scanPath(first.ID), ""), http.StatusOK); got.ID != first.ID ||
-		got.Status != scan.Queued || got.Refusals == nil || len(got.Refusals) != 0 || got.CoverageWarning {
-		t.Fatalf("GET %s = %+v", scanPath(first.ID), got)
+	view := decode[scan.View](t, a.do(http.MethodGet, scanPath(first.ID), ""), http.StatusOK)
+	if view.ID != first.ID || view.Status != scan.Queued || view.Refusals == nil || len(view.Refusals) != 0 ||
+		view.ThirdParty == nil || len(view.ThirdParty) != 0 || view.CoverageWarning {
+		t.Fatalf("GET %s = %+v", scanPath(first.ID), view)
 	}
 	if got := decode[scan.FindingsView](t, a.do(http.MethodGet, scanPath(first.ID)+"/findings", ""), http.StatusOK); got.HasBaseline ||
 		got.Findings == nil || len(got.Findings) != 0 || got.Fixed == nil || len(got.Fixed) != 0 || got.DismissedCount != 0 {
@@ -283,7 +285,10 @@ func TestExportRoute(t *testing.T) {
 	} {
 		updateRun(t, f.store, sc.ID, r)
 	}
-	refused := []scan.Refused{{Host: "cdn.example.net", Port: 443, Reason: "host out of scope"}}
+	refused := []scan.Refused{
+		{Host: "cdn.example.net", Port: 443, Reason: egress.ReasonOutOfScope},
+		{Host: "www.shop.example", Port: 443, Reason: egress.ReasonOutOfScope},
+	}
 	if err := f.store.SaveRefusals(t.Context(), sc.ID, refused); err != nil {
 		t.Fatalf("SaveRefusals: %v", err)
 	}
@@ -326,7 +331,9 @@ func TestExportRoute(t *testing.T) {
 		`<th scope="row">zap</th><td>2.16.1</td><td class="result">Completed</td>`,
 		"2 of 3 scanners did not complete",
 		"<h2>Coverage cut short</h2>",
-		`<td class="url">cdn.example.net</td><td>443</td><td>host out of scope</td>`,
+		`<td class="url">www.shop.example</td><td>443</td><td>host out of scope</td>`,
+		"<h2>Not fetched from other sites</h2>",
+		`<td class="url">cdn.example.net</td><td>443</td>`,
 		"<p>1 finding.</p>", "10038", "1 dismissed finding is not listed.",
 	} {
 		if !strings.Contains(body, want) {
@@ -337,6 +344,9 @@ func TestExportRoute(t *testing.T) {
 		if strings.Contains(body, absent) {
 			t.Errorf("the export holds %q, of the dismissed finding", absent)
 		}
+	}
+	if strings.Contains(body, `<td class="url">cdn.example.net</td><td>443</td><td>`) {
+		t.Error("the export lists another site's host as cutting the scan's coverage")
 	}
 	if strings.Contains(body, "Not yet") {
 		t.Error("the export of a scan that ran lacks its start or end time")
