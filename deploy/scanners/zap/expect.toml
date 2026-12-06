@@ -3,17 +3,23 @@
 # recorded runs of it through egress reported them. Each comes from one of the
 # target's deliberate weaknesses:
 #
-#   10038-1  no Content-Security-Policy header.
-#   10020-1  no X-Frame-Options header.
-#   10021    no X-Content-Type-Options header.
-#   10035-1  no Strict-Transport-Security header on HTTPS.
-#   10036-2  the Server header names nginx and its version.
-#   40012    /search reflects q into the page unescaped, which only the
-#            active scan of an attack finds.
-#   40035    /.git/config is served, which ZAP finds by asking for it in the
-#            active scan alone.
-#   40026    /static/app.js writes location.hash into the page, which the
-#            active scan's DOM XSS rule finds by driving Firefox.
+#   10038-1   no Content-Security-Policy header.
+#   10020-1   no X-Frame-Options header.
+#   10021     no X-Content-Type-Options header.
+#   10035-1   no Strict-Transport-Security header on HTTPS.
+#   10036-2   the Server header names nginx and its version.
+#   40012     /search reflects q into the page unescaped, which only the
+#             active scan of an attack finds.
+#   40035     /.git/config is served, which ZAP finds by asking for it in the
+#             active scan alone.
+#   40026     /static/app.js writes location.hash into the page, which the
+#             active scan's DOM XSS rule finds by driving Firefox.
+#   120000-1  /static/app.js writes a value into localStorage, which only a
+#             browser that runs the bundle sees, as the Client Spider's does.
+#
+# /api/js-only is a path the bundle builds at run time, so only a browser asks
+# for it. The Client Spider runs at Attack alone, since it submits every form
+# it finds, the contact form among them.
 
 [safe]
 rules = [
@@ -34,4 +40,11 @@ rules = [
   "40012",
   "40035",
   "40026",
+  "120000-1",
 ]
+paths = ["/api/js-only"]
+# The bundle fires its ten requests to /api/js-only at once, so the browser's
+# requests would show as a burst past 3 in a second if ZAP's rate limit
+# missed them.
+rate = 2
+rate_check = true

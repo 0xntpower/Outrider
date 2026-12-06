@@ -212,6 +212,12 @@ func TestProgressFromLog(t *testing.T) {
 	}
 }
 
+func TestProgressNamesTheClientSpider(t *testing.T) {
+	if got, want := zap.New().Progress("Job spiderClient started"), "crawling with a browser"; got != want {
+		t.Errorf("Progress(%q) = %q, want %q", "Job spiderClient started", got, want)
+	}
+}
+
 func TestExitOK(t *testing.T) {
 	// The plan ends 0 without errors or warnings, 2 with warnings alone,
 	// such as a start URL that redirects, and 1 with an error. Anything else

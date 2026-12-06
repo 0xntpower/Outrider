@@ -75,6 +75,9 @@ type jobParameters struct {
 	Template              string `json:"template,omitempty"`
 	ReportDir             string `json:"reportDir,omitempty"`
 	ReportFile            string `json:"reportFile,omitempty"`
+	NumberOfBrowsers      int    `json:"numberOfBrowsers,omitempty"`
+	BrowserID             string `json:"browserId,omitempty"`
+	ScopeCheck            string `json:"scopeCheck,omitempty"`
 }
 
 type replacerRule struct {
@@ -91,8 +94,9 @@ type replacerRule struct {
 // their hosts on any port, and excludes every other URL. Its jobs, in order:
 // a replacer that sets the session's headers on every https request to those
 // hosts and takes them off every plain HTTP request, when the job has a
-// session, the traditional spider, a wait for the passive scan, the active
-// scan at Attack, and the report, which runs even when the plan stops early.
+// session, the traditional spider, at Attack the Client Spider, which crawls
+// with a browser, a wait for the passive scan, the active scan at Attack, and
+// the report, which runs even when the plan stops early.
 //
 // Every job has a time limit, and so has the plan. Together they fit in the
 // time to the job's deadline less two minutes, which are left to ZAP to start
@@ -130,16 +134,29 @@ func Plan(j job.Job, work string) ([]byte, error) {
 		p.Jobs = append(p.Jobs, replacer(j.Headers, hosts))
 	}
 	attack := j.Level == job.Attack
-	p.Jobs = append(p.Jobs,
-		planJob{Type: "spider", Parameters: &jobParameters{
-			MaxDuration: t.spider,
-			ThreadCount: j.Rate.Concurrency,
-			// A posted form can send mail or create a record, which only an
-			// attack scan may.
-			PostForm: &attack,
-		}},
-		planJob{Type: "passiveScan-wait", Parameters: &jobParameters{MaxDuration: t.passive}},
-	)
+	p.Jobs = append(p.Jobs, planJob{Type: "spider", Parameters: &jobParameters{
+		MaxDuration: t.spider,
+		ThreadCount: j.Rate.Concurrency,
+		// A posted form can send mail or create a record, which only an
+		// attack scan may.
+		PostForm: &attack,
+	}})
+	if attack {
+		// The Client Spider's browser runs each page's scripts, so it finds
+		// the links and requests they make, which the traditional spider
+		// never sees. It also fills in and submits every form it finds, and
+		// ZAP's client add-on has no option that stops it, so only an attack
+		// scan runs it. Strict keeps it to the context's hosts, where the
+		// default scope check loads any host a page links to. One Firefox,
+		// the browser the image carries.
+		p.Jobs = append(p.Jobs, planJob{Type: "spiderClient", Parameters: &jobParameters{
+			MaxDuration:      t.client,
+			BrowserID:        "firefox-headless",
+			NumberOfBrowsers: 1,
+			ScopeCheck:       "Strict",
+		}})
+	}
+	p.Jobs = append(p.Jobs, planJob{Type: "passiveScan-wait", Parameters: &jobParameters{MaxDuration: t.passive}})
 	if attack {
 		// Every rule of ZAP's default policy runs, the DOM XSS rule 40026
 		// among them, which drives the image's Firefox. Firefox never
@@ -168,15 +185,15 @@ func Plan(j job.Job, work string) ([]byte, error) {
 // timing is how long each part of a plan may run: the plan in seconds, and
 // its jobs in whole minutes.
 type timing struct {
-	plan, spider, passive, active int
+	plan, spider, client, passive, active int
 }
 
 // split shares the time left before the job's deadline, less what is held
 // for ZAP itself, among the level's jobs. Of the whole minutes, Safe gives a
-// quarter to the passive scan and the rest to the spider. Attack gives a
-// quarter to the spider, an eighth to the passive scan and the rest to the
-// active scan. Each job gets at least a minute, and a deadline that leaves
-// too few for that is an error.
+// quarter to the passive scan and the rest to the spider. Attack gives an
+// eighth each to the spider, the Client Spider and the passive scan, and the
+// rest to the active scan. Each job gets at least a minute, and a deadline
+// that leaves too few for that is an error.
 func split(level job.Level, left time.Duration) (timing, error) {
 	budget := left - held
 	minutes := int(budget / time.Minute)
@@ -186,9 +203,10 @@ func split(level job.Level, left time.Duration) (timing, error) {
 		t.passive = max(1, minutes/4)
 		t.spider = minutes - t.passive
 	case job.Attack:
-		t.spider = max(1, minutes/4)
+		t.spider = max(1, minutes/8)
+		t.client = max(1, minutes/8)
 		t.passive = max(1, minutes/8)
-		t.active = minutes - t.spider - t.passive
+		t.active = minutes - t.spider - t.client - t.passive
 	default:
 		return timing{}, fmt.Errorf("the job's level %v is not one ZAP runs", level)
 	}
@@ -246,8 +264,9 @@ func includePaths(hosts []string) []string {
 // excludePaths returns the one exclude path, which matches every URL on none
 // of hosts. A scan rule that drives a browser, as the DOM XSS rule does, sends
 // on whatever the browser asks for that the context does not exclude: a page's
-// third-party resources, and the calls ZAP's own browser extension makes to
-// the host zap. It is a negative lookahead, which Java's syntax has.
+// third-party resources, and ZAP's API callback URL on the host zap, which the
+// client add-on's launch hook opens in every browser ZAP starts. It is a
+// negative lookahead, which Java's syntax has.
 func excludePaths(hosts []string) []string {
 	return []string{`(?i)^(?!` + hostURLs("https?", hosts) + `).*$`}
 }

@@ -44,16 +44,17 @@ var gentle = job.Rate{RequestsPerSecond: 20, Concurrency: 4}
 var limits = map[limitKey]Limits{
 	// ZAP stops each job of its plan at its share of the deadline, so for ZAP
 	// the deadline is how long it may crawl and attack a large site, not a
-	// margin over a run of known length: the 6-page test site took 21 s at
-	// Safe and 63 s at Attack. ZAP refuses a deadline under 4 minutes at Safe
-	// and 5 at Attack. 30 minutes leave the Safe plan 21 for the spider and 7
+	// margin over a run of known length: the 6-page test site took 19 s at
+	// Safe and 106 s at Attack. ZAP refuses a deadline under 4 minutes at Safe
+	// and 6 at Attack. 30 minutes leave the Safe plan 21 for the spider and 7
 	// for the passive scan, about 25,000 requests at 20 a second.
 	{scanner: "zap", level: job.Safe}: {Deadline: 30 * time.Minute, Rate: gentle},
-	// Two hours leave the Attack plan 29 minutes for the spider, 14 for the
-	// passive scan and 75 for the active scan, which sends dozens of payloads
-	// per parameter and is the part that grows with a real site. Its DOM XSS
-	// rule drives Firefox, which took the test site's Attack run from 41 s to
-	// 63 s.
+	// Two hours leave the Attack plan 14 minutes each for the spider, the
+	// Client Spider and the passive scan, and 76 for the active scan, which
+	// sends dozens of payloads per parameter and is the part that grows with
+	// a real site. Its browsers took the test site's Attack run from 41 s to
+	// 63 s with the DOM XSS rule's Firefox, and to 106 s with the Client
+	// Spider's too.
 	{scanner: "zap", level: job.Attack}: {Deadline: 2 * time.Hour, Rate: gentle},
 	// nuclei sends about 18,300 requests per start URL at Safe, about 15
 	// minutes at 20 a second (13 measured on the test target). 45 minutes is

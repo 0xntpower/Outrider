@@ -2,6 +2,8 @@ package zap_test
 
 import (
 	"encoding/json"
+	"maps"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -144,7 +146,7 @@ func TestPlanSafe(t *testing.T) {
 	p := buildPlan(t, testJob(job.Safe, 20*time.Minute, urls...), work)
 	wantEnv(t, p, urls, work)
 	if got, want := jobTypes(p), []string{"spider", "passiveScan-wait", "report"}; !slices.Equal(got, want) {
-		t.Fatalf("jobs = %q, want %q: no replacer without a session, no active scan at Safe", got, want)
+		t.Fatalf("jobs = %q, want %q: no replacer without a session, no Client Spider or active scan at Safe", got, want)
 	}
 	// Without a session nothing on stdout is secret, so ZAP reports each
 	// step there, which Progress reads.
@@ -156,12 +158,6 @@ func TestPlanSafe(t *testing.T) {
 	if got := jobOf(t, p, "spider").Parameters["postForm"]; got != false {
 		t.Errorf("spider postForm = %v, want false at Safe", got)
 	}
-	// 20 minutes less 2 held back for ZAP's start and its report leave 17
-	// whole minutes: a quarter for the passive scan and the rest for the
-	// spider.
-	if spider, passive := param(t, jobOf(t, p, "spider"), "maxDuration"), param(t, jobOf(t, p, "passiveScan-wait"), "maxDuration"); spider != 13 || passive != 4 {
-		t.Errorf("spider and passive scan run for %d and %d minutes, want 13 and 4", spider, passive)
-	}
 	if got := p.Env.Parameters.MaxDuration; got != 18*60-1 {
 		t.Errorf("the plan may run %d s, want %d, its 18 minutes less the moment Plan took", got, 18*60-1)
 	}
@@ -172,7 +168,7 @@ func TestPlanAttackAddsActiveScan(t *testing.T) {
 	work := "/job/work"
 	p := buildPlan(t, testJob(job.Attack, 40*time.Minute, urls...), work)
 	wantEnv(t, p, urls, work)
-	if got, want := jobTypes(p), []string{"spider", "passiveScan-wait", "activeScan", "report"}; !slices.Equal(got, want) {
+	if got, want := jobTypes(p), []string{"spider", "spiderClient", "passiveScan-wait", "activeScan", "report"}; !slices.Equal(got, want) {
 		t.Fatalf("jobs = %q, want %q", got, want)
 	}
 	active := jobOf(t, p, "activeScan")
@@ -181,14 +177,6 @@ func TestPlanAttackAddsActiveScan(t *testing.T) {
 	}
 	if got := jobOf(t, p, "spider").Parameters["postForm"]; got != true {
 		t.Errorf("spider postForm = %v, want true at Attack", got)
-	}
-	// 37 whole minutes: a quarter for the spider, an eighth for the passive
-	// scan and the rest for the active scan.
-	spider := param(t, jobOf(t, p, "spider"), "maxDuration")
-	passive := param(t, jobOf(t, p, "passiveScan-wait"), "maxDuration")
-	attack := param(t, active, "maxScanDurationInMins")
-	if spider != 9 || passive != 4 || attack != 24 {
-		t.Errorf("spider, passive and active scan run for %d, %d and %d minutes, want 9, 4 and 24", spider, passive, attack)
 	}
 	if got := p.Env.Parameters.MaxDuration; got != 38*60-1 {
 		t.Errorf("the plan may run %d s, want %d", got, 38*60-1)
@@ -204,11 +192,78 @@ func TestPlanAttackRunsTheDOMXSSRule(t *testing.T) {
 	}
 }
 
+// wantClientSpider checks the plan's spiderClient job: one headless Firefox,
+// the browser ZAP's image carries, for the given minutes. Strict keeps the
+// browser to the context's hosts, where the default scope check loads any
+// host a page links to.
+func wantClientSpider(t *testing.T, p plan, minutes int) {
+	t.Helper()
+	want := map[string]any{
+		"browserId":        "firefox-headless",
+		"numberOfBrowsers": 1.0,
+		"scopeCheck":       "Strict",
+		"maxDuration":      float64(minutes),
+	}
+	if got := jobOf(t, p, "spiderClient").Parameters; !reflect.DeepEqual(got, want) {
+		t.Errorf("spiderClient parameters = %v, want %v", got, want)
+	}
+}
+
+// The Client Spider fills in and submits every form it finds, and ZAP's
+// client add-on has no option that stops it. Safe never submits a form, so
+// a Safe plan crawls with the traditional spider alone.
+func TestPlanSafeLeavesTheClientSpiderOut(t *testing.T) {
+	j := testJob(job.Safe, 40*time.Minute, "https://site.example/")
+	j.Headers = job.Headers{{Name: "Cookie", Value: "session=s3cr3t"}}
+	p := buildPlan(t, j, "/job/work")
+	if got, want := jobTypes(p), []string{"replacer", "spider", "passiveScan-wait", "report"}; !slices.Equal(got, want) {
+		t.Fatalf("jobs = %q, want %q, no Client Spider at Safe", got, want)
+	}
+}
+
+// At Attack the Client Spider crawls with a browser after the traditional
+// spider, so it finds what a page's scripts link to and request, and the
+// passive and active scans take in what both found.
+func TestPlanAttackRunsTheClientSpider(t *testing.T) {
+	j := testJob(job.Attack, 40*time.Minute, "https://site.example/")
+	j.Headers = job.Headers{{Name: "Cookie", Value: "session=s3cr3t"}}
+	p := buildPlan(t, j, "/job/work")
+	if got, want := jobTypes(p), []string{"replacer", "spider", "spiderClient", "passiveScan-wait", "activeScan", "report"}; !slices.Equal(got, want) {
+		t.Fatalf("jobs = %q, want %q", got, want)
+	}
+	wantClientSpider(t, p, 4)
+}
+
+// A job due in 40 minutes leaves 38 once ZAP's two are held back, 37 whole
+// ones once Plan has taken its moment. Safe gives a quarter to the passive
+// scan and the rest to the spider. Attack gives an eighth each to the spider,
+// the Client Spider and the passive scan, and the rest to the active scan.
+func TestPlanSharesTheDeadline(t *testing.T) {
+	for level, want := range map[job.Level]map[string]int{
+		job.Safe:   {"spider": 28, "passiveScan-wait": 9},
+		job.Attack: {"spider": 4, "spiderClient": 4, "passiveScan-wait": 4, "activeScan": 25},
+	} {
+		p := buildPlan(t, testJob(level, 40*time.Minute, "https://site.example/"), "/job/work")
+		got := map[string]int{}
+		for _, j := range p.Jobs {
+			for _, name := range []string{"maxDuration", "maxScanDurationInMins"} {
+				if _, ok := j.Parameters[name]; ok {
+					got[j.Type] = param(t, j, name)
+				}
+			}
+		}
+		if !maps.Equal(got, want) {
+			t.Errorf("%v: the jobs run for %v minutes, want %v", level, got, want)
+		}
+	}
+}
+
 // Every job's limit fits inside the job's deadline, with room for ZAP to
-// start and to write its report, however long the deadline.
+// start and to write its report, however long the deadline. 7 minutes is the
+// shortest deadline both levels accept.
 func TestPlanDurationsFitTheDeadline(t *testing.T) {
 	for _, level := range []job.Level{job.Safe, job.Attack} {
-		for _, after := range []time.Duration{6 * time.Minute, 20 * time.Minute, 41 * time.Minute, 6 * time.Hour} {
+		for _, after := range []time.Duration{7 * time.Minute, 20 * time.Minute, 41 * time.Minute, 6 * time.Hour} {
 			p := buildPlan(t, testJob(level, after, "https://site.example/"), "/job/work")
 			minutes := 0
 			for _, j := range p.Jobs {
@@ -231,7 +286,7 @@ func TestPlanDurationsFitTheDeadline(t *testing.T) {
 }
 
 func TestPlanRefusesADeadlineTooClose(t *testing.T) {
-	for level, after := range map[job.Level]time.Duration{job.Safe: 3 * time.Minute, job.Attack: 4 * time.Minute} {
+	for level, after := range map[job.Level]time.Duration{job.Safe: 3 * time.Minute, job.Attack: 6 * time.Minute} {
 		if _, err := zap.Plan(testJob(level, after, "https://site.example/"), "/job/work"); err == nil {
 			t.Errorf("Plan accepted a %v job due in %v", level, after)
 		}
@@ -331,10 +386,11 @@ func TestPlanIncludePathsMatchOnlyTheHosts(t *testing.T) {
 
 // A scan rule that drives a browser, such as the DOM XSS rule, sends on
 // whatever the browser asks for unless the context excludes it: a page's
-// third-party resources, and ZAP's own browser extension's calls to the host
-// zap. So the context excludes every URL on none of its hosts. The exclude
-// path is a Java negative lookahead, which Go's syntax lacks, so the test
-// compiles the pattern inside it.
+// third-party resources, and ZAP's API callback URL on the host zap, which
+// the client add-on's launch hook opens in every browser ZAP starts. So the
+// context excludes every URL on none of its hosts. The exclude path is a Java
+// negative lookahead, which Go's syntax lacks, so the test compiles the
+// pattern inside it.
 func TestPlanExcludesEveryURLOffTheHosts(t *testing.T) {
 	p := buildPlan(t, testJob(job.Attack, 40*time.Minute, "https://a.example/", "https://b.example:8443/x"), "/job/work")
 	paths := p.Env.Contexts[0].ExcludePaths
@@ -368,7 +424,7 @@ func TestPlanReplacerOnlyForHTTPS(t *testing.T) {
 		{Name: "Authorization", Value: "Bearer t0ken"},
 	}
 	p := buildPlan(t, j, "/job/work")
-	if got, want := jobTypes(p), []string{"replacer", "spider", "passiveScan-wait", "activeScan", "report"}; !slices.Equal(got, want) {
+	if got, want := jobTypes(p), []string{"replacer", "spider", "spiderClient", "passiveScan-wait", "activeScan", "report"}; !slices.Equal(got, want) {
 		t.Fatalf("jobs = %q, want %q, the replacer first", got, want)
 	}
 	rules := jobOf(t, p, "replacer").Rules

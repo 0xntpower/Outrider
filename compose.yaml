@@ -188,11 +188,13 @@ services:
       - ALL
     security_opt:
       - "no-new-privileges:true"
-    # Attack runs through the test target, six pages, peaked at 2.4 GiB under
-    # the 4g limit, with the Firefox the DOM XSS rule drives. The image gives
-    # the JVM's heap half the limit, so this leaves ZAP 2 GiB of heap for
-    # sites with many more pages, and a ZAP that runs out of it exits rather
-    # than carries on.
+    # Attack runs through the test target, six pages, peaked at 2.7 GiB under
+    # the 4g limit, with the Firefox of the Client Spider and of the DOM XSS
+    # rule. The image gives the JVM's heap half the limit, so this leaves ZAP
+    # 2 GiB of heap for sites with many more pages, and a ZAP that runs out
+    # of it exits rather than carries on. Firefox comes out of the other
+    # half: the DOM XSS rule keeps up to 4 browsers at Attack, and the Client
+    # Spider adds its own.
     mem_limit: 4g
     memswap_limit: -1
     # Above the runner's 30 s grace for the tool plus its 2 min findings

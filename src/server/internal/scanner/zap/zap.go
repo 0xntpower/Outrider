@@ -1,7 +1,8 @@
 // Package zap is the runner's adapter for ZAP, which runs one Automation
-// Framework plan per job: it spiders the job's URLs, waits for the passive
-// scan of what the spider found, at Attack runs the active scan too, and
-// writes its findings as a report into the work directory.
+// Framework plan per job: it spiders the job's URLs, at Attack crawls them
+// again with a browser, waits for the passive scan of what it found, at
+// Attack runs the active scan too, and writes its findings as a report into
+// the work directory.
 //
 // Every request goes through egress, which also resolves the hosts' names,
 // since the scan network resolves none. ZAP runs with -silent, so it never
@@ -82,6 +83,7 @@ var (
 	// phases names what ZAP does in each job of the plan.
 	phases = map[string]string{
 		"spider":           "spidering",
+		"spiderClient":     "crawling with a browser",
 		"passiveScan-wait": "passive scan",
 		"activeScan":       "active scan",
 		"report":           "writing the report",
