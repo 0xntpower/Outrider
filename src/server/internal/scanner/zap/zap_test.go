@@ -75,7 +75,9 @@ func TestCommandRunsThePlan(t *testing.T) {
 	}
 	// Every request through egress, at most the job's rate, and the active
 	// scan on one host at a time, so its threads per host bound what is in
-	// flight.
+	// flight. ZAP answers the requests a browser it drives makes of its own,
+	// Firefox's settings and telemetry among them, with a 403 rather than
+	// send them.
 	want := map[string]string{
 		"network.connection.httpProxy.enabled":        "true",
 		"network.connection.httpProxy.host":           "outrider-egress",
@@ -87,6 +89,7 @@ func TestCommandRunsThePlan(t *testing.T) {
 		"network.ratelimit.rules.rule(0).reqsPerSec":  "20",
 		"network.ratelimit.rules.rule(0).groupBy":     "RULE",
 		"scanner.hostPerScan":                         "1",
+		"network.localServers.browserRequestAction":   "BLOCK",
 	}
 	if got := configs(args); !reflect.DeepEqual(got, want) {
 		t.Errorf("configs = %v, want %v", got, want)

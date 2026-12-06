@@ -37,6 +37,7 @@ type plan struct {
 			Name         string   `json:"name"`
 			URLs         []string `json:"urls"`
 			IncludePaths []string `json:"includePaths"`
+			ExcludePaths []string `json:"excludePaths"`
 		} `json:"contexts"`
 		Parameters struct {
 			FailOnError       bool `json:"failOnError"`
@@ -50,16 +51,11 @@ type plan struct {
 }
 
 type planJob struct {
-	Type             string         `json:"type"`
-	AlwaysRun        bool           `json:"alwaysRun"`
-	Parameters       map[string]any `json:"parameters"`
-	PolicyDefinition struct {
-		Rules []struct {
-			ID        int    `json:"id"`
-			Threshold string `json:"threshold"`
-		} `json:"rules"`
-	} `json:"policyDefinition"`
-	Rules []struct {
+	Type             string          `json:"type"`
+	AlwaysRun        bool            `json:"alwaysRun"`
+	Parameters       map[string]any  `json:"parameters"`
+	PolicyDefinition json.RawMessage `json:"policyDefinition"`
+	Rules            []struct {
 		Description       string `json:"description"`
 		URL               string `json:"url"`
 		MatchType         string `json:"matchType"`
@@ -186,12 +182,6 @@ func TestPlanAttackAddsActiveScan(t *testing.T) {
 	if got := jobOf(t, p, "spider").Parameters["postForm"]; got != true {
 		t.Errorf("spider postForm = %v, want true at Attack", got)
 	}
-	// The DOM XSS rule drives a browser, which the image does not run. Left
-	// on, it spends over two minutes failing to start one.
-	rules := active.PolicyDefinition.Rules
-	if len(rules) != 1 || rules[0].ID != 40026 || rules[0].Threshold != "off" {
-		t.Errorf("activeScan policy rules %+v, want the DOM XSS rule 40026 off alone", rules)
-	}
 	// 37 whole minutes: a quarter for the spider, an eighth for the passive
 	// scan and the rest for the active scan.
 	spider := param(t, jobOf(t, p, "spider"), "maxDuration")
@@ -202,6 +192,15 @@ func TestPlanAttackAddsActiveScan(t *testing.T) {
 	}
 	if got := p.Env.Parameters.MaxDuration; got != 38*60-1 {
 		t.Errorf("the plan may run %d s, want %d", got, 38*60-1)
+	}
+}
+
+// The active scan runs ZAP's default policy whole, the DOM XSS rule 40026
+// among its rules, which drives the image's Firefox.
+func TestPlanAttackRunsTheDOMXSSRule(t *testing.T) {
+	p := buildPlan(t, testJob(job.Attack, 40*time.Minute, "https://site.example/"), "/job/work")
+	if got := jobOf(t, p, "activeScan").PolicyDefinition; got != nil {
+		t.Errorf("activeScan has the policy definition %s, want none, so no rule is off", got)
 	}
 }
 
@@ -326,6 +325,38 @@ func TestPlanIncludePathsMatchOnlyTheHosts(t *testing.T) {
 			if re.MatchString(u) {
 				t.Errorf("the include path %q for %s matches %q", c.path, c.host, u)
 			}
+		}
+	}
+}
+
+// A scan rule that drives a browser, such as the DOM XSS rule, sends on
+// whatever the browser asks for unless the context excludes it: a page's
+// third-party resources, and ZAP's own browser extension's calls to the host
+// zap. So the context excludes every URL on none of its hosts. The exclude
+// path is a Java negative lookahead, which Go's syntax lacks, so the test
+// compiles the pattern inside it.
+func TestPlanExcludesEveryURLOffTheHosts(t *testing.T) {
+	p := buildPlan(t, testJob(job.Attack, 40*time.Minute, "https://a.example/", "https://b.example:8443/x"), "/job/work")
+	paths := p.Env.Contexts[0].ExcludePaths
+	const open, end = "(?i)^(?!", ").*$"
+	if len(paths) != 1 || !strings.HasPrefix(paths[0], open) || !strings.HasSuffix(paths[0], end) {
+		t.Fatalf("exclude paths %q, want one, %s and the pattern of the hosts' URLs and %s", paths, open, end)
+	}
+	onHosts, err := regexp.Compile("(?i)^" + strings.TrimSuffix(strings.TrimPrefix(paths[0], open), end))
+	if err != nil {
+		t.Fatalf("the pattern inside the exclude path %q does not compile: %v", paths[0], err)
+	}
+	for _, u := range []string{"https://a.example/", "http://a.example/x?y=1", "https://b.example:8443/x", "HTTPS://B.EXAMPLE/"} {
+		if !onHosts.MatchString(u) {
+			t.Errorf("the exclude path %q excludes %q, on the job's hosts", paths[0], u)
+		}
+	}
+	for _, u := range []string{
+		"https://zap/", "https://firefox.settings.services.mozilla.com/v1/", "https://static.third-party.invalid/site.css",
+		"https://a.example.evil/", "https://evil.example/?a.example", "ftp://a.example/",
+	} {
+		if onHosts.MatchString(u) {
+			t.Errorf("the exclude path %q leaves in %q, on none of the job's hosts", paths[0], u)
 		}
 	}
 }

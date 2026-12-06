@@ -20,10 +20,6 @@ const (
 	// held is the part of the job's time the plan leaves to ZAP: to start
 	// before the plan runs, and to write its report and exit after.
 	held = 2 * time.Minute
-	// domXSSRule is the active scan rule that looks for DOM XSS by driving a
-	// browser, which the image does not run. Left on, it spends minutes
-	// failing to start one.
-	domXSSRule = 40026
 )
 
 // defaultPorts are the ports ZAP leaves out of the URLs it builds.
@@ -49,6 +45,7 @@ type planContext struct {
 	Name         string   `json:"name"`
 	URLs         []string `json:"urls"`
 	IncludePaths []string `json:"includePaths"`
+	ExcludePaths []string `json:"excludePaths"`
 }
 
 // planParameters are the plan's own. MaxDuration is in seconds.
@@ -61,11 +58,10 @@ type planParameters struct {
 }
 
 type planJob struct {
-	Type             string            `json:"type"`
-	AlwaysRun        bool              `json:"alwaysRun,omitempty"`
-	Parameters       *jobParameters    `json:"parameters,omitempty"`
-	PolicyDefinition *policyDefinition `json:"policyDefinition,omitempty"`
-	Rules            []replacerRule    `json:"rules,omitempty"`
+	Type       string         `json:"type"`
+	AlwaysRun  bool           `json:"alwaysRun,omitempty"`
+	Parameters *jobParameters `json:"parameters,omitempty"`
+	Rules      []replacerRule `json:"rules,omitempty"`
 }
 
 // jobParameters holds the parameters of every job type, each job setting its
@@ -81,15 +77,6 @@ type jobParameters struct {
 	ReportFile            string `json:"reportFile,omitempty"`
 }
 
-type policyDefinition struct {
-	Rules []policyRule `json:"rules"`
-}
-
-type policyRule struct {
-	ID        int    `json:"id"`
-	Threshold string `json:"threshold"`
-}
-
 type replacerRule struct {
 	Description       string `json:"description"`
 	URL               string `json:"url"`
@@ -101,11 +88,11 @@ type replacerRule struct {
 
 // Plan builds the Automation Framework plan that scans j's URLs and writes
 // ZAP's findings into work. Its one context holds the job's URLs, and each of
-// their hosts on any port. Its jobs, in order: a replacer that sets the
-// session's headers on every https request to those hosts and takes them off
-// every plain HTTP request, when the job has a session, the traditional
-// spider, a wait for the passive scan, the active scan at Attack, and the
-// report, which runs even when the plan stops early.
+// their hosts on any port, and excludes every other URL. Its jobs, in order:
+// a replacer that sets the session's headers on every https request to those
+// hosts and takes them off every plain HTTP request, when the job has a
+// session, the traditional spider, a wait for the passive scan, the active
+// scan at Attack, and the report, which runs even when the plan stops early.
 //
 // Every job has a time limit, and so has the plan. Together they fit in the
 // time to the job's deadline less two minutes, which are left to ZAP to start
@@ -127,7 +114,12 @@ func Plan(j job.Job, work string) ([]byte, error) {
 		return nil, err
 	}
 	p := plan{Env: environment{
-		Contexts: []planContext{{Name: contextName, URLs: urls, IncludePaths: includePaths(hosts)}},
+		Contexts: []planContext{{
+			Name:         contextName,
+			URLs:         urls,
+			IncludePaths: includePaths(hosts),
+			ExcludePaths: excludePaths(hosts),
+		}},
 		Parameters: planParameters{
 			FailOnError:      true,
 			ProgressToStdout: len(j.Headers) == 0,
@@ -149,13 +141,16 @@ func Plan(j job.Job, work string) ([]byte, error) {
 		planJob{Type: "passiveScan-wait", Parameters: &jobParameters{MaxDuration: t.passive}},
 	)
 	if attack {
+		// Every rule of ZAP's default policy runs, the DOM XSS rule 40026
+		// among them, which drives the image's Firefox. Firefox never
+		// finished starting while its cache directory, $HOME/.cache, sat on
+		// the read-only root, so the image points XDG_CACHE_HOME into /tmp.
 		p.Jobs = append(p.Jobs, planJob{
 			Type: "activeScan",
 			Parameters: &jobParameters{
 				MaxScanDurationInMins: t.active,
 				ThreadPerHost:         j.Rate.Concurrency,
 			},
-			PolicyDefinition: &policyDefinition{Rules: []policyRule{{ID: domXSSRule, Threshold: "off"}}},
 		})
 	}
 	p.Jobs = append(p.Jobs, planJob{Type: "report", AlwaysRun: true, Parameters: &jobParameters{
@@ -248,6 +243,15 @@ func includePaths(hosts []string) []string {
 	return paths
 }
 
+// excludePaths returns the one exclude path, which matches every URL on none
+// of hosts. A scan rule that drives a browser, as the DOM XSS rule does, sends
+// on whatever the browser asks for that the context does not exclude: a page's
+// third-party resources, and the calls ZAP's own browser extension makes to
+// the host zap. It is a negative lookahead, which Java's syntax has.
+func excludePaths(hosts []string) []string {
+	return []string{`(?i)^(?!` + hostURLs("https?", hosts) + `).*$`}
+}
+
 // replacer returns the job that sets each of the session's headers on every
 // https request to hosts, each header a replacer rule of its own, and takes it
 // off every plain HTTP request. ZAP derives requests from the ones it sent
@@ -282,11 +286,16 @@ func replacer(h job.Headers, hosts []string) planJob {
 // at any port. ZAP reads it as a Java regular expression, and it means the
 // same in Go's syntax.
 func urlPattern(scheme string, hosts ...string) string {
+	return `(?i)^` + hostURLs(scheme, hosts)
+}
+
+// hostURLs is urlPattern without its flag and its first anchor.
+func hostURLs(scheme string, hosts []string) string {
 	quoted := make([]string, 0, len(hosts))
 	for _, h := range hosts {
 		quoted = append(quoted, regexp.QuoteMeta(bracketed(h)))
 	}
-	return `(?i)^` + scheme + `://(?:` + strings.Join(quoted, "|") + `)(?::[0-9]+)?(?:[/?#].*)?$`
+	return scheme + `://(?:` + strings.Join(quoted, "|") + `)(?::[0-9]+)?(?:[/?#].*)?$`
 }
 
 // bracketed returns host as a URL writes it, an IPv6 address in brackets.

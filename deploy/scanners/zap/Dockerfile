@@ -76,9 +76,12 @@ COPY --from=runner --chown=65532:65532 /out/mounts/ /
 # rather than leaving it to limp on. The file is root's and read-only.
 COPY --from=runner /out/jvm/ /home/zap/.ZAP/
 # ZAP's own home (-dir) is made for each job in the job's work directory, and
-# goes with it.
+# goes with it. Firefox, which the DOM XSS rule drives, never finishes
+# starting unless it can write its cache directory, $XDG_CACHE_HOME or else
+# $HOME/.cache, which is on the read-only root. So it goes in /tmp.
 ENV OUTRIDER_SCANNER=zap \
-    HOME=/home/zap
+    HOME=/home/zap \
+    XDG_CACHE_HOME=/tmp/cache
 # Upstream's check asks ZAP's API, which a run from the command line never
 # opens.
 HEALTHCHECK CMD ["/outrider-runner", "healthcheck"]

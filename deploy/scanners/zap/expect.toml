@@ -12,6 +12,8 @@
 #            active scan of an attack finds.
 #   40035    /.git/config is served, which ZAP finds by asking for it in the
 #            active scan alone.
+#   40026    /static/app.js writes location.hash into the page, which the
+#            active scan's DOM XSS rule finds by driving Firefox.
 
 [safe]
 rules = [
@@ -31,4 +33,5 @@ rules = [
   "10036-2",
   "40012",
   "40035",
+  "40026",
 ]
