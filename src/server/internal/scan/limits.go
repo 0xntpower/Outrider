@@ -83,10 +83,11 @@ var limits = map[limitKey]Limits{
 	// then again in each directory it finds there (depth 2). A run in the
 	// contract's test stack scanned four directories of the test target,
 	// 175,621 requests in 356 s at 500 a second, which take 2 hours 26
-	// minutes at 20. The deadline is ZAP's Attack deadline, so feroxbuster
-	// never makes a scan longer. It finishes the start URL's directory and two
-	// under it at 20 a second, or the first alone at 8 (91 minutes). A site
-	// with more directories ends timed out with the paths found so far, since
-	// the recursion's time grows with every directory it finds.
-	{scanner: "feroxbuster", level: job.Attack}: {Deadline: 2 * time.Hour, Rate: gentle},
+	// minutes at 20. Four hours cover those four with 94 minutes to spare,
+	// and up to six directories at 20 a second, or two at 8 (91 minutes
+	// each). A site with more ends timed out with the paths found so far,
+	// since the recursion's time grows with every directory it finds. A scan
+	// lasts as long as its longest job, so at Attack, which the owner opts
+	// into, feroxbuster can run up to two hours past ZAP's deadline.
+	{scanner: "feroxbuster", level: job.Attack}: {Deadline: 4 * time.Hour, Rate: gentle},
 }
