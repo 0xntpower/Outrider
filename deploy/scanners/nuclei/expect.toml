@@ -23,12 +23,14 @@
 # rate_check holds the job to its rate. nuclei's limiter, projectdiscovery's
 # ratelimit as nuclei 3.11.1 builds it, refills a bucket of rate tokens each
 # second, so one second that spans a refill can hold twice the rate: 38 at 20
-# as nuclei started. rate_burst is that bound. At Attack katana's -rl does not
-# hold its browser, which sends a page's requests as fast as the page asks:
-# the home page, its script and the script's ten requests to /api/js-only
-# reach the target within a second, 13 at any rate. At the default rate of 20
-# they stay under the check, and at a rate of 6 or less the browser alone
-# would fail it.
+# as nuclei started, and 759 at Safe and 813 at Attack at the test rate of
+# 500. rate_burst is that bound. With no limit nuclei sent 2,236 in one
+# second at Safe and 1,973 at Attack, which the check fails at either level.
+# At Attack katana's -rl does not hold its browser, which sends a page's
+# requests as fast as the page asks: the home page, its script and the
+# script's ten requests to /api/js-only reach the target within a second, 13
+# at any rate. At the test rate they stay far under the check, and at a rate
+# of 6 or less the browser alone would fail it.
 
 [safe]
 rules = [

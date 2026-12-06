@@ -15,9 +15,15 @@
 # allows. It adds the rate's worth of requests once a second to a bucket that
 # holds as many, so one second can see up to twice the rate, and the requests
 # it sends first in each directory, to the directory itself and its wildcard
-# probes, are not limited at all. The busiest second held 25 and 30 at Safe's
-# 20, and 563 and 631 at Attack's 500. A run with no limit sent 4,185 in
-# one second, which either level's check fails.
+# probes, are not limited at all. At the test rate of 500 the busiest second
+# held 632 at Safe and 563 to 691 at Attack, and at 20 it held 25 and 30. A
+# run with no limit sent 4,185 in one second, which either level's check
+# fails.
+#
+# An Attack job requests 43,897 words, raft-small-words.txt with common.txt,
+# in the start URL's directory and again in each directory it finds there:
+# 175,621 requests to the test target, which took 6 minutes at the test rate
+# and would take over two hours at the 20 a second a real site gets.
 
 [safe]
 rules = ["discovered-path", "sensitive-file"]
@@ -26,11 +32,5 @@ rate_burst = 2
 
 [attack]
 rules = ["discovered-path", "sensitive-file"]
-# An Attack job requests 43,897 words, raft-small-words.txt with common.txt,
-# in the start URL's directory and again in each directory it finds there. At
-# the default 20 a second that is 37 minutes for the first directory alone,
-# past the contract's 40 minute budget once it recurses, so the job runs at
-# 500.
-rate = 500
 rate_check = true
 rate_burst = 2

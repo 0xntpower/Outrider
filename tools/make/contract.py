@@ -12,7 +12,7 @@ against deploy/scanners/<name>/expect.toml, which reads
     [safe]
     rules = ["<rule id>", ...]
     paths = ["/api/js-only"]  # optional
-    rate = 2                  # optional, default 20
+    rate = 5                  # optional, default 500
     rate_check = true         # optional, default false
     rate_burst = 1.5          # optional, default 1
 
@@ -28,6 +28,11 @@ rate_check, never sent more than rate + 1 requests in one second, or with
 rate_burst, ceil(rate * rate_burst) when that is more. And egress must have
 refused no host but the test target and the third-party host its home page
 loads a stylesheet from.
+
+A job runs at the test stack's rate, as smoke's jobs do, unless its level
+sets rate. Holding a local test target to the rate a real site gets tests
+nothing but the limiter, and rate_check proves the limiter at any rate it
+binds at.
 
 Imported on the host through cli.py, so it stays on the standard library and
 Python 3.11.
@@ -57,11 +62,11 @@ TARGET_URL = f"https://{teststack.TESTTARGET}/"
 PROXY = f"http://{teststack.EGRESS}:3128"
 SCOPE_VOLUME = "scope"
 EGRESS_LOG_VOLUME = "egress-log"
-# The test target is small. The default rate and the concurrency keep a
-# scanner from hammering it while still finishing well inside the budgets.
-DEFAULT_RATE = 20
+# The rate of a level that sets none.
+DEFAULT_RATE = teststack.TEST_REQUESTS_PER_SECOND
 
 _RUNNER = "/outrider-runner"
+# The concurrency every real job gets (scan/limits.go).
 _CONCURRENCY = 4
 # A job's session is contract-<16 random hex>.
 _SESSION_BYTES = 8
@@ -398,8 +403,8 @@ def request_problems(
         problems.extend(_sessionless(requests, session))
     if expect.rate_check:
         busiest = _busiest_second(requests)
-        burst = math.ceil(expect.rate * expect.rate_burst)
-        if busiest > max(expect.rate + 1, burst):
+        if busiest > _allowance(expect):
+            burst = math.ceil(expect.rate * expect.rate_burst)
             allowance = f" and its burst allowance of {burst}" if burst > expect.rate + 1 else ""
             problems.append(
                 f"{busiest} requests reached the target in one second, "
@@ -409,19 +414,35 @@ def request_problems(
 
 
 def request_summary(
-    level: Level, requests: Sequence[teststack.Request], refused: Collection[str]
+    level: Level,
+    expect: LevelExpectation,
+    requests: Sequence[teststack.Request],
+    refused: Collection[str],
 ) -> str:
     """The line that sums up level's job: how many requests the test target
-    logged, how many of them nginx answered 400, and the hosts egress
-    refused. The session check leaves the 400s out, and nginx also answers
-    400 to some requests after it has read their headers, so their count is
-    shown on every run, where a jump from the scanner's usual number shows."""
+    logged, how many of them nginx answered 400, the hosts egress refused,
+    and with expect's rate_check, the busiest second against its allowance.
+    The session check leaves the 400s out, and nginx also answers 400 to
+    some requests after it has read their headers, so their count is shown
+    on every run, where a jump from the scanner's usual number shows. A
+    busiest second far under the job's rate means the limiter never bound,
+    so the rate check proved nothing about it."""
     rejected = sum(1 for request in requests if request.status == _REJECTED)
-    return (
+    summary = (
         f"{level.name}: {len(requests)} requests, "
         f"{rejected} answered 400 and left out of the session check, "
         f"egress refused {', '.join(sorted(refused)) or 'nothing'}"
     )
+    if not expect.rate_check:
+        return summary
+    busiest = _busiest_second(requests)
+    return f"{summary}, the busiest second held {busiest} of the {_allowance(expect)} allowed"
+
+
+def _allowance(expect: LevelExpectation) -> int:
+    """The most requests expect's rate check lets one second hold, as
+    request_problems gives it."""
+    return max(expect.rate + 1, math.ceil(expect.rate * expect.rate_burst))
 
 
 def _sessionless(requests: Sequence[teststack.Request], session: str) -> list[str]:
@@ -518,7 +539,7 @@ def _run_level(
     if rules is None or requests is None or refused is None:
         return False
     output.detail(f"{level.name}: {status.state}, rules {', '.join(sorted(rules)) or 'none'}")
-    output.detail(request_summary(level, requests, refused))
+    output.detail(request_summary(level, expect, requests, refused))
     problems = [
         *compare(expect.rules, status, rules),
         *request_problems(
