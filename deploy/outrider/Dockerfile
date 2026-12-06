@@ -47,8 +47,8 @@ RUN CGO_ENABLED=0 GOAMD64=v1 go build -trimpath \
         -X outrider/internal/platform/buildinfo.Commit=${OUTRIDER_COMMIT} \
         -X outrider/internal/platform/buildinfo.BuildTime=${OUTRIDER_BUILD_TIME}" \
       -o /out/outrider ./cmd/outrider \
- && mkdir -p /out/mounts/data /out/mounts/jobs/nuclei /out/mounts/jobs/testssl /out/mounts/jobs/zap \
-      /out/mounts/scope /out/mounts/egress-log
+ && mkdir -p /out/mounts/data /out/mounts/jobs/feroxbuster /out/mounts/jobs/nuclei /out/mounts/jobs/testssl \
+      /out/mounts/jobs/zap /out/mounts/scope /out/mounts/egress-log
 
 # No shell and no package manager: `outrider healthcheck` is the image's
 # health probe.

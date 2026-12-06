@@ -275,7 +275,7 @@ func TestExportRoute(t *testing.T) {
 	at := "https://shop.example/"
 	kept := fnd(zap.Name, "10038", "shop.example", at)
 	hidden := fnd(nuclei.Name, "git-config", "shop.example", at)
-	sc := running(t, f, shop, kept, hidden)
+	sc := running(t, f, shop, names, kept, hidden)
 	for _, r := range []scan.Run{
 		{Scanner: nuclei.Name, State: scan.RunFailed, Version: "3.4.10", Error: "nuclei exited with status 2"},
 		{Scanner: testssl.Name, State: scan.RunTimedOut, Version: "3.2.1"},

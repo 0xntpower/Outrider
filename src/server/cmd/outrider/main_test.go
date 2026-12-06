@@ -239,7 +239,7 @@ func TestRunServerRunsScansAndStopsItsWorker(t *testing.T) {
 
 	// The worker runs: it publishes the scope and hands each scanner its job.
 	jobs := vars["OUTRIDER_JOBS_DIR"]
-	for _, name := range []string{"nuclei", "testssl", "zap"} {
+	for _, name := range []string{"feroxbuster", "nuclei", "testssl", "zap"} {
 		waitFor(t, name+"'s job", func() bool {
 			_, err := os.Stat(filepath.Join(jobs, name, "job.json"))
 			return err == nil
@@ -260,7 +260,7 @@ func TestRunServerRunsScansAndStopsItsWorker(t *testing.T) {
 	}
 	// runServer waited for the worker, which cleared the scan's jobs and the
 	// scope on its way out.
-	for _, name := range []string{"nuclei", "testssl", "zap"} {
+	for _, name := range []string{"feroxbuster", "nuclei", "testssl", "zap"} {
 		entries, err := os.ReadDir(filepath.Join(jobs, name))
 		if err != nil || len(entries) != 0 {
 			t.Errorf("%s's job directory holds %v (%v), want it cleared", name, entries, err)
@@ -311,7 +311,7 @@ func scanEnv(t *testing.T) map[string]string {
 	t.Helper()
 	dir := t.TempDir()
 	jobs := filepath.Join(dir, "jobs")
-	for _, d := range []string{"jobs/nuclei", "jobs/testssl", "jobs/zap", "scope", "egress-log"} {
+	for _, d := range []string{"jobs/feroxbuster", "jobs/nuclei", "jobs/testssl", "jobs/zap", "scope", "egress-log"} {
 		if err := os.MkdirAll(filepath.Join(dir, d), 0o700); err != nil {
 			t.Fatalf("make %s: %v", d, err)
 		}

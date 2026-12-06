@@ -1,8 +1,10 @@
 package scan_test
 
 import (
+	"maps"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -10,6 +12,7 @@ import (
 	"outrider/internal/egress"
 	"outrider/internal/finding"
 	"outrider/internal/scan"
+	"outrider/internal/scanner/feroxbuster"
 	"outrider/internal/scanner/job"
 	"outrider/internal/scanner/nuclei"
 	"outrider/internal/scanner/testssl"
@@ -106,27 +109,28 @@ func TestScanViewWarnsWhenEgressRefused(t *testing.T) {
 }
 
 // ran is a completed scan of the site, stored as the worker would leave it:
-// each scanner's run ended in runs' state, and found saved as its findings.
+// a run of each scanner runs names, ended in its state there, and found saved
+// as its findings.
 func ran(t *testing.T, f *fixture, st site.Site, runs map[string]scan.RunState, found ...finding.Finding) scan.Scan {
 	t.Helper()
-	sc := running(t, f, st, found...)
-	for _, n := range names {
-		updateRun(t, f.store, sc.ID, scan.Run{Scanner: n, State: runs[n]})
+	sc := running(t, f, st, slices.Sorted(maps.Keys(runs)), found...)
+	for n, state := range runs {
+		updateRun(t, f.store, sc.ID, scan.Run{Scanner: n, State: state})
 	}
 	finish(t, f.store, sc.ID, scan.Completed, "")
 	return get(t, f.store, sc.ID)
 }
 
-// running is a running scan of the site whose scanners have handed back
+// running is a running scan of the site by scanners, which have handed back
 // found and still run.
-func running(t *testing.T, f *fixture, st site.Site, found ...finding.Finding) scan.Scan {
+func running(t *testing.T, f *fixture, st site.Site, scanners []string, found ...finding.Finding) scan.Scan {
 	t.Helper()
-	sc, err := f.store.Enqueue(t.Context(), st.ID, job.Safe, false, st.URLs, st.Hosts, names)
+	sc, err := f.store.Enqueue(t.Context(), st.ID, job.Safe, false, st.URLs, st.Hosts, scanners)
 	if err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
 	markRunning(t, f.store, sc.ID)
-	for _, n := range names {
+	for _, n := range scanners {
 		updateRun(t, f.store, sc.ID, scan.Run{Scanner: n, State: scan.RunRunning})
 	}
 	if err := f.findings.Save(t.Context(), sc.ID, found); err != nil {
@@ -219,7 +223,7 @@ func TestFindingsViewMarksNewFixedUnknownDismissed(t *testing.T) {
 
 	// A scan still running compares with the latest completed one, but none
 	// of its scanners has completed, so it can tell neither new nor fixed.
-	live := running(t, f, shop, kept, added)
+	live := running(t, f, shop, names, kept, added)
 	got = a.findings(live.ID)
 	if !got.HasBaseline || got.BaselineScanID != current.ID || len(got.Fixed) != 0 {
 		t.Fatalf("a running scan's findings view = %+v, want baseline %d and nothing fixed", got, current.ID)
@@ -228,5 +232,45 @@ func TestFindingsViewMarksNewFixedUnknownDismissed(t *testing.T) {
 		if !m.Unknown || m.New {
 			t.Errorf("a running scan's finding %+v is not unknown", m)
 		}
+	}
+}
+
+// The first scan after an upgrade that bundles a scanner compares with a
+// scan that had no run of it. That scanner did not complete in the baseline,
+// so none of its findings is new and none is fixed.
+func TestFindingsViewTreatsAScannerTheBaselineLacksAsUnknown(t *testing.T) {
+	f := newFixture(t)
+	a := f.api()
+	shop := f.site("Shop", "https://shop.example/")
+	at := "https://shop.example/"
+	kept := fnd(zap.Name, "10038", "shop.example", at)
+	gone := fnd(zap.Name, "10020", "shop.example", at)
+	served := fnd(feroxbuster.Name, "sensitive-file", "shop.example", "https://shop.example/web.config")
+
+	before := map[string]scan.RunState{
+		zap.Name: scan.RunCompleted, nuclei.Name: scan.RunCompleted, testssl.Name: scan.RunCompleted,
+	}
+	base := ran(t, f, shop, before, kept, gone)
+	after := maps.Clone(before)
+	after[feroxbuster.Name] = scan.RunCompleted
+	current := ran(t, f, shop, after, kept, served)
+
+	got := a.findings(current.ID)
+	if !got.HasBaseline || got.BaselineScanID != base.ID {
+		t.Fatalf("findings view = %+v, want baseline %d", got, base.ID)
+	}
+	marks := byRule(t, got.Findings)
+	if len(marks) != 2 {
+		t.Fatalf("findings = %+v, want zap's 10038 and feroxbuster's sensitive-file", got.Findings)
+	}
+	if m := marks["sensitive-file"]; m.Scanner != feroxbuster.Name || !m.Unknown || m.New {
+		t.Errorf("feroxbuster's finding = %+v, want unknown and not new", m)
+	}
+	// zap completed in both scans, so its finding is compared as before.
+	if m := marks["10038"]; m.Unknown || m.New {
+		t.Errorf("zap's kept finding = %+v, want neither unknown nor new", m)
+	}
+	if len(got.Fixed) != 1 || got.Fixed[0].Scanner != zap.Name || got.Fixed[0].RuleID != "10020" {
+		t.Fatalf("fixed = %+v, want zap's 10020 alone and nothing of feroxbuster's", got.Fixed)
 	}
 }

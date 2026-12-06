@@ -24,6 +24,7 @@ services:
     # running scan's scope, and reads what egress refused.
     volumes:
       - "${OUTRIDER_DATA:-./data}:/data"
+      - "job-feroxbuster:/jobs/feroxbuster"
       - "job-nuclei:/jobs/nuclei"
       - "job-testssl:/jobs/testssl"
       - "job-zap:/jobs/zap"
