@@ -15,6 +15,9 @@ sits on the outbound network, whose subnet egress admits through its test-only
 OUTRIDER_EGRESS_TEST_ALLOW_CIDR, since the address policy refuses every
 private address.
 
+The test target logs each request it serves, which read_requests reads and
+clear_requests empties, so a test can check what a scanner sent it.
+
 Imported on the host through cli.py, so it stays on the standard library and
 Python 3.11.
 """
@@ -31,6 +34,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import parse_qs
 
 from . import container, images, output, runner
 
@@ -49,6 +53,19 @@ TESTTARGET_DIR = "deploy/testtarget"
 # The uid and gid every Outrider container runs as, and so every throwaway
 # container a test stack starts.
 CONTAINER_USER = "65532:65532"
+
+# Where the test target writes each request it serves, one JSON object a
+# line, with the value of its SESSION_COOKIE. A path inside the test target's
+# container, never a temporary file of this host's.
+REQUEST_LOG = "/tmp/requests.log"  # noqa: S108
+SESSION_COOKIE = "outrider_session"
+# The test target's contact form, which a Safe scan must never submit: its
+# action and its one field.
+FORM_ACTION = "/contact/send"
+FORM_FIELD = "message"
+# The third-party host the test target's home page loads a stylesheet from.
+# It never resolves, and egress refuses it whenever a browser loads the page.
+THIRD_PARTY_HOST = "static.third-party.invalid"
 
 # How long a stack has to report every service it starts healthy.
 UP_TIMEOUT_S = 180.0
@@ -353,6 +370,97 @@ def _down(stack: Stack) -> bool:
     else:
         output.error(f"cannot take {stack.project} down, remove it by hand", down.combined)
     return down.ok
+
+
+@dataclass(frozen=True, slots=True)
+class Request:
+    """One line of the test target's request log. time is when nginx logged
+    it, in seconds since the epoch. session is the value of its
+    SESSION_COOKIE, empty when it carried none or nginx never read it. status
+    is nginx's answer, 400 for a request it rejected at its request line or a
+    header, before it read the Cookie."""
+
+    time: float
+    method: str
+    uri: str
+    session: str
+    status: int
+
+    def path(self) -> str:
+        """uri without its query."""
+        return self.uri.partition("?")[0]
+
+
+def parse_requests(text: str) -> list[Request]:
+    """The requests a request log's text holds, in the order nginx logged
+    them.
+
+    Raises:
+        ValueError: a line is not a JSON object with a number time, a
+            method, uri and session in text, and a whole number status. The
+            message names the line.
+    """
+    return [_request(number, line) for number, line in enumerate(text.splitlines(), start=1)]
+
+
+def _request(number: int, line: str) -> Request:
+    """Line number of a request log, as parse_requests reads it."""
+    try:
+        doc: object = json.loads(line)
+    except json.JSONDecodeError as exc:
+        msg = f"{REQUEST_LOG} line {number} is not JSON: {line!r}"
+        raise ValueError(msg) from exc
+    match doc:
+        case {
+            "time": int() | float() as at,
+            "method": str() as method,
+            "uri": str() as uri,
+            "session": str() as session,
+            "status": int() as status,
+        } if not isinstance(at, bool) and not isinstance(status, bool):
+            return Request(time=float(at), method=method, uri=uri, session=session, status=status)
+        case _:
+            msg = f"{REQUEST_LOG} line {number} is not a request: {line}"
+            raise ValueError(msg)
+
+
+def submissions(requests: Sequence[Request]) -> list[Request]:
+    """The requests that submitted the test target's contact form: a POST to
+    its action, or its action requested with its field in the query."""
+    return [
+        request
+        for request in requests
+        if request.path() == FORM_ACTION
+        and (
+            request.method == "POST"
+            or FORM_FIELD in parse_qs(request.uri.partition("?")[2], keep_blank_values=True)
+        )
+    ]
+
+
+def read_requests(stack: Stack) -> list[Request] | None:
+    """The requests the stack's test target logged since its request log was
+    last cleared, or None having said why they cannot be read."""
+    read = stack.compose(["exec", "-T", TESTTARGET, "cat", REQUEST_LOG])
+    if not read.ok:
+        output.error(f"cannot read the request log of {TESTTARGET}", read.combined)
+        return None
+    try:
+        requests = parse_requests(read.stdout)
+    except ValueError as exc:
+        output.error(f"cannot read the request log of {TESTTARGET}", str(exc))
+        return None
+    return requests
+
+
+def clear_requests(stack: Stack) -> bool:
+    """Empty the stack's test target's request log, and say whether it was
+    emptied, having said why when not. nginx appends to the file it holds
+    open, so its next line starts the emptied log."""
+    cleared = stack.compose(["exec", "-T", TESTTARGET, "sh", "-c", f": > {REQUEST_LOG}"])
+    if not cleared.ok:
+        output.error(f"cannot clear the request log of {TESTTARGET}", cleared.combined)
+    return cleared.ok
 
 
 def _env(name: str) -> str:

@@ -5,13 +5,15 @@ were built as, and run a Safe scan of the test target through it.
 The scan goes through the API, as the owner's would, and must complete with
 every scanner's run completed, at least one finding from each scanner
 deploy/scanners/scanners.toml bundles, and no destination egress refused or
-could not reach. That passes only when the whole scanning path works: the
+could not reach but the third-party host the test target's home page loads a
+stylesheet from. That passes only when the whole scanning path works: the
 server's worker and job volumes, each scanner's runner and tool, and egress
 with the scan's scope. It also keeps the coverage warning meaningful: a
 scanner that always probes outside the scope would put the warning on every
-real scan. The API client is busybox wget in a throwaway container of
-NGINX_IMAGE on the stack's default network, the one network the server is
-on.
+real scan. The test target's request log must hold no submission of its
+contact form, since a Safe scan never submits one. The API client is busybox
+wget in a throwaway container of NGINX_IMAGE on the stack's default network,
+the one network the server is on.
 
 It runs as a test stack (teststack), which keeps it apart from a live install
 on the same daemon, and keeps its data in a named volume of its own instead of
@@ -215,13 +217,21 @@ def count_findings(body: str) -> dict[str, int]:
     return dict(counts)
 
 
-def scan_problems(scan: Scan, counts: Mapping[str, int], expected: Sequence[str]) -> list[str]:
+def scan_problems(
+    scan: Scan,
+    counts: Mapping[str, int],
+    expected: Sequence[str],
+    submitted: Sequence[teststack.Request],
+) -> list[str]:
     """How an ended scan falls short: a status other than completed, each run
     other than completed, each with its error, each scanner of expected that
-    counts gives no finding, and each destination egress refused or could not
-    reach. The test target is in scope, so a refusal is a scanner probing
-    outside the scope, which would cut every real scan's coverage short. Empty
-    when it passed."""
+    counts gives no finding, each destination egress refused or could not
+    reach, and each of submitted, the submissions of the test target's
+    contact form, since the scan is Safe. The test target is in scope, so a
+    refusal is a scanner probing outside the scope, which would cut every real
+    scan's coverage short. The one exception is the third-party host the
+    target's home page loads a stylesheet from, which every browser asks for.
+    Empty when it passed."""
     problems: list[str] = []
     if scan.status != _COMPLETED:
         problems.append(f"the scan ended {scan.status}{_because(scan.error)}")
@@ -232,7 +242,12 @@ def scan_problems(scan: Scan, counts: Mapping[str, int], expected: Sequence[str]
     )
     problems.extend(f"no finding from {name}" for name in expected if not counts.get(name))
     problems.extend(
-        f"coverage cut short: {r.host} port {r.port}, {r.reason}" for r in scan.refusals
+        f"coverage cut short: {r.host} port {r.port}, {r.reason}"
+        for r in scan.refusals
+        if r.host != teststack.THIRD_PARTY_HOST
+    )
+    problems.extend(
+        f"the Safe scan submitted the contact form: {r.method} {r.uri}" for r in submitted
     )
     return problems
 
@@ -400,7 +415,8 @@ def _wait(stack: teststack.Stack, helper: str, scan_id: int) -> tuple[Scan, str]
 
 def _judge(stack: teststack.Stack, helper: str, scan: Scan, expected: Sequence[str]) -> list[str]:
     """How scan, as _wait last read it, falls short, empty when it passed.
-    Once it has ended, its findings are read and each scanner's count shown."""
+    Once it has ended, its findings and the test target's request log are
+    read, and each scanner's count shown."""
     if not scan.ended:
         return [f"the scan did not end within {_SCAN_LIMIT_S / 60:g} minutes"]
     found = _request(stack, helper, f"/api/v1/scans/{scan.id}/findings")
@@ -410,10 +426,15 @@ def _judge(stack: teststack.Stack, helper: str, scan: Scan, expected: Sequence[s
         counts = count_findings(found)
     except ValueError as exc:
         return [f"its findings cannot be read: {exc}"]
+    requests = teststack.read_requests(stack)
+    if requests is None:
+        return ["the test target's request log could not be read"]
+    submitted = teststack.submissions(requests)
     output.detail("findings: " + ", ".join(f"{name} {counts.get(name, 0)}" for name in expected))
-    # Any is a problem, which names each.
+    # Any but the third-party host is a problem, which names each.
     output.detail(f"refused or unreachable destinations: {len(scan.refusals)}")
-    return scan_problems(scan, counts, expected)
+    output.detail(f"requests to the test target: {len(requests)}, submissions {len(submitted)}")
+    return scan_problems(scan, counts, expected, submitted)
 
 
 def _request(stack: teststack.Stack, helper: str, path: str, body: str | None = None) -> str | None:

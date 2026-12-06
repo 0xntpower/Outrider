@@ -244,7 +244,7 @@ def test_scan_problems_name_each_refusal() -> None:
     ]
     doc = {**RUNNING, "status": "completed", "runs": runs, "refusals": refusals}
     counts: dict[str, int] = dict.fromkeys(SCANNERS, 1)
-    assert smoke.scan_problems(smoke.parse_scan(json.dumps(doc)), counts, SCANNERS) == [
+    assert smoke.scan_problems(smoke.parse_scan(json.dumps(doc)), counts, SCANNERS, []) == [
         "coverage cut short: cdn.example port 443, host out of scope",
         "coverage cut short: testtarget port 8443, port not allowed",
     ]
@@ -276,8 +276,8 @@ def test_scan_must_have_findings_from_every_scanner() -> None:
     }
     counts = smoke.count_findings(json.dumps(view))
     assert counts == {"nuclei": 2, "zap": 1}
-    assert smoke.scan_problems(scan, counts, SCANNERS) == ["no finding from testssl"]
-    assert smoke.scan_problems(scan, {**counts, "testssl": 6}, SCANNERS) == []
+    assert smoke.scan_problems(scan, counts, SCANNERS, []) == ["no finding from testssl"]
+    assert smoke.scan_problems(scan, {**counts, "testssl": 6}, SCANNERS, []) == []
 
 
 def test_scan_problems_name_a_scan_or_run_that_did_not_complete() -> None:
@@ -292,7 +292,7 @@ def test_scan_problems_name_a_scan_or_run_that_did_not_complete() -> None:
         ],
     }
     counts: dict[str, int] = dict.fromkeys(SCANNERS, 1)
-    assert smoke.scan_problems(smoke.parse_scan(json.dumps(doc)), counts, SCANNERS) == [
+    assert smoke.scan_problems(smoke.parse_scan(json.dumps(doc)), counts, SCANNERS, []) == [
         "the scan ended failed: the scope cannot be written",
         "testssl ended timed_out: stopped at its deadline",
         "zap ended cancelled",
@@ -306,3 +306,37 @@ def test_scan_problems_name_a_scan_or_run_that_did_not_complete() -> None:
 def test_count_findings_rejects_a_document_that_is_not_findings(doc: str) -> None:
     with pytest.raises(ValueError, match="findings"):
         smoke.count_findings(doc)
+
+
+def completed_scan(refusals: list[dict[str, object]]) -> smoke.Scan:
+    runs = [{"scanner": name, "state": "completed"} for name in SCANNERS]
+    doc = {**RUNNING, "status": "completed", "runs": runs, "refusals": refusals}
+    return smoke.parse_scan(json.dumps(doc))
+
+
+def test_scan_problems_name_a_form_submission() -> None:
+    # Smoke scans at Safe, which never submits a form.
+    counts: dict[str, int] = dict.fromkeys(SCANNERS, 1)
+    posted = teststack.Request(time=1.5, method="POST", uri="/contact/send", session="", status=200)
+    [problem] = smoke.scan_problems(completed_scan([]), counts, SCANNERS, [posted])
+    assert "POST /contact/send" in problem
+
+
+def test_scan_problems_allow_the_third_party_host_alone() -> None:
+    # The test target's home page loads a stylesheet from a host outside the
+    # scope, which egress refuses whenever a browser loads the page.
+    counts: dict[str, int] = dict.fromkeys(SCANNERS, 1)
+    third_party: dict[str, object] = {
+        "host": "static.third-party.invalid",
+        "port": 443,
+        "reason": "host out of scope",
+    }
+    assert smoke.scan_problems(completed_scan([third_party]), counts, SCANNERS, []) == []
+    portal: dict[str, object] = {
+        "host": "detectportal.firefox.com",
+        "port": 443,
+        "reason": "host out of scope",
+    }
+    assert smoke.scan_problems(completed_scan([third_party, portal]), counts, SCANNERS, []) == [
+        "coverage cut short: detectportal.firefox.com port 443, host out of scope",
+    ]
