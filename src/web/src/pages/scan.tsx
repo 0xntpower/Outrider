@@ -324,12 +324,13 @@ function Runs(props: { scan: ScanView }) {
           </TableBody>
         </Table>
       </div>
-      {/* ZAP's Client Spider submits every form it finds, so only Attack
-          runs it. katana's browser submits none. */}
+      {/* ZAP's Client Spider submits every form it finds, and katana's
+          browser every form it can submit with a click, so only Attack runs
+          them. */}
       <Show when={props.scan.level === "safe"}>
         <p class="text-muted-foreground">
-          Safe scans crawl with katana's browser, which submits no form, and ZAP's traditional
-          spider. Attack scans also crawl with ZAP's browser.
+          Safe scans crawl without a browser, with katana and ZAP's traditional spider. Attack
+          scans also crawl with katana's and ZAP's browsers, which submit forms.
         </p>
       </Show>
     </Section>
