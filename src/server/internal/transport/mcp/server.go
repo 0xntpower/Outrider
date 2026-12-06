@@ -1,0 +1,230 @@
+// Package mcptransport is Outrider's agent surface: an MCP server at /mcp
+// that gives the owner's agent what the dashboard gives the owner.
+//
+// It is a second transport beside the JSON API, behind the same guard
+// (httpguard), and holds no authority of its own: each tool calls the API in
+// process, so an agent gets exactly what the dashboard's requests get, the
+// API's refusals included.
+//
+// The server keeps no session. A client of the 2026-07-28 protocol sends its
+// version and capabilities on every request, and an older one opens with
+// initialize, answered per request, so a restart loses nothing.
+//
+// Directory internal/transport/mcp, package name mcptransport, so it never
+// shadows the protocol library's own package mcp.
+package mcptransport
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"runtime/debug"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const (
+	// serverName is the name every client shows its owner.
+	serverName = "outrider"
+
+	// maxRequestBytes bounds one request body. A tool call's arguments are a
+	// few names and settings.
+	maxRequestBytes = 1 << 20
+
+	// callDeadline bounds one tool call end to end, under the server's 30 s
+	// WriteTimeout, so a slow call is answered as a failure rather than cut
+	// off.
+	callDeadline = 25 * time.Second
+
+	// resultBudget is the most one call answers, under Claude Code's default
+	// limit of 25,000 tokens of tool output.
+	resultBudget = 64 << 10
+)
+
+// instructions orient a model that has just connected. Clients show them to
+// the model beside the tool list, so they carry what every tool assumes.
+const instructions = "Outrider scans websites for security issues with ZAP, nuclei, testssl.sh and feroxbuster, " +
+	"and keeps each scan's findings. You act for its one owner. Scan only sites the owner may scan. " +
+	"A site is a name and its start URLs, and a scan reaches only the hosts of those URLs.\n\n" +
+	"Levels: safe, the default, crawls the site and runs the checks its scanners do not mark intrusive, and submits no form. " +
+	"attack also sends attack payloads, submits forms and fuzzes what it finds, which can send mail and create records on the site. " +
+	"An attack scan starts only on the owner's yes.\n\n" +
+	"Routes: direct leaves from the address of the machine Outrider runs on. " +
+	"tor goes through Tor, takes hours, carries no session and needs host names, not IP addresses. " +
+	"Many sites block or challenge Tor, and a scan they blocked carries a blocked warning, never a clean result.\n\n" +
+	"Sessions: a scan behind a login needs the owner's session headers, which they paste in the dashboard. " +
+	"scan_start takes none, so a session never passes through you.\n\n" +
+	"Confirmations: scan_start at attack does nothing at first and answers with a question and a confirmation. " +
+	"Ask the owner that question in your client's own question dialog, in Outrider's words, " +
+	"and only on their yes call scan_start again with the same arguments and the confirmation. " +
+	"Their answer to that question is the only thing that counts: never send a confirmation they did not give. " +
+	"A confirmation starts one scan, and holds for 24 hours while the site and its scans stay as they were.\n\n" +
+	"Tools: status_view gives the version and whether Tor is ready. " +
+	"sites_view lists the sites or reads one, and site_change creates, updates or deletes one. " +
+	"scans_view reads a site's scans or one scan with its runs and warnings. " +
+	"scan_start starts a scan, and scan_act cancels or deletes one. " +
+	"Outrider runs one scan at a time and queues the rest. " +
+	"findings_view reads a scan's findings compared with the site's earlier scan, finding_act dismisses or restores one, " +
+	"and scan_export gives the scan's HTML report."
+
+// Deps is what the server is wired with. Every field is read from every
+// request's goroutine, so each must be safe for concurrent use.
+type Deps struct {
+	// API is the server's own mux, which the tools call in process, so an
+	// agent reads and changes exactly what the dashboard's requests do.
+	API http.Handler
+	// Version is the running build, reported as the server's identity.
+	Version string
+	// Log takes one line per tool call. Nil logs through slog.Default.
+	Log *slog.Logger
+}
+
+// server is the MCP face.
+//
+// Safe for concurrent use: its one field is read-only after construction.
+type server struct {
+	deps Deps
+}
+
+// Handler is the endpoint: one protocol server, built once, that answers
+// every request on its own, keeping no session between them.
+//
+// It refuses nothing itself. The guard in front of it owns the Host rule
+// and refuses cross-site and non-JSON writes, so a page the owner has open
+// never reaches a tool. The handler is safe for concurrent use.
+func Handler(d Deps) http.Handler {
+	s := &server{deps: d}
+	protocol := s.newProtocolServer()
+	return mcp.NewStreamableHTTPHandler(
+		func(*http.Request) *mcp.Server { return protocol },
+		&mcp.StreamableHTTPOptions{
+			Stateless:           true,
+			MaxRequestBodyBytes: maxRequestBytes,
+			// The caller hung up, so its result has nowhere to go.
+			PropagateRequestCancellation: true,
+			// httpguard owns the Host rule and OUTRIDER_HOSTS configures it.
+			// The library's own check would refuse every name that list
+			// admits on a loopback listener, which is how Tailscale Serve
+			// and a reverse proxy reach the server.
+			DisableLocalhostProtection: true,
+			Logger:                     s.sdkLogger(),
+		})
+}
+
+// newProtocolServer registers the tools once. The list is the same for every
+// request.
+func (s *server) newProtocolServer() *mcp.Server {
+	protocol := mcp.NewServer(
+		&mcp.Implementation{Name: serverName, Title: "Outrider", Version: s.deps.Version},
+		&mcp.ServerOptions{
+			Instructions: instructions,
+			// Tools alone. The library's defaults would also advertise
+			// logging, unused here, and a tool list that announces its own
+			// changes, which a stateless server has no stream to announce on.
+			Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+			Logger:       s.sdkLogger(),
+		})
+	for _, t := range s.views() {
+		protocol.AddTool(t.describe(), s.call(t))
+	}
+	return protocol
+}
+
+// call is the handler for one tool. It runs the tool under callDeadline,
+// turns an error or a panic into a result the model reads, and logs one
+// line per call, never its arguments or its answer.
+func (s *server) call(t tool) mcp.ToolHandler {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (res *mcp.CallToolResult, err error) {
+		ctx, cancel := context.WithTimeout(ctx, callDeadline)
+		defer cancel()
+		start := time.Now()
+		outcome := "ok"
+		defer func() {
+			// The library runs a handler with no recover of its own, so this
+			// is what keeps a tool's panic from ending the server.
+			if p := recover(); p != nil {
+				s.logger().ErrorContext(ctx, "mcp tool panicked", "tool", t.name, "panic", p, "stack", string(debug.Stack()))
+				res, err, outcome = failure(t.name+" failed"), nil, "panic"
+			}
+			s.logger().InfoContext(ctx, "mcp tool call",
+				"tool", t.name, "outcome", outcome, "duration_ms", time.Since(start).Milliseconds())
+		}()
+		res, err = t.handle(ctx, req, req.Params.Arguments)
+		switch {
+		case err != nil:
+			res = failure(err.Error())
+		case res == nil:
+			res = failure(t.name + " answered nothing")
+		}
+		if res.IsError {
+			outcome = "refused"
+		}
+		return res, nil
+	}
+}
+
+// answer is a tool's value as a result: its JSON as the text a model reads
+// and as the structured content a client parses.
+func answer(name string, v any) (*mcp.CallToolResult, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	// The value quotes what a site and its scanners wrote, and escaping it
+	// for HTML would rewrite the very strings a reader looks for.
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, fmt.Errorf("%s: encode its answer: %w", name, err)
+	}
+	encoded := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	// Refused, never cut: a cut document is well-formed and wrong.
+	if len(encoded) > resultBudget {
+		return failure(fmt.Sprintf("%s answered %d KiB, over the %d KiB one call may return. Narrow it with its own arguments.",
+			name, len(encoded)>>10, resultBudget>>10)), nil
+	}
+	return &mcp.CallToolResult{
+		Content:           []mcp.Content{&mcp.TextContent{Text: string(encoded)}},
+		StructuredContent: json.RawMessage(encoded),
+	}, nil
+}
+
+// failure is a refusal or an error the model reads. It is a result with
+// isError rather than a protocol error, so the model sees why and can act
+// on it.
+func failure(message string) *mcp.CallToolResult {
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: message}},
+		IsError: true,
+	}
+}
+
+func (s *server) logger() *slog.Logger {
+	if s.deps.Log != nil {
+		return s.deps.Log
+	}
+	return slog.Default()
+}
+
+// sdkLogger is what the protocol library logs through: warnings and errors
+// alone. Stateless, every request opens and closes a session, and the
+// library notes both at info, once per request.
+func (s *server) sdkLogger() *slog.Logger {
+	return slog.New(warnAndAbove{s.logger().Handler()})
+}
+
+// warnAndAbove passes only warnings and errors to the handler it wraps.
+type warnAndAbove struct{ slog.Handler }
+
+func (h warnAndAbove) Enabled(ctx context.Context, level slog.Level) bool {
+	return level >= slog.LevelWarn && h.Handler.Enabled(ctx, level)
+}
+
+func (h warnAndAbove) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return warnAndAbove{h.Handler.WithAttrs(attrs)}
+}
+
+func (h warnAndAbove) WithGroup(name string) slog.Handler {
+	return warnAndAbove{h.Handler.WithGroup(name)}
+}

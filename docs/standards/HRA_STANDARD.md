@@ -176,6 +176,7 @@ internal/
   egress/            # scope file, address policy, refusal log, proxy
   report/            # the HTML export
   platform/          # buildinfo, db, httpguard, httpjson, httpserve, logging, safego
+  transport/mcp/     # the MCP server at /mcp (package mcptransport)
   webui/ health/     # thin HTTP packages, unchanged
 ```
 
@@ -199,8 +200,10 @@ Each binary under `cmd/` is a composition root (1.4): env parsing, construction,
 and lifecycle. `cmd/outrider` also carries the healthcheck subcommand the image runs.
 
 `webui` and `health` hold no domain logic. They are thin HTTP packages (1.3) that
-`cmd/outrider` mounts. A subsystem that brings its own routes registers its own
-sub-router (5.4), and `cmd/outrider` mounts it beside them.
+`cmd/outrider` mounts. `transport/mcp` is a thin transport (1.3) too, whose tools call
+the JSON API in process, so an agent gets what the dashboard's requests get. A subsystem
+that brings its own routes registers its own sub-router (5.4), and `cmd/outrider` mounts
+it beside them.
 
 ### Shared kernel
 

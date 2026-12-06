@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -330,7 +331,13 @@ func scanEnv(t *testing.T) map[string]string {
 // not run.
 func testServer(t *testing.T, logger *slog.Logger) *http.Server {
 	t.Helper()
-	cfg, err := loadConfig(env(scanEnv(t)))
+	return testServerWith(t, logger, scanEnv(t))
+}
+
+// testServerWith is testServer on the environment vars, which scanEnv makes.
+func testServerWith(t *testing.T, logger *slog.Logger, vars map[string]string) *http.Server {
+	t.Helper()
+	cfg, err := loadConfig(env(vars))
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
@@ -396,45 +403,54 @@ func TestServeAnswersThenStopsWhenCancelled(t *testing.T) {
 
 func TestServerGuardsEveryRoute(t *testing.T) {
 	handler := testServer(t, slog.New(slog.DiscardHandler)).Handler
+	// contentType is application/json when the row leaves it empty.
 	cases := []struct {
-		method, path, host, fetchSite string
-		want                          int
+		method, path, host, fetchSite, contentType string
+		want                                       int
 	}{
-		{http.MethodGet, "/healthz", "127.0.0.1:8730", "", http.StatusOK},
-		{http.MethodGet, "/healthz", "evil.example:8730", "", http.StatusForbidden},
-		{http.MethodGet, "/", "evil.example:8730", "", http.StatusForbidden},
-		{http.MethodGet, "/api/v1/sites", "127.0.0.1:8730", "", http.StatusOK},
-		{http.MethodGet, "/api/v1/sites", "evil.example:8730", "", http.StatusForbidden},
+		{http.MethodGet, "/healthz", "127.0.0.1:8730", "", "", http.StatusOK},
+		{http.MethodGet, "/healthz", "evil.example:8730", "", "", http.StatusForbidden},
+		{http.MethodGet, "/", "evil.example:8730", "", "", http.StatusForbidden},
+		{http.MethodGet, "/api/v1/sites", "127.0.0.1:8730", "", "", http.StatusOK},
+		{http.MethodGet, "/api/v1/sites", "evil.example:8730", "", "", http.StatusForbidden},
 		// The site routes are mounted, and the guard stands in front of them.
-		{http.MethodPost, "/api/v1/sites", "127.0.0.1:8730", "", http.StatusBadRequest},
-		{http.MethodPost, "/api/v1/sites", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
+		{http.MethodPost, "/api/v1/sites", "127.0.0.1:8730", "", "", http.StatusBadRequest},
+		{http.MethodPost, "/api/v1/sites", "127.0.0.1:8730", "cross-site", "", http.StatusForbidden},
 		// So are the dismissal routes. Unmounted, both paths would reach the UI.
-		{http.MethodPost, "/api/v1/sites/1/dismissals", "127.0.0.1:8730", "", http.StatusBadRequest},
-		{http.MethodDelete, "/api/v1/sites/1/dismissals/" + strings.Repeat("0", 64), "127.0.0.1:8730", "", http.StatusNotFound},
-		{http.MethodPost, "/api/v1/sites/1/dismissals", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
+		{http.MethodPost, "/api/v1/sites/1/dismissals", "127.0.0.1:8730", "", "", http.StatusBadRequest},
+		{http.MethodDelete, "/api/v1/sites/1/dismissals/" + strings.Repeat("0", 64), "127.0.0.1:8730", "", "", http.StatusNotFound},
+		{http.MethodPost, "/api/v1/sites/1/dismissals", "127.0.0.1:8730", "cross-site", "", http.StatusForbidden},
 		// And the scan routes. Site 1 and scan 1 do not exist, and an empty
 		// start request has no level.
-		{http.MethodPost, "/api/v1/sites/1/scans", "127.0.0.1:8730", "", http.StatusBadRequest},
-		{http.MethodPost, "/api/v1/sites/1/scans", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
-		{http.MethodGet, "/api/v1/sites/1/scans", "127.0.0.1:8730", "", http.StatusNotFound},
-		{http.MethodGet, "/api/v1/sites/1/scans", "evil.example:8730", "", http.StatusForbidden},
-		{http.MethodGet, "/api/v1/scans/1", "127.0.0.1:8730", "", http.StatusNotFound},
-		{http.MethodGet, "/api/v1/scans/1/findings", "127.0.0.1:8730", "", http.StatusNotFound},
-		{http.MethodGet, "/api/v1/scans/1/export", "127.0.0.1:8730", "", http.StatusNotFound},
-		{http.MethodGet, "/api/v1/scans/1/export", "evil.example:8730", "", http.StatusForbidden},
-		{http.MethodPost, "/api/v1/scans/1/cancel", "127.0.0.1:8730", "", http.StatusNotFound},
-		{http.MethodPost, "/api/v1/scans/1/cancel", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
-		{http.MethodDelete, "/api/v1/scans/1", "127.0.0.1:8730", "", http.StatusNotFound},
-		{http.MethodDelete, "/api/v1/scans/1", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
+		{http.MethodPost, "/api/v1/sites/1/scans", "127.0.0.1:8730", "", "", http.StatusBadRequest},
+		{http.MethodPost, "/api/v1/sites/1/scans", "127.0.0.1:8730", "cross-site", "", http.StatusForbidden},
+		{http.MethodGet, "/api/v1/sites/1/scans", "127.0.0.1:8730", "", "", http.StatusNotFound},
+		{http.MethodGet, "/api/v1/sites/1/scans", "evil.example:8730", "", "", http.StatusForbidden},
+		{http.MethodGet, "/api/v1/scans/1", "127.0.0.1:8730", "", "", http.StatusNotFound},
+		{http.MethodGet, "/api/v1/scans/1/findings", "127.0.0.1:8730", "", "", http.StatusNotFound},
+		{http.MethodGet, "/api/v1/scans/1/export", "127.0.0.1:8730", "", "", http.StatusNotFound},
+		{http.MethodGet, "/api/v1/scans/1/export", "evil.example:8730", "", "", http.StatusForbidden},
+		{http.MethodPost, "/api/v1/scans/1/cancel", "127.0.0.1:8730", "", "", http.StatusNotFound},
+		{http.MethodPost, "/api/v1/scans/1/cancel", "127.0.0.1:8730", "cross-site", "", http.StatusForbidden},
+		{http.MethodDelete, "/api/v1/scans/1", "127.0.0.1:8730", "", "", http.StatusNotFound},
+		{http.MethodDelete, "/api/v1/scans/1", "127.0.0.1:8730", "cross-site", "", http.StatusForbidden},
 		// A cross-site write is refused on every route, whatever the path
 		// cleans to.
-		{http.MethodPost, "/", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
-		{http.MethodPost, "/api/..%2fx", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
+		{http.MethodPost, "/", "127.0.0.1:8730", "cross-site", "", http.StatusForbidden},
+		{http.MethodPost, "/api/..%2fx", "127.0.0.1:8730", "cross-site", "", http.StatusForbidden},
+		// The MCP server stands behind the same guard, so a page the owner
+		// has open cannot post to it from elsewhere, cross-site, or as a
+		// simple request that skips the preflight.
+		{http.MethodPost, "/mcp", "evil.example:8730", "", "", http.StatusForbidden},
+		{http.MethodPost, "/mcp", "127.0.0.1:8730", "cross-site", "", http.StatusForbidden},
+		{http.MethodPost, "/mcp", "127.0.0.1:8730", "", "text/plain", http.StatusUnsupportedMediaType},
+		// It takes POST alone, and a GET gets its 405, never the UI's page.
+		{http.MethodGet, "/mcp", "127.0.0.1:8730", "", "", http.StatusMethodNotAllowed},
 	}
 	for _, tc := range cases {
 		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader("{}"))
 		req.Host = tc.host
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Type", cmp.Or(tc.contentType, "application/json"))
 		if tc.fetchSite != "" {
 			req.Header.Set("Sec-Fetch-Site", tc.fetchSite)
 		}
@@ -442,6 +458,34 @@ func TestServerGuardsEveryRoute(t *testing.T) {
 		handler.ServeHTTP(rec, req)
 		if rec.Code != tc.want {
 			t.Errorf("%s %s with Host %s = %d, want %d", tc.method, tc.path, tc.host, rec.Code, tc.want)
+		}
+	}
+}
+
+func TestMCPAnswersAHostTheGuardAdmits(t *testing.T) {
+	vars := scanEnv(t)
+	vars["OUTRIDER_HOSTS"] = "outrider.example:8730"
+	// A real listener on loopback, which Tailscale Serve or a reverse proxy
+	// reaches with a name OUTRIDER_HOSTS lists as the Host.
+	srv := httptest.NewServer(testServerWith(t, slog.New(slog.DiscardHandler), vars).Handler)
+	t.Cleanup(srv.Close)
+	initialize := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":` +
+		`{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"outrider-test","version":"1.0.0"}}}`
+	for host, want := range map[string]int{"outrider.example:8730": http.StatusOK, "evil.example:8730": http.StatusForbidden} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/mcp", strings.NewReader(initialize))
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Host = host
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("POST /mcp with Host %s: %v", host, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("POST /mcp with Host %s = %d, want %d", host, resp.StatusCode, want)
 		}
 	}
 }
