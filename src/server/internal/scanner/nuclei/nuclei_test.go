@@ -203,6 +203,22 @@ func TestCommandWithASessionLeavesOutTemplatesThatSendRequestsWithoutIt(t *testi
 	}
 }
 
+// Many sites end the session on a request to their logout path, and a few
+// templates request one on whatever target they run, most to check its
+// redirect parameter. A session job leaves them out. A job without a session
+// runs them.
+func TestCommandWithASessionLeavesOutTemplatesThatRequestALogoutPath(t *testing.T) {
+	logout := []string{"CVE-2024-21641", "CVE-2024-47308", "CVE-2025-12101", "CVE-2026-130765", "shibboleth-open-redirect"}
+	for _, withSession := range []bool{true, false} {
+		ids := leftOutIDs(t, withSession)
+		for _, id := range logout {
+			if left := slices.Contains(ids, id); left != withSession {
+				t.Errorf("with a session %v, -eid %q leaves out %s: %v, want %v", withSession, ids, id, left, withSession)
+			}
+		}
+	}
+}
+
 // leftOutIDs returns the template ids of the -eid list of a Safe job, given
 // a session when withSession.
 func leftOutIDs(t *testing.T, withSession bool) []string {

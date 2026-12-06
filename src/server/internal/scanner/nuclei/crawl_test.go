@@ -263,6 +263,68 @@ func TestCrawlCommandPassesTheSession(t *testing.T) {
 	}
 }
 
+// A session job's crawl never follows a link to a path job.LogoutPath
+// matches, which would end the owner's session for the rest of the scan.
+// katana splits a -cos value at its commas, so the pattern holds none. A job
+// without a session crawls every link.
+func TestCrawlCommandKeepsASessionOffLogout(t *testing.T) {
+	j := testJob(job.Attack, "https://site.example/")
+	cmd, _ := crawl(t, j, 10*time.Minute)
+	if got := valuesOf(cmd.Args, "-cos"); len(got) != 0 {
+		t.Errorf("without a session, -cos %q, want none", got)
+	}
+	j.Headers = fixtureSession
+	cmd, _ = crawl(t, j, 10*time.Minute)
+	if got, want := valuesOf(cmd.Args, "-cos"), []string{job.LogoutPath.String()}; !slices.Equal(got, want) {
+		t.Errorf("with a session, -cos %q, want %q", got, want)
+	}
+	if strings.Contains(job.LogoutPath.String(), ",") {
+		t.Errorf("katana would split the pattern %q at its comma", job.LogoutPath)
+	}
+}
+
+// katana writes each link it finds whether its crawl may follow it or not, so
+// the key check and the fuzzing of a session job leave out every crawled URL
+// on a path job.LogoutPath matches, its percent-encoded spelling included. A
+// job without a session takes them.
+func TestCrawledLogoutLeftOutWithASession(t *testing.T) {
+	crawled := crawlLine(t, "GET", "https://site.example/a?x=1") +
+		crawlLine(t, "GET", "https://site.example/logout?next=/") +
+		crawlLine(t, "GET", "https://site.example/%6Cogout") +
+		crawlLine(t, "GET", "https://site.example/Account/LogOff.aspx")
+	lists := map[int]string{keysStep: "keys.txt", dastStep: "dast.txt"}
+	for _, c := range []struct {
+		session bool
+		want    map[int][]string
+	}{
+		{true, map[int][]string{
+			keysStep: {"https://site.example/a?x=1"},
+			dastStep: {"https://site.example/a?x=1"},
+		}},
+		{false, map[int][]string{
+			keysStep: {
+				"https://site.example/a?x=1", "https://site.example/logout?next=/",
+				"https://site.example/%6Cogout", "https://site.example/Account/LogOff.aspx",
+			},
+			dastStep: {"https://site.example/a?x=1", "https://site.example/logout?next=/"},
+		}},
+	} {
+		j := testJob(job.Attack, "https://site.example/")
+		if c.session {
+			j.Headers = fixtureSession
+		}
+		for index, want := range c.want {
+			_, work, err := stepCommand(t, j, index, crawled)
+			if err != nil {
+				t.Fatalf("step %d's Command: %v", index, err)
+			}
+			if got := listed(t, work, lists[index]); !slices.Equal(got, want) {
+				t.Errorf("with a session %v, %s = %q, want %q", c.session, lists[index], got, want)
+			}
+		}
+	}
+}
+
 // A crawl left under a minute would end before Chromium found anything, so
 // the step is skipped and nuclei gets the time.
 func TestCrawlSkippedUnderAMinute(t *testing.T) {

@@ -225,18 +225,25 @@ func backgroundArgs() []string {
 }
 
 // crawlSessionArgs returns one -H per session header, which katana takes
-// whole, commas and quotes included. A Cookie becomes cookies of the start
-// URL's host, which Chromium sends on every request to it, but a pair
-// without an = is dropped then and never reaches the site during the crawl.
-// katana adds every other header to each request inside the crawl's scope
-// alone. The runner has checked the session with job.ValidateHeaders, which
-// refuses a # that katana would cut a header at.
+// whole, commas and quotes included, and a -cos that puts every URL on a
+// logout path (job.LogoutPath) out of the crawl's scope, so katana never
+// follows a link to one. katana 1.9.0 checks no form's action against it,
+// so a form it submits to a logout path still goes, a Cookie session with
+// it, as a hand run against the test target showed. A Cookie becomes
+// cookies of the start URL's host, which Chromium sends on every request to
+// it, but a pair without an = is dropped then and never reaches the site
+// during the crawl. katana adds every other header to each request inside
+// the crawl's scope alone. The runner has checked the session with
+// job.ValidateHeaders, which refuses a # that katana would cut a header at.
 func crawlSessionArgs(h job.Headers) []string {
-	args := make([]string, 0, 2*len(h))
+	if len(h) == 0 {
+		return nil
+	}
+	args := make([]string, 0, 2*len(h)+2)
 	for _, hd := range h {
 		args = append(args, "-H", hd.Name+": "+hd.Value)
 	}
-	return args
+	return append(args, "-cos", job.LogoutPath.String())
 }
 
 // keysStep is an Attack job's second step: nuclei's key templates fetch the
@@ -250,7 +257,7 @@ func keysStep(j job.Job) runner.Step {
 		Phase: "checking crawled pages for keys",
 		Share: keysShare,
 		Command: func(_ context.Context, work string, _ time.Time) (*exec.Cmd, error) {
-			urls, err := keysTargets(filepath.Join(work, crawlFile), j.URLs)
+			urls, err := keysTargets(filepath.Join(work, crawlFile), j)
 			if err != nil || len(urls) == 0 {
 				return nil, err
 			}
@@ -280,7 +287,7 @@ func dastStep(j job.Job) runner.Step {
 		Phase: dastPhase,
 		Share: dastShare,
 		Command: func(_ context.Context, work string, _ time.Time) (*exec.Cmd, error) {
-			urls, err := dastTargets(filepath.Join(work, crawlFile), j.URLs)
+			urls, err := dastTargets(filepath.Join(work, crawlFile), j)
 			if err != nil || len(urls) == 0 {
 				return nil, err
 			}
@@ -305,19 +312,19 @@ func dastStep(j job.Job) runner.Step {
 	}
 }
 
-// keysTargets returns the URLs the key check fetches: the crawled GETs on a
-// start URL's origin, the first on each path, at most maxKeyURLs.
-func keysTargets(crawl string, urls []string) ([]string, error) {
-	return firstCrawled(crawl, urls, maxKeyURLs, func(u *url.URL) (string, bool) {
+// keysTargets returns the URLs the key check of j fetches: the crawled GETs
+// on a start URL's origin, the first on each path, at most maxKeyURLs.
+func keysTargets(crawl string, j job.Job) ([]string, error) {
+	return firstCrawled(crawl, j, maxKeyURLs, func(u *url.URL) (string, bool) {
 		return origin(u) + u.EscapedPath(), true
 	})
 }
 
-// dastTargets returns the URLs the fuzzing fuzzes: the crawled GETs on a
-// start URL's origin that carry a query, the first for each path and set of
-// parameter names, at most maxDASTURLs.
-func dastTargets(crawl string, urls []string) ([]string, error) {
-	return firstCrawled(crawl, urls, maxDASTURLs, func(u *url.URL) (string, bool) {
+// dastTargets returns the URLs the fuzzing of j fuzzes: the crawled GETs on
+// a start URL's origin that carry a query, the first for each path and set
+// of parameter names, at most maxDASTURLs.
+func dastTargets(crawl string, j job.Job) ([]string, error) {
+	return firstCrawled(crawl, j, maxDASTURLs, func(u *url.URL) (string, bool) {
 		if u.RawQuery == "" {
 			return "", false
 		}
@@ -326,17 +333,23 @@ func dastTargets(crawl string, urls []string) ([]string, error) {
 	})
 }
 
-// firstCrawled returns the crawled GETs in crawl on the origin of one of
-// urls, the job's start URLs, that key gives a key, the first for each key,
-// no more than limit of them, in the order katana wrote them.
-func firstCrawled(crawl string, urls []string, limit int, key func(*url.URL) (string, bool)) ([]string, error) {
-	crawled, err := crawledGETs(crawl, urls)
+// firstCrawled returns the crawled GETs in crawl on the origin of one of j's
+// start URLs that key gives a key, the first for each key, no more than
+// limit of them, in the order katana wrote them. katana writes each link it
+// finds, whether its crawl may follow it or not, so a job with a session
+// leaves out every URL on a logout path (job.LogoutPath), which would end
+// the session.
+func firstCrawled(crawl string, j job.Job, limit int, key func(*url.URL) (string, bool)) ([]string, error) {
+	crawled, err := crawledGETs(crawl, j.URLs)
 	if err != nil {
 		return nil, err
 	}
 	seen := make(map[string]bool, len(crawled))
 	targets := make([]string, 0, min(len(crawled), limit))
 	for _, u := range crawled {
+		if len(j.Headers) > 0 && job.LogoutPath.MatchString(u.Path) {
+			continue
+		}
 		k, ok := key(u)
 		if !ok || seen[k] {
 			continue

@@ -298,6 +298,27 @@ def test_request_problems_leave_rejected_requests_out_of_the_session_check() -> 
     assert problems_of(rejected, expect=expect) == []
 
 
+def test_contract_fails_a_session_job_that_requests_logout() -> None:
+    # Many sites end the session on a request to their logout path, whatever
+    # its method, so a job that sends the session may request none.
+    requests = [
+        *requests_of("/", "/blog/outdoors", "/search?next=/logout", "/lat_signout"),
+        *requests_of("/logout", "/Account/LogOff?r=/", "//a/%6Cogout"),
+        *requests_of("/logout", method="POST"),
+    ]
+    problems = problems_of(requests, level=ATTACK)
+    assert all("logout path" in problem for problem in problems)
+    assert [problem.rsplit(": ", 1)[1] for problem in problems] == [
+        "GET /logout",
+        "GET /Account/LogOff?r=/",
+        "GET //a/%6Cogout",
+        "POST /logout",
+    ]
+    assert problems_of(requests, level=SAFE) == problems
+    assert problems_of(requests, takes_session=False) == []
+    assert problems_of(requests_of("/", "/signup", "/catalog/offers")) == []
+
+
 def test_request_problems_hold_the_rate() -> None:
     expect = contract.LevelExpectation(rules=(), rate=2, rate_check=True)
     burst = requests_at(0.0, 0.3, 0.6, 0.9)

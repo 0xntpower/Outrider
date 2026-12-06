@@ -262,6 +262,19 @@ func isFieldValue(s string) bool {
 	return true
 }
 
+// LogoutPath matches a path, or a whole URL, whose path holds a segment that
+// ends a session: logout, log-out, log_out, logoff, signout, sign-out,
+// sign_out or signoff, in any case, alone or with an extension, as in
+// /Account/LogOut or /logout.php. Many sites end the session on any request
+// to one, so a job with a session never requests one, or the rest of its
+// scan would run logged out. A segment that only holds such a word, as
+// /lat_signout does, is no match, and neither is the host or the query.
+//
+// Its text reads the same in Java's syntax, which ZAP's context takes, and
+// holds no comma, at which katana splits a -cos value. Safe for concurrent
+// use.
+var LogoutPath = regexp.MustCompile(`(?i)^(?:[a-z][a-z0-9+.-]*://[^/?#]*)?(?:/[^/?#]*)*/(?:log[-_]?out|logoff|sign[-_]?out|signoff)(?:\.[^/?#]*)?(?:[/?#].*)?$`)
+
 // Rate bounds how hard a scanner drives the site during one job.
 type Rate struct {
 	RequestsPerSecond int `json:"requests_per_second"`

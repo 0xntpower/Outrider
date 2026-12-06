@@ -23,9 +23,10 @@ A job passes when it completed and found every rule its level lists. Finding
 more passes too: the test target's weaknesses are fixed, but a scanner may
 grow new checks. The test target's request log must also show that the job
 asked for each of paths, submitted no form at Safe, sent the session on every
-request nginx did not reject with 400 when the scanner takes one, and with
-rate_check, never sent more than rate + 1 requests in one second, or with
-rate_burst, ceil(rate * rate_burst) when that is more. And egress must have
+request nginx did not reject with 400 and requested no logout path when the
+scanner takes one, and with rate_check, never sent more than rate + 1
+requests in one second, or with rate_burst, ceil(rate * rate_burst) when
+that is more. And egress must have
 refused no host but the test target and the third-party host its home page
 loads a stylesheet from.
 
@@ -42,6 +43,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import secrets
 import time
 import tomllib
@@ -76,6 +78,12 @@ _SESSION_BYTES = 8
 _REFUSABLE = frozenset({teststack.TESTTARGET, teststack.THIRD_PARTY_HOST})
 # How many of the requests without the session a problem lists.
 _SHOWN_URIS = 5
+# A path whose segment ends a session, which a job that sends the session may
+# never request: the same pattern as job.LogoutPath (scanner/job/job.go).
+_LOGOUT_PATH = re.compile(
+    r"(?i)^(?:[a-z][a-z0-9+.-]*://[^/?#]*)?(?:/[^/?#]*)*/"
+    r"(?:log[-_]?out|logoff|sign[-_]?out|signoff)(?:\.[^/?#]*)?(?:[/?#].*)?$"
+)
 # What nginx answers a request it rejects at its request line or a header,
 # before it reads the Cookie, so the request log shows no session on it
 # whatever the scanner sent. The session check leaves these out.
@@ -384,11 +392,12 @@ def request_problems(
 ) -> list[str]:
     """How requests, those the test target logged during one job at level,
     fall short of expect: each of its paths no request asked for, each
-    submission of a form at Safe, the requests nginx served that
-    lacked session when takes_session, and with its rate_check, more than its
-    rate + 1 in one second, or than ceil(rate * rate_burst) when that is
-    more. A window of one second can catch the first request of the
-    limiter's next second, hence the one. Empty when they pass."""
+    submission of a form at Safe, the requests nginx served that lacked
+    session and each request to a logout path when takes_session, and with
+    its rate_check, more than its rate + 1 in one second, or than
+    ceil(rate * rate_burst) when that is more. A window of one second can
+    catch the first request of the limiter's next second, hence the one.
+    Empty when they pass."""
     asked = {request.path() for request in requests}
     problems = [
         f"the target was never asked for {path}" for path in expect.paths if path not in asked
@@ -401,6 +410,13 @@ def request_problems(
         )
     if takes_session:
         problems.extend(_sessionless(requests, session))
+        # Many sites end the session on any request to its logout path.
+        problems.extend(
+            f"the job requested a logout path, which would end its session: "
+            f"{request.method} {request.uri}"
+            for request in requests
+            if _LOGOUT_PATH.match(request.path())
+        )
     if expect.rate_check:
         busiest = _busiest_second(requests)
         if busiest > _allowance(expect):

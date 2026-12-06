@@ -162,6 +162,37 @@ var sessionlessTemplates = []string{
 	"CVE-2022-22536",                   // a GET / pipelined after an 82 KB body
 }
 
+// logoutTemplates are the templates that request a path job.LogoutPath
+// matches, on whatever target they run, most of them to try the redirect or
+// script a logout page's parameter takes. Many sites end the session on any
+// request to such a path, and the rest of a session job would run logged
+// out, so a session job leaves them out. A job without a session runs them.
+// These are every template of the pinned release whose request names such a
+// path, found by matching the pattern against the request paths of every
+// template, a javascript template's http request included, and the contract
+// test, which fails a session job that requests one, is how a release that
+// adds one shows it.
+var logoutTemplates = []string{
+	"CVE-2011-5252",            // /orchard/Users/Account/LogOff?ReturnUrl=
+	"CVE-2016-7552",            // /cgi-bin/logoff.cgi
+	"CVE-2017-5871",            // /web/session/logout?redirect=
+	"CVE-2020-26836",           // /sap/public/bc/icf/logoff?redirecturl=
+	"CVE-2021-41826",           // /auth/logout?continue=
+	"CVE-2022-0597",            // /api/logout?redirect_to=
+	"CVE-2022-0666",            // /api/logout?redirect_to=
+	"CVE-2022-0678",            // /demo/api/logout?redirect_to=
+	"CVE-2022-0869",            // /user/logout?next=
+	"CVE-2022-32195",           // /logout?next=
+	"CVE-2023-24488",           // /oauth/idp/logout?post_logout_redirect_uri=
+	"CVE-2023-2822",            // /cas/logout?url=
+	"CVE-2024-21641",           // /logout?return=
+	"CVE-2024-37656",           // /bbs/logout.php?url=
+	"CVE-2024-47308",           // POST /wp-json/templately/v1/logout
+	"CVE-2025-12101",           // POST /cgi/logout, a javascript template's http request
+	"CVE-2026-130765",          // /oauth2/sign_out?rd=, after a first request matched
+	"shibboleth-open-redirect", // /Shibboleth.sso/Logout?return=
+}
+
 // severities maps nuclei's severities onto finding's. A template of unknown
 // severity, or none, is information.
 var severities = map[string]finding.Severity{
@@ -228,7 +259,7 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 	}
 	leftOut := offScopeTemplates
 	if len(j.Headers) > 0 {
-		leftOut = slices.Concat(offScopeTemplates, plainHTTPTemplates, digestAuthTemplates, sessionlessTemplates)
+		leftOut = slices.Concat(offScopeTemplates, plainHTTPTemplates, digestAuthTemplates, sessionlessTemplates, logoutTemplates)
 	}
 	list, err := writeTargets(work, j.URLs)
 	if err != nil {

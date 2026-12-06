@@ -20,6 +20,10 @@
 # /api/js-only is a path the bundle builds at run time, so only a browser asks
 # for it. The Client Spider runs at Attack alone, since it submits every form
 # it finds, the contact form among them.
+#
+# Every contract job carries a session, so the context excludes every logout
+# path at both levels, and neither spider asks for the /logout the home page
+# links to, which would fail the job.
 
 [safe]
 rules = [

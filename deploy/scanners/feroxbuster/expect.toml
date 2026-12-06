@@ -11,6 +11,10 @@
 # The wildcard filter keeps every path under /app/ out of the results, which
 # hold /app, its redirect, alone. The adapter's fixture tests pin it.
 #
+# Every contract job carries a session, so it reads a copy of its wordlists
+# without the words of a logout path, common.txt's logoff, logout, signoff
+# and signout among them, and never asks for the target's /logout.
+#
 # feroxbuster's limiter goes past its rate in short bursts, which rate_burst
 # allows. It adds the rate's worth of requests once a second to a bucket that
 # holds as many, so one second can see up to twice the rate, and the requests
