@@ -1,6 +1,9 @@
 package nuclei_test
 
 import (
+	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -59,39 +62,79 @@ func lastEnv(env []string, key string) string {
 	return value
 }
 
-// An Attack job crawls the site with katana first, on a fifth of the job's
-// time, and then runs nuclei to the job's deadline. A Safe job runs nuclei
-// alone: katana's headless crawl clicks every <input type="submit">, which
-// submits its form, and its standard engine sends htmx's POST, PUT and PATCH
-// requests and probes the proxy for Burp Suite.
-func TestStepsCrawlWithKatanaAtAttackAlone(t *testing.T) {
-	for level, names := range map[job.Level][]string{job.Safe: {"nuclei"}, job.Attack: {"katana", "nuclei"}} {
-		j := testJob(level, "https://site.example/")
-		j.Headers = fixtureSession
-		steps, err := nuclei.New().Steps(j)
-		if err != nil {
-			t.Fatalf("%v Steps: %v", level, err)
-		}
-		got := make([]string, 0, len(steps))
-		for _, s := range steps {
-			got = append(got, s.Name)
-		}
-		if !slices.Equal(got, names) || steps[len(steps)-1].Share != 1 || (len(steps) == 2 && steps[0].Share != 0.2) {
-			t.Fatalf("%v steps = %+v, want %q, katana with a share of 0.2 and nuclei with 1", level, steps, names)
-		}
-		run := steps[len(steps)-1]
-		work := t.TempDir()
-		cmd, err := run.Command(t.Context(), work, j.Deadline)
-		if err != nil {
-			t.Fatalf("%v nuclei's step: %v", level, err)
-		}
-		want, err := nuclei.New().Command(t.Context(), j, work)
-		if err != nil {
-			t.Fatalf("%v Command: %v", level, err)
-		}
-		if cmd.Path != want.Path || !slices.Equal(cmd.Args, want.Args) || cmd.Dir != want.Dir || !slices.Equal(cmd.Env, want.Env) {
-			t.Fatalf("%v nuclei's step runs %q %q in %q, want Command's %q %q in %q", level, cmd.Path, cmd.Args, cmd.Dir, want.Path, want.Args, want.Dir)
-		}
+// The indexes of an Attack job's key check and fuzzing among its steps.
+const (
+	keysStep = 1
+	dastStep = 3
+)
+
+// A Safe job runs nuclei alone: katana's headless crawl clicks every
+// <input type="submit">, which submits its form, and its standard engine
+// sends htmx's POST, PUT and PATCH requests and probes the proxy for Burp
+// Suite. The key check and the fuzzing read the crawl, so they run at Attack
+// alone too.
+func TestStepsSafe(t *testing.T) {
+	j := testJob(job.Safe, "https://site.example/")
+	j.Headers = fixtureSession
+	steps, err := nuclei.New().Steps(j)
+	if err != nil {
+		t.Fatalf("Steps: %v", err)
+	}
+	if len(steps) != 1 || steps[0].Name != "nuclei" || steps[0].Share != 1 {
+		t.Fatalf("steps = %+v, want nuclei alone with a share of 1", steps)
+	}
+	wantCommandsRun(t, j, steps[0])
+}
+
+// An Attack job crawls the site with katana on a fifth of its time, checks
+// the crawled pages for keys on a tenth of what is left, runs nuclei's
+// templates on three quarters of what is left then, and fuzzes the crawled
+// parameters to the deadline. The crawl alone only gathers input, so a crawl
+// stopped at its share leaves the job's findings whole, and any other step
+// stopped at its share times the job out.
+func TestStepsAttack(t *testing.T) {
+	j := testJob(job.Attack, "https://site.example/")
+	j.Headers = fixtureSession
+	steps, err := nuclei.New().Steps(j)
+	if err != nil {
+		t.Fatalf("Steps: %v", err)
+	}
+	type step struct {
+		name, phase string
+		share       float64
+		crawl       bool
+	}
+	want := []step{
+		{"katana", "crawling", 0.2, true},
+		{"nuclei", "checking crawled pages for keys", 0.1, false},
+		{"nuclei", "", 0.75, false},
+		{"nuclei", "fuzzing crawled parameters", 1, false},
+	}
+	got := make([]step, 0, len(steps))
+	for _, s := range steps {
+		got = append(got, step{s.Name, s.Phase, s.Share, s.Crawl})
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("steps %+v, want %+v", got, want)
+	}
+	wantCommandsRun(t, j, steps[2])
+}
+
+// wantCommandsRun fails t unless s, a step of j, runs the nuclei run Command
+// returns for j.
+func wantCommandsRun(t *testing.T, j job.Job, s runner.Step) {
+	t.Helper()
+	work := t.TempDir()
+	cmd, err := s.Command(t.Context(), work, j.Deadline)
+	if err != nil {
+		t.Fatalf("nuclei's step: %v", err)
+	}
+	want, err := nuclei.New().Command(t.Context(), j, work)
+	if err != nil {
+		t.Fatalf("Command: %v", err)
+	}
+	if cmd.Path != want.Path || !slices.Equal(cmd.Args, want.Args) || cmd.Dir != want.Dir || !slices.Equal(cmd.Env, want.Env) {
+		t.Fatalf("nuclei's step runs %q %q in %q, want Command's %q %q in %q", cmd.Path, cmd.Args, cmd.Dir, want.Path, want.Args, want.Dir)
 	}
 }
 
@@ -101,8 +144,8 @@ func TestCrawlCommand(t *testing.T) {
 	// Headless in the image's Chromium, every request through egress, one
 	// start URL at a time, the start URL's host alone, endpoints in scripts
 	// and XHRs, each form filled in and submitted, each request and its
-	// response written as JSON without a header or a raw message, no update
-	// check and no colour.
+	// response written as JSON without a header, a raw message or a body, no
+	// update check and no colour.
 	wantArgs(t, args, map[string]string{
 		"-list":               filepath.Join(work, "targets.txt"),
 		"-system-chrome-path": "/usr/bin/chromium",
@@ -113,7 +156,7 @@ func TestCrawlCommand(t *testing.T) {
 		"-fs":                 "fqdn",
 		"-o":                  filepath.Join(work, "katana.jsonl"),
 		"-eof":                "headers",
-	}, "-headless", "-no-sandbox", "-jc", "-xhr", "-aff", "-jsonl", "-or", "-duc", "-silent", "-nc")
+	}, "-headless", "-no-sandbox", "-jc", "-xhr", "-aff", "-jsonl", "-or", "-ob", "-duc", "-silent", "-nc")
 	targets, err := os.ReadFile(filepath.Join(work, "targets.txt"))
 	if err != nil {
 		t.Fatal(err)
@@ -121,10 +164,9 @@ func TestCrawlCommand(t *testing.T) {
 	if want := "https://site.example/\nhttp://site.example:8080/login?next=/\n"; string(targets) != want {
 		t.Errorf("targets.txt = %q, want %q", targets, want)
 	}
-	// The knowledge base stays off, and the responses keep their bodies,
-	// which nuclei reads.
+	// The knowledge base stays off.
 	for _, flag := range []string{
-		"-kb", "-knowledge-base", "-kb-secrets", "-kb-validate-secrets", "-kb-endpoints", "-ob", "-omit-body", "-H",
+		"-kb", "-knowledge-base", "-kb-secrets", "-kb-validate-secrets", "-kb-endpoints", "-H",
 	} {
 		if slices.Contains(args, flag) {
 			t.Errorf("args %q hold %s", args, flag)
@@ -245,6 +287,265 @@ func TestCrawlCommandRefusesABadJob(t *testing.T) {
 				t.Fatal("Command accepted the job")
 			}
 		})
+	}
+}
+
+// crawlLine is a line of katana's JSONL for a request of method to endpoint.
+func crawlLine(t *testing.T, method, endpoint string) string {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{"request": map[string]any{"method": method, "endpoint": endpoint}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b) + "\n"
+}
+
+// fixture returns the named file of testdata.
+func fixture(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// stepCommand returns what the Command of j's step at index returns in a work
+// directory that holds crawl as katana's JSONL, or no crawl when it is
+// empty, and the work directory.
+func stepCommand(t *testing.T, j job.Job, index int, crawl string) (*exec.Cmd, string, error) {
+	t.Helper()
+	work := t.TempDir()
+	if crawl != "" {
+		if err := os.WriteFile(filepath.Join(work, "katana.jsonl"), []byte(crawl), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	steps, err := nuclei.New().Steps(j)
+	if err != nil || index >= len(steps) {
+		t.Fatalf("Steps = %d steps, %v, want step %d", len(steps), err, index)
+	}
+	cmd, err := steps[index].Command(t.Context(), work, time.Now().Add(10*time.Minute))
+	return cmd, work, err
+}
+
+// listed returns the lines of the named list in work.
+func listed(t *testing.T, work, name string) []string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(work, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+}
+
+// The key check runs nuclei's key templates over the pages and scripts the
+// crawl found, through egress at the job's rate with its session, and writes
+// each finding as JSON without the requests and responses.
+func TestKeysStepFetchesTheCrawledPages(t *testing.T) {
+	j := testJob(job.Attack, "https://testtarget/")
+	j.Headers = fixtureSession
+	cmd, work, err := stepCommand(t, j, keysStep, fixture(t, "testtarget_attack_katana.jsonl"))
+	if err != nil || cmd == nil {
+		t.Fatalf("the key check's Command = %v, %v, want a command", cmd, err)
+	}
+	if cmd.Args[0] != "nuclei" || cmd.Dir != work {
+		t.Fatalf("command %q in %q, want nuclei in the work directory", cmd.Args[0], cmd.Dir)
+	}
+	wantArgs(t, cmd.Args[1:], map[string]string{
+		"-l":  filepath.Join(work, "keys.txt"),
+		"-t":  "/templates/http/exposures/tokens",
+		"-p":  proxy,
+		"-rl": "20",
+		"-c":  "4",
+		"-bs": "1",
+		"-pc": "1",
+		"-o":  filepath.Join(work, "keys.jsonl"),
+		"-rd": "Cookie,X-Outrider-Probe",
+	}, "-pi", "-j", "-or", "-duc", "-nc")
+	// No key template asks interactsh for anything, and an Attack job's
+	// traffic may go through Tor, so the check sends its URLs and nothing else.
+	if !slices.Contains(cmd.Args, "-ni") {
+		t.Errorf("args %q leave the out-of-band client on", cmd.Args)
+	}
+	if got := valuesOf(cmd.Args, "-H"); len(got) != len(fixtureSession) {
+		t.Errorf("-H %q, want the session", got)
+	}
+	if !slices.Contains(cmd.Env, "DISABLE_STDOUT=true") {
+		t.Errorf("env %q lets nuclei print its findings", cmd.Env)
+	}
+	// The target's pages and its bundle, once a path, on the start URL's own
+	// origin: not the third-party stylesheet, the forms' posts or the
+	// relative URL katana wrote for the filled-in search.
+	want := []string{
+		"https://testtarget/search?q=test",
+		"https://testtarget/contact",
+		"https://testtarget/account",
+		"https://testtarget/static/app.js",
+		"https://testtarget/",
+		"https://testtarget/api/js-only?n=0",
+	}
+	if got := listed(t, work, "keys.txt"); !slices.Equal(got, want) {
+		t.Errorf("keys.txt = %q, want %q", got, want)
+	}
+}
+
+// The pinned key templates send about 34 requests a URL, so the key check
+// takes at most 100 URLs, each the first on its path, all GETs on a start
+// URL's own scheme, host and port, without their fragments.
+func TestKeysTargetsDedupedAndCapped(t *testing.T) {
+	var crawl strings.Builder
+	for i := range 300 {
+		n := strconv.Itoa(i)
+		crawl.WriteString(crawlLine(t, "GET", "https://site.example/p"+n+"?v=1#top"))
+		crawl.WriteString(crawlLine(t, "GET", "https://site.example/p"+n+"?v=2"))
+		crawl.WriteString(crawlLine(t, "POST", "https://site.example/send"+n))
+		crawl.WriteString(crawlLine(t, "GET", "https://other.example/p"+n))
+		crawl.WriteString(crawlLine(t, "GET", "https://site.example:8443/p"+n))
+		crawl.WriteString(crawlLine(t, "GET", "http://site.example/p"+n))
+	}
+	_, work, err := stepCommand(t, testJob(job.Attack, "https://site.example/"), keysStep, crawl.String())
+	if err != nil {
+		t.Fatalf("the key check's Command: %v", err)
+	}
+	got := listed(t, work, "keys.txt")
+	if len(got) != 100 {
+		t.Fatalf("keys.txt lists %d URLs, want 100", len(got))
+	}
+	for i, u := range got {
+		if want := "https://site.example/p" + strconv.Itoa(i) + "?v=1"; u != want {
+			t.Fatalf("keys.txt line %d is %q, want %q", i+1, u, want)
+		}
+	}
+}
+
+// The fuzzing runs nuclei's DAST templates over the crawled URLs that carry
+// a query, through egress at the job's rate with its session, out-of-band
+// checks included, as an Attack job runs them.
+func TestDASTStepFuzzesTheCrawledParameters(t *testing.T) {
+	j := testJob(job.Attack, "https://testtarget/")
+	j.Headers = fixtureSession
+	cmd, work, err := stepCommand(t, j, dastStep, fixture(t, "testtarget_attack_katana.jsonl"))
+	if err != nil || cmd == nil {
+		t.Fatalf("the fuzzing's Command = %v, %v, want a command", cmd, err)
+	}
+	args := cmd.Args[1:]
+	wantArgs(t, args, map[string]string{
+		"-l":     filepath.Join(work, "dast.txt"),
+		"-t":     "/templates",
+		"-pt":    "http",
+		"-etags": "dos",
+		"-p":     proxy,
+		"-rl":    "20",
+		"-c":     "4",
+		"-bs":    "1",
+		"-pc":    "1",
+		"-o":     filepath.Join(work, "dast.jsonl"),
+		"-si":    "5",
+		"-rd":    "Cookie,X-Outrider-Probe",
+	}, "-dast", "-pi", "-j", "-or", "-sj", "-duc", "-nc")
+	if slices.Contains(args, "-ni") {
+		t.Errorf("args %q turn the out-of-band checks off", args)
+	}
+	// Its progress keeps the step's phase in front, so the job's phase
+	// still says the fuzzing runs.
+	steps, err := nuclei.New().Steps(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats := `{"percent":"34","total":"18287"}`
+	if got, want := steps[dastStep].Progress(stats), "fuzzing crawled parameters: 34% of 18287 requests"; got != want {
+		t.Errorf("Progress(%q) = %q, want %q", stats, got, want)
+	}
+	if got := steps[dastStep].Progress("[INF] Templates loaded"); got != "" {
+		t.Errorf("Progress of a log line = %q, want none", got)
+	}
+	// The search link, and one of the bundle's ten requests to the same path
+	// with the same parameter. The search form's own request repeats the
+	// link's path and parameter.
+	want := []string{"https://testtarget/search?q=test", "https://testtarget/api/js-only?n=0"}
+	if got := listed(t, work, "dast.txt"); !slices.Equal(got, want) {
+		t.Errorf("dast.txt = %q, want %q", got, want)
+	}
+}
+
+// 300 parameterized URLs give at most 100 to fuzz, one per path and set of
+// parameter names, none without a query, none a POST and none off a start
+// URL's own scheme, host and port.
+func TestDASTTargetsDedupedAndCapped(t *testing.T) {
+	var crawl strings.Builder
+	for i := range 150 {
+		path := "/p" + strconv.Itoa(i)
+		crawl.WriteString(crawlLine(t, "GET", "https://site.example"+path+"?a=1"))
+		crawl.WriteString(crawlLine(t, "GET", "https://site.example"+path+"?a=2"))
+		crawl.WriteString(crawlLine(t, "GET", "https://site.example"+path+"?b=1&a=2"))
+		crawl.WriteString(crawlLine(t, "GET", "https://site.example"+path))
+		crawl.WriteString(crawlLine(t, "POST", "https://site.example"+path+"?c=1"))
+		crawl.WriteString(crawlLine(t, "GET", "https://other.example"+path+"?a=1"))
+		crawl.WriteString(crawlLine(t, "GET", "https://site.example:8443"+path+"?a=1"))
+	}
+	_, work, err := stepCommand(t, testJob(job.Attack, "https://site.example/"), dastStep, crawl.String())
+	if err != nil {
+		t.Fatalf("the fuzzing's Command: %v", err)
+	}
+	got := listed(t, work, "dast.txt")
+	if len(got) != 100 {
+		t.Fatalf("dast.txt lists %d URLs, want 100", len(got))
+	}
+	for i, u := range got {
+		path := "https://site.example/p" + strconv.Itoa(i/2)
+		want := path + "?a=1"
+		if i%2 == 1 {
+			want = path + "?b=1&a=2"
+		}
+		if u != want {
+			t.Fatalf("dast.txt line %d is %q, want %q", i+1, u, want)
+		}
+	}
+}
+
+// No crawl, or one that found nothing on the start URL's origin, leaves the
+// key check nothing to fetch, and a crawl without a query leaves the fuzzing
+// nothing to fuzz. Each step is then skipped and writes nothing.
+func TestKeysAndDASTStepsSkippedWithoutTargets(t *testing.T) {
+	for name, c := range map[string]struct {
+		index int
+		crawl string
+	}{
+		"key check, no crawl":           {keysStep, ""},
+		"key check, other hosts alone":  {keysStep, crawlLine(t, "GET", "https://other.example/app.js")},
+		"fuzzing, no crawl":             {dastStep, ""},
+		"fuzzing, no parameter crawled": {dastStep, crawlLine(t, "GET", "https://site.example/app.js")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cmd, work, err := stepCommand(t, testJob(job.Attack, "https://site.example/"), c.index, c.crawl)
+			if cmd != nil || err != nil {
+				t.Fatalf("Command = %v, %v, want no command", cmd, err)
+			}
+			for _, list := range []string{"keys.txt", "dast.txt"} {
+				_, err := os.Stat(filepath.Join(work, list))
+				if !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("the skipped step left %s: %v", list, err)
+				}
+			}
+		})
+	}
+}
+
+// A crawl that is stopped may leave its last line cut off, which ends the
+// read without an error. A malformed line before the last is an error.
+func TestCrawlReadUpToATornLastLine(t *testing.T) {
+	j := testJob(job.Attack, "https://site.example/")
+	crawl := crawlLine(t, "GET", "https://site.example/a") + crawlLine(t, "GET", "https://site.example/b")
+	_, work, err := stepCommand(t, j, keysStep, crawl+`{"request":{"method":"GET","endpoint":"https://site.exa`)
+	if err != nil {
+		t.Fatalf("the key check's Command: %v", err)
+	}
+	if got, want := listed(t, work, "keys.txt"), []string{"https://site.example/a", "https://site.example/b"}; !slices.Equal(got, want) {
+		t.Errorf("keys.txt = %q, want %q", got, want)
+	}
+	if _, _, err := stepCommand(t, j, keysStep, "{\"request\":\n"+crawl); err == nil {
+		t.Error("the key check read a crawl with a malformed line")
 	}
 }
 

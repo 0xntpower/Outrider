@@ -1,7 +1,8 @@
 # The nuclei scanner image: upstream nuclei with the templates of one pinned
 # nuclei-templates release baked in, katana, which crawls the site in the
-# image's Chromium before nuclei runs, and Outrider's runner, which idles until
-# the server drops a job into /job and runs katana and then nuclei for it.
+# image's Chromium before nuclei runs in an Attack scan, and Outrider's runner,
+# which idles until the server drops a job into /job and runs nuclei for it,
+# after katana at Attack.
 # Neither fetches templates or checks for updates at run time.
 #
 # `make.py images` builds it with the repo root as the context and passes the

@@ -1,9 +1,18 @@
 package nuclei
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
+	"maps"
 	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"outrider/internal/finding"
 	"outrider/internal/scanner/job"
 	"outrider/internal/scanner/runner"
 )
@@ -20,11 +30,11 @@ const (
 	// crawler is katana's command, on the image's PATH.
 	crawler = "katana"
 	// crawlFile, in the work directory, is where katana writes each request
-	// it made and its response, body included and headers left out, as a
+	// it made or found and its response, headers and bodies left out, as a
 	// line of JSON. It never leaves work/, which the runner removes.
 	crawlFile = "katana.jsonl"
-	// crawlShare is the part of the job's time the crawl may take. nuclei
-	// gets the rest.
+	// crawlShare is the part of the job's time the crawl may take. The steps
+	// after it share the rest.
 	crawlShare = 0.2
 	// crawlHome, in the work directory, is katana's HOME and TMPDIR. Its
 	// config, a resume file when it is stopped, and its Chromium's profile
@@ -40,6 +50,38 @@ const (
 	// by itself, so it closes Chromium and finishes its output before the
 	// runner stops it.
 	crawlStop = 30 * time.Second
+
+	// keysList, in the work directory, lists the crawled URLs the key check
+	// fetches, one per line, as nuclei's -l reads them.
+	keysList = "keys.txt"
+	// keysFile, in the work directory, is where the key check writes each
+	// finding as a line of JSON.
+	keysFile = "keys.jsonl"
+	// keyTemplates, under templatesDir, are nuclei's templates that look for
+	// a leaked key in a response's body.
+	keyTemplates = "http/exposures/tokens"
+	// keysShare is the part of an Attack job's time left after the crawl that
+	// the key check may take.
+	keysShare = 0.1
+	// maxKeyURLs caps the key check's URLs. nuclei sends the key templates'
+	// identical requests once, as a cluster, but the pinned release still
+	// sends about 34 requests a URL (238 for the test target's 7), so 100
+	// URLs cost about 3,400 requests, under 3 minutes at 20 a second and
+	// inside the step's share of an Attack job.
+	maxKeyURLs = 100
+
+	// dastList, in the work directory, lists the crawled URLs the fuzzing
+	// fuzzes, one per line.
+	dastList = "dast.txt"
+	// dastFile, in the work directory, is where the fuzzing writes each
+	// finding as a line of JSON.
+	dastFile = "dast.jsonl"
+	// maxDASTURLs caps the fuzzing's URLs. The pinned DAST templates send
+	// about 150 requests a URL with one parameter (154 for each of the test
+	// target's 2), so 100 such URLs cost about 15,000.
+	maxDASTURLs = 100
+	// dastPhase is the fuzzing's phase, which its progress keeps in front.
+	dastPhase = "fuzzing crawled parameters"
 )
 
 // backgroundHosts are the hosts Chromium sends requests of its own to,
@@ -63,13 +105,16 @@ var backgroundHosts = []string{
 }
 
 // crawlStep is an Attack job's first step: katana crawls the job's URLs in
-// the image's Chromium through the job's proxy and writes what it fetched,
-// responses included, to crawlFile.
+// the image's Chromium through the job's proxy and writes the requests it
+// made and found to crawlFile, which the key check and the fuzzing read. It
+// finds nothing itself, so it is a crawl to the runner: one stopped at its
+// share leaves the job's findings whole.
 func crawlStep(j job.Job) runner.Step {
 	return runner.Step{
 		Name:  crawler,
 		Phase: "crawling",
 		Share: crawlShare,
+		Crawl: true,
 		Command: func(_ context.Context, work string, deadline time.Time) (*exec.Cmd, error) {
 			return crawlCommand(j, work, time.Until(deadline))
 		},
@@ -140,8 +185,11 @@ func crawlCommand(j job.Job, work string, left time.Duration) (*exec.Cmd, error)
 		// and the runner logs that output. A request's headers carry the
 		// session, so no result holds a header or a raw message: the
 		// requests' endpoints, methods and bodies and the responses' status
-		// and bodies stay, and nothing katana writes quotes the session.
+		// stay, and nothing katana writes quotes the session. No step reads
+		// a response's body, which a page that echoes the session would
+		// hold, so none is kept.
 		"-or",
+		"-ob",
 		"-eof", "headers",
 		"-ct", strconv.Itoa(perURL) + "s",
 		"-duc",
@@ -185,4 +233,202 @@ func crawlSessionArgs(h job.Headers) []string {
 		args = append(args, "-H", hd.Name+": "+hd.Value)
 	}
 	return args
+}
+
+// keysStep is an Attack job's second step: nuclei's key templates fetch the
+// pages and scripts the crawl found, as keysTargets lists them, through the
+// job's proxy with its session, and look for a leaked key in each body.
+// katana keeps no body of its own for this: it writes none for a URL that a
+// page it already read links to, which every script a page loads is.
+func keysStep(j job.Job) runner.Step {
+	return runner.Step{
+		Name:  tool,
+		Phase: "checking crawled pages for keys",
+		Share: keysShare,
+		Command: func(_ context.Context, work string, _ time.Time) (*exec.Cmd, error) {
+			urls, err := keysTargets(filepath.Join(work, crawlFile), j.URLs)
+			if err != nil || len(urls) == 0 {
+				return nil, err
+			}
+			list, err := writeList(work, keysList, urls)
+			if err != nil {
+				return nil, err
+			}
+			// No key template asks interactsh for anything, so the check
+			// starts no out-of-band client and sends its URLs and nothing
+			// else.
+			return scanCommand(j, work, list, keysFile, "-t", filepath.Join(templatesDir, keyTemplates), "-ni")
+		},
+		Progress: func(string) string { return "" },
+		ExitOK:   Adapter{}.ExitOK,
+	}
+}
+
+// dastStep is an Attack job's last step: nuclei's DAST templates fuzz the
+// parameters of the crawled URLs that carry a query, as dastTargets lists
+// them, through the job's proxy with its session, out-of-band checks
+// included, as an Attack scan runs them.
+func dastStep(j job.Job) runner.Step {
+	a := Adapter{}
+	return runner.Step{
+		Name:  tool,
+		Phase: dastPhase,
+		Share: 1,
+		Command: func(_ context.Context, work string, _ time.Time) (*exec.Cmd, error) {
+			urls, err := dastTargets(filepath.Join(work, crawlFile), j.URLs)
+			if err != nil || len(urls) == 0 {
+				return nil, err
+			}
+			list, err := writeList(work, dastList, urls)
+			if err != nil {
+				return nil, err
+			}
+			// -dast runs the templates that fuzz a request's parts, and those
+			// alone. Every payload of the pinned ones is written in the
+			// template, none read from a wordlist, and -etags dos keeps out
+			// any that a release tags as a denial of service.
+			return scanCommand(j, work, list, dastFile,
+				"-t", templatesDir, "-pt", "http", "-dast", "-etags", "dos", "-sj", "-si", statsInterval)
+		},
+		Progress: func(line string) string {
+			if progress := a.Progress(line); progress != "" {
+				return dastPhase + ": " + progress
+			}
+			return ""
+		},
+		ExitOK: a.ExitOK,
+	}
+}
+
+// keysTargets returns the URLs the key check fetches: the crawled GETs on a
+// start URL's origin, the first on each path, at most maxKeyURLs.
+func keysTargets(crawl string, urls []string) ([]string, error) {
+	return firstCrawled(crawl, urls, maxKeyURLs, func(u *url.URL) (string, bool) {
+		return origin(u) + u.EscapedPath(), true
+	})
+}
+
+// dastTargets returns the URLs the fuzzing fuzzes: the crawled GETs on a
+// start URL's origin that carry a query, the first for each path and set of
+// parameter names, at most maxDASTURLs.
+func dastTargets(crawl string, urls []string) ([]string, error) {
+	return firstCrawled(crawl, urls, maxDASTURLs, func(u *url.URL) (string, bool) {
+		if u.RawQuery == "" {
+			return "", false
+		}
+		names := slices.Sorted(maps.Keys(u.Query()))
+		return origin(u) + u.EscapedPath() + "?" + strings.Join(names, "\x00"), true
+	})
+}
+
+// firstCrawled returns the crawled GETs in crawl on the origin of one of
+// urls, the job's start URLs, that key gives a key, the first for each key,
+// no more than limit of them, in the order katana wrote them.
+func firstCrawled(crawl string, urls []string, limit int, key func(*url.URL) (string, bool)) ([]string, error) {
+	crawled, err := crawledGETs(crawl, urls)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(crawled))
+	targets := make([]string, 0, min(len(crawled), limit))
+	for _, u := range crawled {
+		k, ok := key(u)
+		if !ok || seen[k] {
+			continue
+		}
+		seen[k] = true
+		targets = append(targets, u.String())
+		if len(targets) == limit {
+			break
+		}
+	}
+	return targets, nil
+}
+
+// crawledLine is the part of a line of katana's JSONL that the key check and
+// the fuzzing read.
+type crawledLine struct {
+	Request struct {
+		Method   string `json:"method"`
+		Endpoint string `json:"endpoint"`
+	} `json:"request"`
+}
+
+// crawledGETs returns the URLs of the GET requests in crawl, katana's JSONL,
+// that lie on the origin of one of urls, the job's start URLs, each without
+// its fragment, in the order katana wrote them. katana writes a request it
+// made and one it found linked from a page alike. A missing file is a crawl
+// that wrote nothing, and a torn last line, as a stopped crawl leaves, ends
+// the read without an error.
+func crawledGETs(crawl string, urls []string) ([]*url.URL, error) {
+	origins := make(map[string]bool, len(urls))
+	for _, raw := range urls {
+		u, err := job.ParseStartURL(raw)
+		if err != nil {
+			return nil, err
+		}
+		origins[origin(u)] = true
+	}
+	f, err := os.Open(crawl)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open the crawl: %w", err)
+	}
+	defer f.Close()
+	var found []*url.URL
+	r := bufio.NewReader(f)
+	for n := 1; ; n++ {
+		line, err := r.ReadBytes('\n')
+		last := errors.Is(err, io.EOF)
+		if err != nil && !last {
+			return nil, fmt.Errorf("read the crawl: %w", err)
+		}
+		if len(bytes.TrimSpace(line)) > 0 {
+			var c crawledLine
+			if err := json.Unmarshal(line, &c); err != nil {
+				if last {
+					return found, nil
+				}
+				return nil, fmt.Errorf("%s, line %d: %w", crawlFile, n, err)
+			}
+			if u, ok := c.get(origins); ok {
+				found = append(found, u)
+			}
+		}
+		if last {
+			return found, nil
+		}
+	}
+}
+
+// get returns c's URL, without its fragment, when c is a GET of an absolute
+// URL on one of origins.
+func (c crawledLine) get(origins map[string]bool) (*url.URL, bool) {
+	if c.Request.Method != http.MethodGet {
+		return nil, false
+	}
+	u, err := url.Parse(c.Request.Endpoint)
+	if err != nil || !u.IsAbs() || u.Host == "" || !origins[origin(u)] {
+		return nil, false
+	}
+	u.Fragment, u.RawFragment = "", ""
+	return u, true
+}
+
+// origin returns u's scheme, host and port, its scheme's port when it names
+// none, as two URLs of one origin both give it. Egress admits a scan's start
+// URLs' hosts and ports alone, so a crawled URL on another is never fetched.
+func origin(u *url.URL) string {
+	scheme, port := strings.ToLower(u.Scheme), u.Port()
+	if port == "" {
+		switch scheme {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		}
+	}
+	return scheme + "://" + net.JoinHostPort(finding.NormalizeHost(u.Hostname()), port)
 }

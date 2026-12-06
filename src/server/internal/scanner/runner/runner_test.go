@@ -180,6 +180,7 @@ type fakeStep struct {
 	mode   string
 	share  float64
 	phase  string
+	crawl  bool
 	before func()
 }
 
@@ -232,6 +233,7 @@ func (a *fakeAdapter) Steps(j job.Job) ([]runner.Step, error) {
 			Name:  s.name,
 			Phase: s.phase,
 			Share: s.share,
+			Crawl: s.crawl,
 			Command: func(ctx context.Context, work string, deadline time.Time) (*exec.Cmd, error) {
 				return a.command(ctx, j, s, work, deadline)
 			},
@@ -744,12 +746,14 @@ func TestRunnerGivesEachStepItsShare(t *testing.T) {
 	}
 }
 
-// A step that hangs past its share is stopped there, and the job goes on to
-// the next step without counting as timed out or partial.
+// A crawl step that hangs past its share is stopped there, and the job goes
+// on to the next step without counting as timed out or partial: the crawl
+// only gathers what the later steps use, and its own crawl duration would end
+// it the same way.
 func TestRunnerStopsAStepAtItsShareAndGoesOn(t *testing.T) {
 	h := newHarness(t)
 	a := &fakeAdapter{steps: []fakeStep{
-		{name: "first", mode: "wait", share: 0.2},
+		{name: "first", mode: "wait", share: 0.2, crawl: true},
 		{name: "second", mode: "ok", share: 1},
 	}}
 	h.start(a)
@@ -770,6 +774,26 @@ func TestRunnerStopsAStepAtItsShareAndGoesOn(t *testing.T) {
 	}
 	if log := h.log.String(); !strings.Contains(log, stepStopMsg) || strings.Contains(log, killedMsg) {
 		t.Fatalf("the runner did not log the step's stop at warn, or killed a tool that ends on SIGTERM:\n%s", log)
+	}
+}
+
+// Any other step stopped at its share may have left findings unreached. The
+// next step still runs, and the job then ends timed out with every finding
+// partial, as at the deadline, and with an error that names the step, so a
+// comparison never takes an unreached finding as fixed.
+func TestRunnerTimesOutAJobWhoseStepRanOutOfItsShare(t *testing.T) {
+	h := newHarness(t)
+	a := &fakeAdapter{steps: []fakeStep{
+		{name: "first", mode: "wait", share: 0.2, phase: "checking"},
+		{name: "second", mode: "ok", share: 1},
+	}}
+	h.start(a)
+	h.submit(10 * time.Second)
+
+	wantState(t, h.finished(), job.TimedOut, "first, checking, ran out of its share of the job's time")
+	wantCalls(t, a, "first", "second")
+	if got := h.findings(); !reflect.DeepEqual(got, partial(toolFindings())) {
+		t.Fatalf("findings = %+v, want %+v, every one partial", got, partial(toolFindings()))
 	}
 }
 

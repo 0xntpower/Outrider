@@ -10,7 +10,17 @@
 #                                  ten headers it names stand for the rest.
 #
 # None of these templates is tagged intrusive, dos or fuzz, so both levels run
-# them.
+# them. Attack also expects two the steps after katana's crawl find:
+#
+#   stripe-access-token            /static/app.js, the home page's bundle,
+#                                  holds a made-up Stripe secret key. The key
+#                                  check fetches the pages and scripts katana
+#                                  found, and nuclei's own run asks for the
+#                                  start URL alone, whose page holds no key.
+#   reflected-xss                  /search reflects q into the page unescaped.
+#                                  The fuzzing of the parameters katana found
+#                                  reports it, a DAST template no other run
+#                                  loads.
 #
 # katana crawls the target before nuclei runs at Attack alone, in the
 # image's Chromium. /api/js-only is a path the home page's bundle builds at
@@ -50,6 +60,8 @@ rules = [
   "http-missing-security-headers:strict-transport-security",
   "http-missing-security-headers:content-security-policy",
   "http-missing-security-headers:x-frame-options",
+  "stripe-access-token",
+  "reflected-xss",
 ]
 paths = ["/api/js-only"]
 rate_check = true

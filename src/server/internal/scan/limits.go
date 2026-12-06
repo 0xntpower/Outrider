@@ -57,14 +57,28 @@ var limits = map[limitKey]Limits{
 	// 63 s with the DOM XSS rule's Firefox, and to 106 s with the Client
 	// Spider's too.
 	{scanner: "zap", level: job.Attack}: {Deadline: 2 * time.Hour, Rate: gentle},
-	// nuclei sends about 18,300 requests per start URL at Safe, about 15
-	// minutes at 20 a second (13 measured on the test target). 45 minutes is
-	// about three times that, so a site slow enough to hold 4 requests in
-	// flight to 8 a second, half a second an answer, still finishes, in 38.
+	// A Safe job runs nuclei alone, which sends about 18,300 requests per
+	// start URL, about 15 minutes at 20 a second (13 measured on the test
+	// target). 45 minutes is about three times that, so a site slow enough to
+	// hold 4 requests in flight to 8 a second, half a second an answer, still
+	// finishes, in 38.
 	{scanner: "nuclei", level: job.Safe}: {Deadline: 45 * time.Minute, Rate: gentle},
-	// About 20,700 requests at Attack, about 17 minutes at 20 a second (14
-	// measured), and 43 minutes at 8 a second.
-	{scanner: "nuclei", level: job.Attack}: {Deadline: time.Hour, Rate: gentle},
+	// An Attack job runs four steps, each on its share of the time left.
+	// nuclei's own run sends about 20,700 requests, about 17 minutes at 20 a
+	// second (14 measured) and 43 at 8. Before it katana crawls on up to a
+	// fifth of the time (57 s on the test target, its whole share when it
+	// stalls after a form post), and the key check sends about 34 requests a
+	// crawled URL, up to 100 URLs, 3 minutes at 20 a second (204 for the
+	// test target's 6). After it the fuzzing sends about 150 a crawled URL
+	// with one parameter, up to 100 URLs (154 for each of the test target's
+	// 2). 90 minutes leave nuclei's run at least 48, three quarters of what a
+	// crawl and a key check that use their whole shares leave, so a site at 8
+	// a second still finishes it, and the fuzzing at least 16, about 19,000
+	// requests at 20 a second, which covers 100 URLs of one parameter (about
+	// 15,000). A step that runs out of its share times the job out with its
+	// findings partial. feroxbuster's Attack job runs up to four hours, so
+	// this one makes no scan longer.
+	{scanner: "nuclei", level: job.Attack}: {Deadline: 90 * time.Minute, Rate: gentle},
 	// testssl.sh runs the same checks at both levels, about 105 s for one
 	// host on the test target, and tests a job's hosts and ports one after
 	// another, so a start URL adds at most one such run. Ten minutes is five
