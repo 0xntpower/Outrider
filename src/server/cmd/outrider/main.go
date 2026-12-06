@@ -9,7 +9,8 @@
 // (see site.Routes, finding.Routes and scan.Routes). It answers only
 // requests whose Host is loopback or an entry of OUTRIDER_HOSTS, a
 // comma-separated list of host or host:port, and refuses cross-site writes
-// (see httpguard).
+// (see httpguard). The MCP server for agents answers at /mcp behind the same
+// guard (see mcptransport).
 // OUTRIDER_LOG_LEVEL (debug, info, warn or error, default info) sets the level
 // of its JSON log on stderr. `outrider healthcheck` probes that server and
 // exits 0 when it answers.
@@ -57,6 +58,7 @@ import (
 	"outrider/internal/scanner/testssl"
 	"outrider/internal/scanner/zap"
 	"outrider/internal/site"
+	mcptransport "outrider/internal/transport/mcp"
 	"outrider/internal/webui"
 )
 
@@ -314,9 +316,10 @@ func openDB(ctx context.Context, path string) (*sql.DB, error) {
 }
 
 // newServer is the HTTP server on database with every route mounted:
-// /healthz, the site, dismissal and scan APIs, a JSON 404 for any other GET
-// under /api/, and the UI for every other GET, behind the guard that admits
-// cfg's Host values. It returns the scan service its routes drive, whose
+// /healthz, the site, dismissal and scan APIs, the MCP server at /mcp, whose
+// tools call those APIs in process, a JSON 404 for any other GET under
+// /api/, and the UI for every other GET, behind the guard that admits cfg's
+// Host values. It returns the scan service its routes drive, whose
 // Recover and Run the caller owns.
 //
 // Each route takes only its methods, and the UI only GET and HEAD, so a
@@ -343,6 +346,13 @@ func newServer(logger *slog.Logger, cfg config, database *sql.DB) (*http.Server,
 	site.Routes(mux, sites)
 	finding.Routes(mux, findings)
 	scan.Routes(mux, scans, buildinfo.Version)
+	// Stateless, the MCP server answers GET and DELETE with its 405, which
+	// keeps them off the UI's page. An any-method pattern would conflict with
+	// the UI's GET-only one.
+	agents := mcptransport.Handler(mcptransport.Deps{API: mux, Version: buildinfo.Version, Log: logger})
+	mux.Handle("POST /mcp", agents)
+	mux.Handle("GET /mcp", agents)
+	mux.Handle("DELETE /mcp", agents)
 	mux.HandleFunc("GET /api/", noSuchRoute)
 	mux.Handle("GET /", webui.Handler())
 	return &http.Server{
