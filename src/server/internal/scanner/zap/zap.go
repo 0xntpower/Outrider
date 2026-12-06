@@ -159,6 +159,10 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 		"network.ratelimit.rules.rule(0).reqsPerSec=" + strconv.Itoa(j.Rate.RequestsPerSecond),
 		"network.ratelimit.rules.rule(0).groupBy=RULE",
 		"scanner.hostPerScan=1",
+		// ZAP answers the requests a browser it drives makes of its own,
+		// Firefox's settings and telemetry among them, with a 403. At its
+		// default ZAP sends them on, past the context's exclusions.
+		"network.localServers.browserRequestAction=BLOCK",
 	} {
 		args = append(args, "-config", c)
 	}

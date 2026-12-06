@@ -176,8 +176,9 @@ services:
     volumes:
       - "job-zap:/job"
     read_only: true
-    # The JVM's temporary files. ZAP's own home is made for each job in the
-    # job's work directory, which goes with the job.
+    # The JVM's temporary files, and Firefox's profile and cache. ZAP's own
+    # home is made for each job in the job's work directory, which goes with
+    # the job.
     tmpfs:
       - /tmp
     # The runner kills the tool's process group, and nothing else reaps the
@@ -187,10 +188,11 @@ services:
       - ALL
     security_opt:
       - "no-new-privileges:true"
-    # Attack runs through the test target, six pages, peaked near 1 GiB under
-    # a 2g and a 4g limit alike. The image gives the JVM's heap half the
-    # limit, so this leaves ZAP 2 GiB of heap for sites with many more pages,
-    # and a ZAP that runs out of it exits rather than carries on.
+    # Attack runs through the test target, six pages, peaked at 2.4 GiB under
+    # the 4g limit, with the Firefox the DOM XSS rule drives. The image gives
+    # the JVM's heap half the limit, so this leaves ZAP 2 GiB of heap for
+    # sites with many more pages, and a ZAP that runs out of it exits rather
+    # than carries on.
     mem_limit: 4g
     memswap_limit: -1
     # Above the runner's 30 s grace for the tool plus its 2 min findings
