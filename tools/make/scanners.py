@@ -1,5 +1,6 @@
 """deploy/scanners/scanners.toml: the upstream scanners Outrider bundles,
-each pinned by an image's digest or a release file's SHA-256.
+each pinned by an image's digest or a release file's SHA-256, and the tools
+baked into a scanner's image, each pinned by its image's digest.
 
 The file's header defines each field. `make.py pins` holds every scanner's
 Dockerfile to its entry, and `make.py scanners test` runs the contract tests
@@ -25,9 +26,33 @@ MANIFEST = f"{DIR}/scanners.toml"
 # A scanner's name becomes its image, container, compose service and directory
 # names, so it is held to what all of them accept.
 _NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+# A tool's name becomes the ARG its scanner's Dockerfile takes its image as,
+# <NAME>_IMAGE, which takes no hyphen.
+_TOOL_NAME_RE = re.compile(r"[a-z][a-z0-9]*")
 # A SHA-256 as the manifest writes it, and an image's index digest.
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+@dataclass(frozen=True, slots=True)
+class ToolPin:
+    """One [[scanner.tool]] table: a tool baked into a scanner's image, whose
+    Dockerfile copies it out of the upstream image ref() names."""
+
+    name: str
+    image: str
+    releases: str
+    channel: str
+    version: str
+    digest: str
+
+    def ref(self) -> str:
+        """The upstream image as the scanner's Dockerfile names it."""
+        return f"{self.image}@{self.digest}"
+
+    def arg(self) -> str:
+        """The ARG the scanner's Dockerfile takes the image as."""
+        return f"{self.name.upper()}_IMAGE"
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,7 +62,8 @@ class ScannerPin:
     form's two fields are empty. templates_version and templates_sha256 are
     empty for a scanner that bakes in no templates, which is all but nuclei,
     and the three wordlist fields for one that bakes in no wordlists, which is
-    all but feroxbuster."""
+    all but feroxbuster. tools are the entry's [[scanner.tool]] tables, in
+    file order."""
 
     name: str
     releases: str
@@ -52,6 +78,7 @@ class ScannerPin:
     wordlists_version: str = ""
     wordlist_safe_sha256: str = ""
     wordlist_attack_sha256: str = ""
+    tools: tuple[ToolPin, ...] = ()
 
     def ref(self) -> str:
         """The upstream image as its Dockerfile's ARG SCANNER_IMAGE names it,
@@ -59,8 +86,12 @@ class ScannerPin:
         return f"{self.image}@{self.digest}" if self.image else ""
 
 
-_FIELDS = tuple(field.name for field in fields(ScannerPin))
+# An entry's string fields. Its tools come from its tool key, an array of
+# tables.
+_FIELDS = tuple(field.name for field in fields(ScannerPin) if field.name != "tools")
+_TOOLS_KEY = "tool"
 _REQUIRED = frozenset({"name", "releases", "channel", "version"})
+_TOOL_FIELDS = tuple(field.name for field in fields(ToolPin))
 # The two forms of the upstream build an entry pins, each a pair of fields.
 _IMAGE_FORM = ("image", "digest")
 _RELEASE_FILE_FORM = ("release_file", "release_file_sha256")
@@ -80,11 +111,11 @@ def load(root: Path) -> list[ScannerPin]:
 
     Raises:
         OSError: the file cannot be read.
-        ValueError: it is not TOML, or an entry is not a table, lacks a field,
-            holds a field that is not a non-empty string or that the format
-            does not define, has a malformed name, or repeats an earlier
-            entry's name. The message names the entry by its position and,
-            when it has one, its name.
+        ValueError: it is not TOML, or an entry or one of its tools is not a
+            table, lacks a field, holds a field that is not a non-empty string
+            or that the format does not define, has a malformed name, or
+            repeats an earlier name. The message names the entry, and the
+            tool, by position and, when it has one, name.
     """
     try:
         doc: dict[str, object] = tomllib.loads((root / MANIFEST).read_text(encoding="utf-8"))
@@ -116,22 +147,11 @@ def _pin(number: int, entry: object) -> ScannerPin:
     name = entry.get("name")
     if isinstance(name, str) and name:
         where += f" ({name})"
-    unknown = sorted(set(entry) - set(_FIELDS))
+    unknown = sorted(set(entry) - {*_FIELDS, _TOOLS_KEY})
     if unknown:
         msg = f"{where} has fields the format does not define: {', '.join(unknown)}"
         raise ValueError(msg)
-    values: dict[str, str] = {}
-    for key in _FIELDS:
-        value = entry.get(key)
-        if value is None:
-            if key not in _REQUIRED:
-                continue
-            msg = f"{where} has no {key}"
-            raise ValueError(msg)
-        if not isinstance(value, str) or not value:
-            msg = f"{where}: {key} must be a non-empty string"
-            raise ValueError(msg)
-        values[key] = value
+    values = _strings(where, entry, _FIELDS, _REQUIRED)
     if not _NAME_RE.fullmatch(values["name"]):
         msg = (
             f"{where}: name {values['name']!r} must be lowercase letters and digits, "
@@ -140,7 +160,61 @@ def _pin(number: int, entry: object) -> ScannerPin:
         raise ValueError(msg)
     _check_form(where, values)
     _check_hashes(where, values)
-    return ScannerPin(**values)
+    return ScannerPin(**values, tools=_tools(where, entry.get(_TOOLS_KEY, [])))
+
+
+def _tools(where: str, tables: object) -> tuple[ToolPin, ...]:
+    """The [[scanner.tool]] tables of the entry where names, each checked
+    field by field."""
+    if not _is_list(tables):
+        msg = f"{where}: {_TOOLS_KEY} must be an array of tables, written [[scanner.tool]]"
+        raise ValueError(msg)
+    tools: list[ToolPin] = []
+    for number, table in enumerate(tables, start=1):
+        at = f"{where}, tool {number}"
+        if not _is_table(table):
+            msg = f"{at} is not a table"
+            raise ValueError(msg)
+        name = table.get("name")
+        if isinstance(name, str) and name:
+            at += f" ({name})"
+        unknown = sorted(set(table) - set(_TOOL_FIELDS))
+        if unknown:
+            msg = f"{at} has fields the format does not define: {', '.join(unknown)}"
+            raise ValueError(msg)
+        values = _strings(at, table, _TOOL_FIELDS, frozenset(_TOOL_FIELDS))
+        if not _TOOL_NAME_RE.fullmatch(values["name"]):
+            msg = (
+                f"{at}: name {values['name']!r} must be lowercase letters and digits, "
+                "starting with a letter"
+            )
+            raise ValueError(msg)
+        if any(tool.name == values["name"] for tool in tools):
+            msg = f"{where}, tool {number} repeats the name {values['name']}"
+            raise ValueError(msg)
+        _check_hashes(at, values)
+        tools.append(ToolPin(**values))
+    return tuple(tools)
+
+
+def _strings(
+    where: str, table: dict[str, object], keys: tuple[str, ...], required: frozenset[str]
+) -> dict[str, str]:
+    """table's keys that it sets, each a non-empty string, and each of
+    required set."""
+    values: dict[str, str] = {}
+    for key in keys:
+        value = table.get(key)
+        if value is None:
+            if key not in required:
+                continue
+            msg = f"{where} has no {key}"
+            raise ValueError(msg)
+        if not isinstance(value, str) or not value:
+            msg = f"{where}: {key} must be a non-empty string"
+            raise ValueError(msg)
+        values[key] = value
+    return values
 
 
 def _check_form(where: str, values: dict[str, str]) -> None:

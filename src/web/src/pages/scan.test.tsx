@@ -158,6 +158,27 @@ test("a scanner that failed or timed out shows why, and the scan says it may mis
   ).toBeInTheDocument()
 })
 
+// A run whose steps failed carries one error a line, as the runner joins
+// them, and the page keeps them on lines of their own.
+test("a run's errors each show on a line of their own", async () => {
+  const errors =
+    "prepare katana: the job's level 0 is not one katana crawls at\nnuclei exited with code 1"
+  openScan({
+    "GET /api/v1/scans/9": json({
+      ...completed,
+      runs: [
+        { scanner: "nuclei", state: "failed", version: "3.11.1 with katana 1.9.0", error: errors },
+        { scanner: "testssl", state: "completed", version: "3.2.5" },
+        { scanner: "zap", state: "completed", version: "2.17.1" },
+      ],
+    }),
+  })
+  const nuclei = await screen.findByRole("row", { name: /nuclei/ })
+  const details = within(nuclei).getByText(/prepare katana/)
+  expect(details.textContent).toBe(errors)
+  expect(details).toHaveClass("whitespace-pre-line")
+})
+
 test("a scan whose scanners all completed has no missing-findings warning", async () => {
   openScan({ "GET /api/v1/scans/9": json(completed) })
   await screen.findByRole("row", { name: /zap/ })
@@ -165,9 +186,10 @@ test("a scan whose scanners all completed has no missing-findings warning", asyn
 })
 
 // ZAP's Client Spider submits every form it finds, so only Attack runs it.
-test("the scan page says a Safe scan crawls without a browser", async () => {
+// katana's browser submits none, so it crawls at both levels.
+test("the scan page says which crawlers a Safe scan runs", async () => {
   const note =
-    "Safe scans crawl with ZAP's traditional spider alone. Attack scans also crawl with a browser."
+    "Safe scans crawl with katana's browser, which submits no form, and ZAP's traditional spider. Attack scans also crawl with ZAP's browser."
   openScan({ "GET /api/v1/scans/9": json({ ...running, level: "safe" }) })
   const scanners = await screen.findByRole("region", { name: "Scanners" })
   await within(scanners).findByRole("row", { name: /zap/ })

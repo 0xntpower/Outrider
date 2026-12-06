@@ -1,17 +1,21 @@
 // Package nuclei is the runner's adapter for nuclei, which runs the HTTP
 // templates of the nuclei-templates release baked into its image against the
-// URLs a job names.
+// URLs a job names, and for katana, which crawls them first.
 //
-// A job runs nuclei once over every start URL. Every request goes through
-// egress, which also resolves the hosts' names, since the scan network
-// resolves none. nuclei never fetches templates or checks for updates. Its
-// findings land in a JSONL file in the work directory as it finds them, so a
-// run that is stopped still leaves what it found.
+// A job runs two steps. katana crawls every start URL in the image's
+// Chromium, on a fifth of the job's time, and keeps what it fetched in the
+// work directory. nuclei then runs once over every start URL, to the job's
+// deadline. Every request goes through egress, which also resolves the
+// hosts' names, since the scan network resolves none. Neither tool fetches
+// templates or checks for updates. nuclei's findings land in a JSONL file in
+// the work directory as it finds them, so a run that is stopped still leaves
+// what it found.
 //
 // A Safe job leaves out the intrusive, dos and fuzz templates and every
-// out-of-band check. An Attack job runs the intrusive templates and the
-// out-of-band checks, which reach nuclei's interactsh servers through egress,
-// since egress admits them for an attack scan alone. Neither runs the few
+// out-of-band check, and its crawl fills in no form. An Attack job runs the
+// intrusive templates and the out-of-band checks, which reach nuclei's
+// interactsh servers through egress, since egress admits them for an attack
+// scan alone, and its crawl fills in and submits forms. Neither runs the few
 // templates that reach outside every scan's scope (offScopeTemplates).
 package nuclei
 
@@ -141,6 +145,10 @@ var severities = map[string]finding.Severity{
 // versionLine is the line of nuclei's -version output that names its version.
 var versionLine = regexp.MustCompile(`Nuclei Engine Version: v?(\S+)`)
 
+// crawlerVersionLine is the line of katana's -version output that names its
+// version.
+var crawlerVersionLine = regexp.MustCompile(`Current version: v?(\S+)`)
+
 // Adapter runs nuclei for the runner. It holds no state, so it is safe for
 // concurrent use.
 type Adapter struct{}
@@ -150,10 +158,10 @@ func New() Adapter {
 	return Adapter{}
 }
 
-// Steps returns j's one step: the nuclei run Command prepares, to the job's
-// deadline.
+// Steps returns j's two steps: katana's crawl, then the nuclei run Command
+// prepares, to the job's deadline.
 func (a Adapter) Steps(j job.Job) ([]runner.Step, error) {
-	return []runner.Step{{
+	return []runner.Step{crawlStep(j), {
 		Name:  tool,
 		Share: 1,
 		Command: func(ctx context.Context, work string, _ time.Time) (*exec.Cmd, error) {
@@ -180,17 +188,12 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 	if err != nil {
 		return nil, err
 	}
-	if j.Rate.RequestsPerSecond < 1 || j.Rate.Concurrency < 1 {
-		return nil, fmt.Errorf("the job's rate of %d requests a second at a concurrency of %d is not positive",
-			j.Rate.RequestsPerSecond, j.Rate.Concurrency)
-	}
-	targets, err := targetLines(j.URLs)
-	if err != nil {
+	if err := checkRate(j.Rate); err != nil {
 		return nil, err
 	}
-	list := filepath.Join(work, targetsFile)
-	if err := os.WriteFile(list, []byte(targets), 0o600); err != nil {
-		return nil, fmt.Errorf("write the targets: %w", err)
+	list, err := writeTargets(work, j.URLs)
+	if err != nil {
+		return nil, err
 	}
 	args := []string{
 		"-l", list,
@@ -244,6 +247,31 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 	// go to stderr as before.
 	cmd.Env = append(os.Environ(), "DISABLE_STDOUT=true")
 	return cmd, nil
+}
+
+// checkRate refuses a job's rate whose requests a second or concurrency is
+// not positive.
+func checkRate(r job.Rate) error {
+	if r.RequestsPerSecond < 1 || r.Concurrency < 1 {
+		return fmt.Errorf("the job's rate of %d requests a second at a concurrency of %d is not positive",
+			r.RequestsPerSecond, r.Concurrency)
+	}
+	return nil
+}
+
+// writeTargets writes urls to targetsFile in work, as targetLines gives
+// them, and returns the file's path, which nuclei's -l and katana's -list
+// read.
+func writeTargets(work string, urls []string) (string, error) {
+	targets, err := targetLines(urls)
+	if err != nil {
+		return "", err
+	}
+	list := filepath.Join(work, targetsFile)
+	if err := os.WriteFile(list, []byte(targets), 0o600); err != nil {
+		return "", fmt.Errorf("write the targets: %w", err)
+	}
+	return list, nil
 }
 
 // targetLines returns the job's URLs as nuclei's -l reads them, one per line.
@@ -428,22 +456,38 @@ func firstCWE(ids []string) int {
 	return 0
 }
 
-// Version returns nuclei's version, from what its -version prints.
+// Version returns nuclei's version and katana's, as "<nuclei's> with katana
+// <katana's>", from what each prints for -version.
 func (Adapter) Version(ctx context.Context) (string, error) {
-	cmd := exec.CommandContext(ctx, tool, "-version")
+	scanner, err := toolVersion(ctx, tool, versionLine)
+	if err != nil {
+		return "", err
+	}
+	crawl, err := toolVersion(ctx, crawler, crawlerVersionLine)
+	if err != nil {
+		return "", err
+	}
+	return scanner + " with " + crawler + " " + crawl, nil
+}
+
+// toolVersion returns the version name prints for -version, from the first
+// match of line in what it prints.
+func toolVersion(ctx context.Context, name string, line *regexp.Regexp) (string, error) {
+	cmd := exec.CommandContext(ctx, name, "-version")
 	cmd.WaitDelay = versionWait
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("run %s -version: %w", tool, err)
+		return "", fmt.Errorf("run %s -version: %w", name, err)
 	}
-	m := versionLine.FindSubmatch(out)
+	m := line.FindSubmatch(out)
 	if m == nil {
-		return "", errors.New(tool + " -version printed no version")
+		return "", errors.New(name + " -version printed no version")
 	}
 	return string(m[1]), nil
 }
 
-// Check reports whether nuclei runs, by asking it for its version.
+// Check reports whether nuclei and katana run, by asking each for its
+// version.
 func (a Adapter) Check(ctx context.Context) error {
 	_, err := a.Version(ctx)
 	return err

@@ -188,3 +188,76 @@ def test_load_rejects_a_malformed_hash(
     write_manifest(tmp_path, text.replace(f'"{old}"', f'"{new}"'))
     with pytest.raises(ValueError, match=rf"scanner 1 \({entry}\): {field} must be"):
         scanners.load(tmp_path)
+
+
+KATANA = f"""
+[[scanner.tool]]
+name = "katana"
+image = "projectdiscovery/katana:v8.8.8"
+releases = "github:projectdiscovery/katana"
+channel = "stable"
+version = "8.8.8"
+digest = "sha256:{SHA_C}"
+"""
+
+
+def test_load_reads_a_scanners_tools(tmp_path: Path) -> None:
+    write_manifest(tmp_path, NUCLEI + KATANA + TESTSSL)
+    nuclei, testssl = scanners.load(tmp_path)
+    [katana] = nuclei.tools
+    assert katana == scanners.ToolPin(
+        name="katana",
+        image="projectdiscovery/katana:v8.8.8",
+        releases="github:projectdiscovery/katana",
+        channel="stable",
+        version="8.8.8",
+        digest=f"sha256:{SHA_C}",
+    )
+    assert katana.ref() == f"projectdiscovery/katana:v8.8.8@sha256:{SHA_C}"
+    # The ARG the scanner's Dockerfile takes the tool's image as.
+    assert katana.arg() == "KATANA_IMAGE"
+    assert testssl.tools == ()
+
+
+@pytest.mark.parametrize(
+    ("tools", "reason"),
+    [
+        (KATANA.replace(f'digest = "sha256:{SHA_C}"\n', ""), r"tool 1 \(katana\) has no digest"),
+        (KATANA.replace('version = "8.8.8"', "version = 8"), r"version must be a non-empty string"),
+        (KATANA.replace('name = "katana"', 'name = "Katana"'), r"name 'Katana' must be"),
+        # The name becomes an ARG, <NAME>_IMAGE, which takes no hyphen.
+        (KATANA.replace('name = "katana"', 'name = "ka-tana"'), r"name 'ka-tana' must be"),
+        (
+            KATANA.replace('channel = "stable"', 'channel = "stable"\nsha256 = "x"'),
+            r"tool 1 \(katana\) has fields the format does not define: sha256",
+        ),
+        (
+            KATANA.replace(f"sha256:{SHA_C}", SHA_C),
+            r"tool 1 \(katana\): digest must be sha256:",
+        ),
+        (KATANA + KATANA, r"tool 2 repeats the name katana"),
+    ],
+    ids=[
+        "missing-field",
+        "not-a-string",
+        "uppercase-name",
+        "hyphenated-name",
+        "unknown-field",
+        "digest-without-prefix",
+        "repeated-name",
+    ],
+)
+def test_load_rejects_a_tool_without_a_field_or_with_a_bad_name(
+    tmp_path: Path, tools: str, reason: str
+) -> None:
+    write_manifest(tmp_path, NUCLEI + tools)
+    with pytest.raises(ValueError, match=rf"scanner 1 \(nuclei\).*{reason}"):
+        scanners.load(tmp_path)
+
+
+def test_load_rejects_tools_that_are_not_tables(tmp_path: Path) -> None:
+    write_manifest(
+        tmp_path, NUCLEI.replace('version = "9.9.9"', 'version = "9.9.9"\ntool = "katana"')
+    )
+    with pytest.raises(ValueError, match=r"scanner 1 \(nuclei\): tool must be an array of tables"):
+        scanners.load(tmp_path)

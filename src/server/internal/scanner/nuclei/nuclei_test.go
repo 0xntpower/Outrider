@@ -102,32 +102,6 @@ func commonArgs(work string) map[string]string {
 
 var commonFlags = []string{"-pi", "-j", "-or", "-sj", "-duc", "-nc"}
 
-// A nuclei job is one step, nuclei's run over the start URLs, to the job's
-// deadline.
-func TestStepsAreTheWholeJob(t *testing.T) {
-	j := testJob(job.Attack, "https://site.example/")
-	j.Headers = fixtureSession
-	steps, err := nuclei.New().Steps(j)
-	if err != nil {
-		t.Fatalf("Steps: %v", err)
-	}
-	if len(steps) != 1 || steps[0].Name != "nuclei" || steps[0].Share != 1 {
-		t.Fatalf("steps = %+v, want one named nuclei with a share of 1", steps)
-	}
-	work := t.TempDir()
-	got, err := steps[0].Command(t.Context(), work, j.Deadline)
-	if err != nil {
-		t.Fatalf("the step's Command: %v", err)
-	}
-	want, err := nuclei.New().Command(t.Context(), j, work)
-	if err != nil {
-		t.Fatalf("Command: %v", err)
-	}
-	if got.Path != want.Path || !slices.Equal(got.Args, want.Args) || got.Dir != want.Dir || !slices.Equal(got.Env, want.Env) {
-		t.Fatalf("the step runs %q %q in %q, want Command's %q %q in %q", got.Path, got.Args, got.Dir, want.Path, want.Args, want.Dir)
-	}
-}
-
 func TestCommandSafeExcludesIntrusiveAndOOB(t *testing.T) {
 	args, work := command(t, testJob(job.Safe, "https://site.example/", "http://site.example:8080/login?next=/"))
 	pairs := commonArgs(work)
@@ -330,31 +304,47 @@ func TestExitOK(t *testing.T) {
 	}
 }
 
-// fakeTool puts a nuclei that runs script on PATH.
-func fakeTool(t *testing.T, script string) {
+// fakeTools puts on PATH, alone, a command of each name in scripts that runs
+// its script.
+func fakeTools(t *testing.T, scripts map[string]string) {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "nuclei"), []byte("#!/bin/sh\n"+script), 0o700); err != nil {
-		t.Fatal(err)
+	for name, script := range scripts {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script), 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Setenv("PATH", dir)
 }
 
-func TestVersionReadsWhatItPrints(t *testing.T) {
-	// What nuclei 3.11.1 prints for -version, on stderr and in colour, which
-	// -nc does not turn off for it.
-	fakeTool(t, `if [ "$1" = -version ] && [ "$#" = 1 ]
+// What nuclei 3.11.1 prints for -version, on stderr and in colour, which -nc
+// does not turn off for it.
+const nucleiVersion = `if [ "$1" = -version ] && [ "$#" = 1 ]
 then
   printf '[\033[34mINF\033[0m] Nuclei Engine Version: v3.11.1\n' >&2
   printf '[\033[34mINF\033[0m] Nuclei Config Directory: /tmp/.config/nuclei\n' >&2
   exit 0
 fi
 exit 1
-`)
+`
+
+// What katana 1.9.0 prints for -version: its banner, then the version, on
+// stderr and in colour.
+const katanaVersion = `if [ "$1" = -version ] && [ "$#" = 1 ]
+then
+  printf '   __        __\n  / /_____ _/ /____ ____  ___ _\n\n\t\tprojectdiscovery.io\n\n' >&2
+  printf '[\033[34mINF\033[0m] Current version: v1.9.0\n' >&2
+  exit 0
+fi
+exit 1
+`
+
+func TestVersionReadsWhatItPrints(t *testing.T) {
+	fakeTools(t, map[string]string{"nuclei": nucleiVersion, "katana": katanaVersion})
 	a := nuclei.New()
 	v, err := a.Version(t.Context())
-	if err != nil || v != "3.11.1" {
-		t.Fatalf("Version = %q, %v, want 3.11.1", v, err)
+	if err != nil || !strings.HasPrefix(v, "3.11.1 ") {
+		t.Fatalf("Version = %q, %v, want nuclei's 3.11.1 first", v, err)
 	}
 	if err := a.Check(t.Context()); err != nil {
 		t.Fatalf("Check: %v", err)
@@ -367,7 +357,7 @@ func TestCheckFailsWhenTheToolDoesNotRun(t *testing.T) {
 		"prints no version":   "echo hello\n",
 	} {
 		t.Run(name, func(t *testing.T) {
-			fakeTool(t, script)
+			fakeTools(t, map[string]string{"nuclei": script, "katana": katanaVersion})
 			if err := nuclei.New().Check(t.Context()); err == nil {
 				t.Fatal("Check passed")
 			}

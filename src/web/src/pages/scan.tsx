@@ -267,7 +267,7 @@ const stopped = (state: RunState) => state === "cancelled" || state === "timed_o
 /** Each scanner's run: its state, its phase and version as the scanner
  *  reports them, and why it failed or what it kept when it stopped early.
  *  The Details column shows only when a run has details. Under a Safe scan's
- *  runs, a note that ZAP crawled it without a browser. */
+ *  runs, a note on which crawlers it ran. */
 function Runs(props: { scan: ScanView }) {
   const details = () =>
     props.scan.runs.some((run) => (run.error ?? "") !== "" || stopped(run.state))
@@ -305,9 +305,11 @@ function Runs(props: { scan: ScanView }) {
                   >
                     <RunPhase run={run()} hasSession={props.scan.has_session} />
                   </TableCell>
+                  {/* A version may name a second tool, as nuclei's names
+                      katana, so it wraps between words. */}
                   <TableCell
                     data-label="Version"
-                    class="font-mono whitespace-nowrap tabular-nums max-md:empty:hidden"
+                    class="font-mono tabular-nums max-md:empty:hidden"
                   >
                     {run().version}
                   </TableCell>
@@ -323,11 +325,11 @@ function Runs(props: { scan: ScanView }) {
         </Table>
       </div>
       {/* ZAP's Client Spider submits every form it finds, so only Attack
-          runs it. */}
+          runs it. katana's browser submits none. */}
       <Show when={props.scan.level === "safe"}>
         <p class="text-muted-foreground">
-          Safe scans crawl with ZAP's traditional spider alone. Attack scans also crawl with a
-          browser.
+          Safe scans crawl with katana's browser, which submits no form, and ZAP's traditional
+          spider. Attack scans also crawl with ZAP's browser.
         </p>
       </Show>
     </Section>
@@ -351,14 +353,15 @@ function RunPhase(props: { run: Run; hasSession: boolean }) {
   )
 }
 
-/** Why the run failed or stopped, as the server says it, and what a run
- *  stopped before its end kept: the Partial mark its findings carry, but a
- *  stopped zap run keeps none, and one stopped before it started has none. */
+/** Why the run failed or stopped, as the server says it, one error a line
+ *  as the runner joins a run's errors, and what a run stopped before its end
+ *  kept: the Partial mark its findings carry, but a stopped zap run keeps
+ *  none, and one stopped before it started has none. */
 function RunDetails(props: { run: Run }) {
   return (
     <>
       <Show when={props.run.error}>
-        {(error) => <p class="first-letter:uppercase">{error()}</p>}
+        {(error) => <p class="whitespace-pre-line first-letter:uppercase">{error()}</p>}
       </Show>
       <Show when={stopped(props.run.state)}>
         <Switch fallback={<FindingMarkBadge mark="partial" />}>

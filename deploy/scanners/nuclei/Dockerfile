@@ -1,7 +1,8 @@
 # The nuclei scanner image: upstream nuclei with the templates of one pinned
-# nuclei-templates release baked in, and Outrider's runner, which idles until
-# the server drops a job into /job and runs nuclei for it. nuclei never fetches
-# templates or checks for updates at run time.
+# nuclei-templates release baked in, katana, which crawls the site in the
+# image's Chromium before nuclei runs, and Outrider's runner, which idles until
+# the server drops a job into /job and runs katana and then nuclei for it.
+# Neither fetches templates or checks for updates at run time.
 #
 # `make.py images` builds it with the repo root as the context and passes the
 # version, the commit and that commit's time. By hand:
@@ -10,14 +11,15 @@
 #     --build-arg OUTRIDER_VERSION=0.1.0 -t ghcr.io/0xntpower/outrider-nuclei:0.1.0 .
 #
 # GO_IMAGE is the same repo:tag@sha256 text as tools/make/tool-versions.env,
-# and SCANNER_IMAGE, TEMPLATES_VERSION and TEMPLATES_SHA256 the same as nuclei's
-# entry in deploy/scanners/scanners.toml. `make.py pins` holds them equal.
-# amd64 only.
+# SCANNER_IMAGE, TEMPLATES_VERSION and TEMPLATES_SHA256 the same as nuclei's
+# entry in deploy/scanners/scanners.toml, and KATANA_IMAGE the same as that
+# entry's katana tool. `make.py pins` holds them equal. amd64 only.
 
 ARG GO_IMAGE=golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34
 ARG SCANNER_IMAGE=projectdiscovery/nuclei:v3.11.1@sha256:582d5546902e67052097cb2d07296c642d50a1afc5e44623cb038845df9a32eb
 ARG TEMPLATES_VERSION=v10.5.3
 ARG TEMPLATES_SHA256=6a4b0670b52c5186391ed41bbe26de5f14a682aa7dc37aa9bec6e896accf2be5
+ARG KATANA_IMAGE=projectdiscovery/katana:v1.9.0@sha256:5ef26e3fe506130acd818f098e63c4b295b399af501df29a9509d5c872b5e456
 
 # What the build stamps into the binary and the labels. The defaults match an
 # unstamped `go build`.
@@ -63,17 +65,20 @@ RUN mkdir /config \
       > /config/.templates-config.json \
  && touch /config/reporting-config.yaml
 
+# katana, a static binary, which the final stage copies out.
+FROM ${KATANA_IMAGE} AS katana
+
 FROM ${SCANNER_IMAGE}
 ARG OUTRIDER_VERSION
 ARG OUTRIDER_COMMIT
 ARG OUTRIDER_BUILD_TIME
 # Every label upstream sets is replaced, so none of its values describes this
 # image. licenses covers what the image ships: the runner under Apache-2.0,
-# and nuclei and nuclei-templates, both under MIT. ref.name is the tag the
+# and nuclei, nuclei-templates and katana, all under MIT. ref.name is the tag the
 # image is built as, and authors is cleared, since upstream's names
 # ProjectDiscovery.
 LABEL org.opencontainers.image.title="Outrider nuclei" \
-      org.opencontainers.image.description="nuclei and its templates with Outrider's runner, which runs it for the scans Outrider hands it" \
+      org.opencontainers.image.description="nuclei, its templates and katana with Outrider's runner, which runs them for the scans Outrider hands it" \
       org.opencontainers.image.source="https://github.com/0xntpower/Outrider" \
       org.opencontainers.image.url="https://github.com/0xntpower/Outrider" \
       org.opencontainers.image.version="${OUTRIDER_VERSION}" \
@@ -89,6 +94,7 @@ COPY --from=runner /out/outrider-runner /outrider-runner
 COPY --from=runner --chown=65532:65532 /out/mounts/ /
 COPY --from=templates /templates /templates
 COPY --from=templates /config /etc/nuclei
+COPY --from=katana /usr/local/bin/katana /usr/local/bin/katana
 # NUCLEI_CONFIG_DIR is the baked config. nuclei still writes its flag config,
 # cache and cloud directory under HOME on every start, so HOME is /tmp, which
 # compose mounts as a tmpfs. NUCLEI_TEMPLATES_DIR makes /templates nuclei's
@@ -97,8 +103,9 @@ ENV OUTRIDER_SCANNER=nuclei \
     HOME=/tmp \
     NUCLEI_CONFIG_DIR=/etc/nuclei \
     NUCLEI_TEMPLATES_DIR=/templates
-# Outrider's user, not the image's root. nuclei and the templates are
+# Outrider's user, not the image's root. nuclei, katana and the templates are
 # world-readable, and nuclei writes only under HOME and to the job's work
-# directory.
+# directory. katana and its Chromium write only to the job's work directory,
+# which the runner gives them as HOME and TMPDIR.
 USER 65532:65532
 ENTRYPOINT ["/outrider-runner"]
