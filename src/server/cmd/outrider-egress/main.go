@@ -4,7 +4,11 @@
 // :3128) until SIGINT or SIGTERM, then drains in-flight requests and closes
 // every tunnel. It reads the scan's scope from OUTRIDER_SCOPE_FILE (default
 // /scope/scope.json) and writes refusal logs to OUTRIDER_EGRESS_LOG_DIR
-// (default /log). OUTRIDER_EGRESS_TEST_ALLOW_CIDR, which only a test sets,
+// (default /log). OUTRIDER_EGRESS_MODE is direct (the default), where it
+// resolves each host and connects to it, or tor, where it resolves nothing
+// and connects only to Tor's SOCKS port at OUTRIDER_EGRESS_TOR_SOCKS, an IP
+// address and port that Tor mode requires and direct mode refuses.
+// OUTRIDER_EGRESS_TEST_ALLOW_CIDR, which only a test sets,
 // admits one CIDR of addresses that are not public. OUTRIDER_LOG_LEVEL
 // (debug, info, warn or error, default info) sets the level of its JSON log
 // on stderr. `outrider-egress healthcheck` probes that proxy and exits 0 when
@@ -33,6 +37,10 @@ import (
 
 const (
 	listenEnv        = "OUTRIDER_EGRESS_LISTEN"
+	modeEnv          = "OUTRIDER_EGRESS_MODE"
+	torSOCKSEnv      = "OUTRIDER_EGRESS_TOR_SOCKS"
+	modeDirect       = "direct"
+	modeTor          = "tor"
 	defaultListen    = ":3128"
 	defaultScopeFile = "/scope/scope.json"
 	defaultLogDir    = "/log"
@@ -70,6 +78,11 @@ func run(args []string) int {
 
 // config is the proxy's environment, validated.
 type config struct {
+	// mode is modeDirect or modeTor.
+	mode string
+	// torSOCKS is Tor's SOCKS port in Tor mode, and the zero AddrPort in
+	// direct mode.
+	torSOCKS  netip.AddrPort
 	listen    string
 	scopeFile string
 	logDir    string
@@ -87,6 +100,11 @@ func loadConfig(getenv func(string) string) (config, error) {
 		logDir:    orDefault(getenv("OUTRIDER_EGRESS_LOG_DIR"), defaultLogDir),
 	}
 	var errs []error
+	mode, socks, err := loadMode(getenv)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	cfg.mode, cfg.torSOCKS = mode, socks
 	if _, err := httpserve.ListenPort(listenEnv, cfg.listen); err != nil {
 		errs = append(errs, err)
 	}
@@ -103,6 +121,35 @@ func loadConfig(getenv func(string) string) (config, error) {
 	}
 	cfg.logLevel = level
 	return cfg, errors.Join(errs...)
+}
+
+// loadMode reads the mode and, in Tor mode, Tor's SOCKS port, which must be
+// an IP address and port since Tor mode resolves no name. Direct mode refuses
+// a SOCKS port, since one means the install meant Tor mode, and direct mode
+// would send the scan out from its own address.
+func loadMode(getenv func(string) string) (string, netip.AddrPort, error) {
+	mode := orDefault(getenv(modeEnv), modeDirect)
+	socks := getenv(torSOCKSEnv)
+	switch mode {
+	case modeDirect:
+		if socks != "" {
+			return mode, netip.AddrPort{}, fmt.Errorf("%s is set, but %s is %s, which never uses Tor", torSOCKSEnv, modeEnv, modeDirect)
+		}
+		return mode, netip.AddrPort{}, nil
+	case modeTor:
+		if socks == "" {
+			return mode, netip.AddrPort{}, fmt.Errorf("%s is %s, which needs %s, Tor's SOCKS port as an IP address and port", modeEnv, modeTor, torSOCKSEnv)
+		}
+		addr, err := netip.ParseAddrPort(socks)
+		if err != nil {
+			return mode, netip.AddrPort{}, fmt.Errorf("%s %q is not an IP address and port, and Tor mode resolves no name: %w", torSOCKSEnv, socks, err)
+		}
+		if addr.Port() == 0 {
+			return mode, netip.AddrPort{}, fmt.Errorf("%s %q: port 0 is not from 1 to 65535", torSOCKSEnv, socks)
+		}
+		return mode, addr, nil
+	}
+	return mode, netip.AddrPort{}, fmt.Errorf("%s %q is neither %s nor %s", modeEnv, mode, modeDirect, modeTor)
 }
 
 func orDefault(s, def string) string {
@@ -137,24 +184,40 @@ func runServer(ctx context.Context, getenv func(string) string) int {
 		logger.ErrorContext(ctx, "cannot listen", "listen", cfg.listen, "error", err)
 		return 1
 	}
-	logger.InfoContext(ctx, "outrider-egress starting",
+	started := []any{
 		"version", buildinfo.Version,
 		"commit", buildinfo.Commit,
 		"build_time", buildinfo.BuildTime,
+		"mode", cfg.mode,
 		"listen", ln.Addr().String(),
 		"scope_file", cfg.scopeFile,
 		"log_dir", cfg.logDir,
 		"log_level", cfg.logLevel.String(),
-	)
+	}
+	if cfg.mode == modeTor {
+		started = append(started, "tor_socks", cfg.torSOCKS.String())
+	}
+	logger.InfoContext(ctx, "outrider-egress starting", started...)
+	return httpserve.Serve(ctx, logger, newServer(logger, newProxy(cfg, logger)), ln, shutdownTimeout)
+}
+
+// newProxy builds the proxy cfg describes. In Tor mode it has no Resolver and
+// no Dial, so the only connection it can make is to Tor's SOCKS port.
+func newProxy(cfg config, logger *slog.Logger) *egress.Proxy {
 	proxy := &egress.Proxy{
 		ScopePath: cfg.scopeFile,
 		LogDir:    cfg.logDir,
-		Resolver:  net.DefaultResolver,
-		Dial:      (&net.Dialer{}).DialContext,
 		TestAllow: cfg.testAllow,
 		Logger:    logger,
 	}
-	return httpserve.Serve(ctx, logger, newServer(logger, proxy), ln, shutdownTimeout)
+	if cfg.mode == modeTor {
+		proxy.SOCKS = cfg.torSOCKS
+		proxy.SOCKSDial = (&net.Dialer{}).DialContext
+		return proxy
+	}
+	proxy.Resolver = net.DefaultResolver
+	proxy.Dial = (&net.Dialer{}).DialContext
+	return proxy
 }
 
 // newServer is the HTTP server that runs proxy. Shutdown leaves the tunnels
