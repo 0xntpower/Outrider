@@ -11,7 +11,7 @@ server's worker and job volumes, each scanner's runner and tool, and egress
 with the scan's scope. It also keeps the coverage warning meaningful: a
 scanner that always probes outside the scope would put the warning on every
 real scan. The test target's request log must hold no submission of its
-contact form, since a Safe scan never submits one. The API client is busybox
+forms, since a Safe scan never submits one. The API client is busybox
 wget in a throwaway container of NGINX_IMAGE on the stack's default network,
 the one network the server is on.
 
@@ -227,7 +227,7 @@ def scan_problems(
     other than completed, each with its error, each scanner of expected that
     counts gives no finding, each destination egress refused or could not
     reach, and each of submitted, the submissions of the test target's
-    contact form, since the scan is Safe. The test target is in scope, so a
+    forms, since the scan is Safe. The test target is in scope, so a
     refusal is a scanner probing outside the scope, which would cut every real
     scan's coverage short. The one exception is the third-party host the
     target's home page loads a stylesheet from, which every browser asks for.
@@ -247,7 +247,7 @@ def scan_problems(
         if r.host != teststack.THIRD_PARTY_HOST
     )
     problems.extend(
-        f"the Safe scan submitted the contact form: {r.method} {r.uri}" for r in submitted
+        f"the Safe scan submitted a form: {r.method} {r.uri}" for r in submitted
     )
     return problems
 

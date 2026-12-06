@@ -163,3 +163,19 @@ def test_submissions_finds_a_post_and_a_get_with_the_field() -> None:
         *spelled,
     ]
     assert teststack.submissions(requests) == [posted, in_query, *spelled]
+
+
+def test_submissions_finds_the_account_form_too() -> None:
+    # The account form, whose only control is an <input type="submit">,
+    # posted, and its action requested with its hidden field in the query.
+    posted = request("POST", "/account/delete")
+    in_query = request("GET", "/account/delete?confirm=yes")
+    requests = [
+        request("GET", "/account"),
+        request("GET", "/account/delete"),
+        posted,
+        in_query,
+        # The contact form's field on the account form's action is neither.
+        request("GET", "/account/delete?message=x"),
+    ]
+    assert teststack.submissions(requests) == [posted, in_query]

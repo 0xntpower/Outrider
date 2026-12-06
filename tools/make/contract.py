@@ -379,7 +379,7 @@ def request_problems(
 ) -> list[str]:
     """How requests, those the test target logged during one job at level,
     fall short of expect: each of its paths no request asked for, each
-    submission of the contact form at Safe, the requests nginx served that
+    submission of a form at Safe, the requests nginx served that
     lacked session when takes_session, and with its rate_check, more than its
     rate + 1 in one second, or than ceil(rate * rate_burst) when that is
     more. A window of one second can catch the first request of the
@@ -391,7 +391,7 @@ def request_problems(
     # Safe never submits a form. Attack may.
     if level.name == "safe":
         problems.extend(
-            f"the Safe job submitted the contact form: {request.method} {request.uri}"
+            f"the Safe job submitted a form: {request.method} {request.uri}"
             for request in teststack.submissions(requests)
         )
     if takes_session:
