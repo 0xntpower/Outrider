@@ -6,14 +6,27 @@
 #   name      The scanner's short name. Its image is
 #             ghcr.io/0xntpower/outrider-<name> and its container
 #             outrider-<name>.
-#   image     The upstream image its Dockerfile builds FROM, as repo:tag.
 #   releases  Where its new releases are looked up: "github:<owner>/<repo>"
 #             for GitHub releases, or "registry" for the image's tags.
 #   channel   "lts" when the project publishes an LTS line. Otherwise
 #             "stable", the newest stable release, never a pre-release,
 #             nightly or weekly build.
 #   version   The pinned upstream version.
+#
+# And the upstream build it ships, in exactly one of two forms. An upstream
+# image, which its Dockerfile builds FROM:
+#
+#   image     The upstream image, as repo:tag.
 #   digest    The pinned image's index digest, sha256:<hex>.
+#
+# Or a file of the GitHub release `version` names, for a scanner whose
+# upstream image lags its releases. Its Dockerfile fetches the file and builds
+# on a base image tools/make/tool-versions.env pins:
+#
+#   release_file         The release asset's name, such as
+#                        x86_64-linux-<tool>.tar.gz.
+#   release_file_sha256  Its SHA-256, which GitHub records for the asset and
+#                        the image build checks before it unpacks anything.
 #
 # And optionally, for nuclei alone, which bakes its templates into the image:
 #
@@ -22,11 +35,24 @@
 #   templates_sha256   The SHA-256 of that release's archive, which the image
 #                      build checks before it unpacks it.
 #
-# deploy/scanners/<name>/Dockerfile takes the image as
-# ARG SCANNER_IMAGE=<image>@<digest>, and nuclei's the templates as
-# ARG TEMPLATES_VERSION and ARG TEMPLATES_SHA256. `make.py pins` holds each to
-# its entry here. `make.py scanners test <name>` runs the scanner's contract
-# tests, against deploy/scanners/<name>/expect.toml.
+# And for feroxbuster alone, which bakes its wordlists into the image:
+#
+#   wordlists_version       The SecLists release the wordlists come from. It
+#                           moves with feroxbuster.
+#   wordlist_safe_sha256    The SHA-256 of Discovery/Web-Content/common.txt at
+#                           that release, the Safe wordlist.
+#   wordlist_attack_sha256  The SHA-256 of
+#                           Discovery/Web-Content/raft-small-words.txt at that
+#                           release, the Attack wordlist.
+#
+# deploy/scanners/<name>/Dockerfile takes an image as
+# ARG SCANNER_IMAGE=<image>@<digest>, or a release file as ARG SCANNER_VERSION,
+# ARG RELEASE_FILE and ARG RELEASE_FILE_SHA256. nuclei's takes the templates
+# as ARG TEMPLATES_VERSION and ARG TEMPLATES_SHA256, and feroxbuster's the
+# wordlists as ARG WORDLISTS_VERSION, ARG WORDLIST_SAFE_SHA256 and
+# ARG WORDLIST_ATTACK_SHA256. `make.py pins` holds each to its entry here.
+# `make.py scanners test <name>` runs the scanner's contract tests, against
+# deploy/scanners/<name>/expect.toml.
 
 # nuclei's images are on Docker Hub, tagged by release. The templates are the
 # newest nuclei-templates release when nuclei moves, and templates_sha256 is
@@ -66,3 +92,20 @@ releases = "github:zaproxy/zaproxy"
 channel = "stable"
 version = "2.17.1"
 digest = "sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c"
+
+# feroxbuster's own image, epi052/feroxbuster on Docker Hub, tags no release
+# but an old one. Its latest is rebuilt from whichever release was newest when
+# main last moved, so it lags the releases. The image is built instead from
+# the release's static x86_64 Linux binary. The wordlists are the newest
+# SecLists release when feroxbuster moves, and each SHA-256 is of the file as
+# raw.githubusercontent.com serves it at that tag.
+[[scanner]]
+name = "feroxbuster"
+releases = "github:epi052/feroxbuster"
+channel = "stable"
+version = "2.14.0"
+release_file = "x86_64-linux-feroxbuster.tar.gz"
+release_file_sha256 = "3ab2cefdb03af090bcf11c4b82bd85a7e8a2b4439237ac06993568eade28ee96"
+wordlists_version = "2026.2"
+wordlist_safe_sha256 = "47fb86ca6fb3f97e5491161581900d6d99851fb16764eacddf16aa85617c956a"
+wordlist_attack_sha256 = "1aadf7dafde5ca68f5e5160c9206f7be6f6fc701775cdea30ba01bbb6d8db8ad"

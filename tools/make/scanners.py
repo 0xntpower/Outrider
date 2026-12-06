@@ -1,5 +1,5 @@
 """deploy/scanners/scanners.toml: the upstream scanners Outrider bundles,
-each pinned by digest.
+each pinned by an image's digest or a release file's SHA-256.
 
 The file's header defines each field. `make.py pins` holds every scanner's
 Dockerfile to its entry, and `make.py scanners test` runs the contract tests
@@ -29,25 +29,38 @@ _NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
 @dataclass(frozen=True, slots=True)
 class ScannerPin:
-    """One [[scanner]] table. templates_version and templates_sha256 are empty
-    for a scanner that bakes in no templates, which is all but nuclei."""
+    """One [[scanner]] table. It holds exactly one form of the upstream build:
+    image and digest, or release_file and release_file_sha256, and the other
+    form's two fields are empty. templates_version and templates_sha256 are
+    empty for a scanner that bakes in no templates, which is all but nuclei,
+    and the three wordlist fields for one that bakes in no wordlists, which is
+    all but feroxbuster."""
 
     name: str
-    image: str
     releases: str
     channel: str
     version: str
-    digest: str
+    image: str = ""
+    digest: str = ""
+    release_file: str = ""
+    release_file_sha256: str = ""
     templates_version: str = ""
     templates_sha256: str = ""
+    wordlists_version: str = ""
+    wordlist_safe_sha256: str = ""
+    wordlist_attack_sha256: str = ""
 
     def ref(self) -> str:
-        """The upstream image as its Dockerfile's ARG SCANNER_IMAGE names it."""
-        return f"{self.image}@{self.digest}"
+        """The upstream image as its Dockerfile's ARG SCANNER_IMAGE names it,
+        or empty for a scanner built from a release file."""
+        return f"{self.image}@{self.digest}" if self.image else ""
 
 
 _FIELDS = tuple(field.name for field in fields(ScannerPin))
-_OPTIONAL = frozenset({"templates_version", "templates_sha256"})
+_REQUIRED = frozenset({"name", "releases", "channel", "version"})
+# The two forms of the upstream build an entry pins, each a pair of fields.
+_IMAGE_FORM = ("image", "digest")
+_RELEASE_FILE_FORM = ("release_file", "release_file_sha256")
 
 
 def load(root: Path) -> list[ScannerPin]:
@@ -100,7 +113,7 @@ def _pin(number: int, entry: object) -> ScannerPin:
     for key in _FIELDS:
         value = entry.get(key)
         if value is None:
-            if key in _OPTIONAL:
+            if key not in _REQUIRED:
                 continue
             msg = f"{where} has no {key}"
             raise ValueError(msg)
@@ -114,7 +127,24 @@ def _pin(number: int, entry: object) -> ScannerPin:
             "joined by single hyphens"
         )
         raise ValueError(msg)
+    _check_form(where, values)
     return ScannerPin(**values)
+
+
+def _check_form(where: str, values: dict[str, str]) -> None:
+    """values must hold both fields of exactly one of the two forms."""
+    image = any(key in values for key in _IMAGE_FORM)
+    release_file = any(key in values for key in _RELEASE_FILE_FORM)
+    if image and release_file:
+        msg = f"{where} sets both image and release_file, and pins one of the two"
+        raise ValueError(msg)
+    if not image and not release_file:
+        msg = f"{where} has neither image and digest nor release_file and release_file_sha256"
+        raise ValueError(msg)
+    for key in _IMAGE_FORM if image else _RELEASE_FILE_FORM:
+        if key not in values:
+            msg = f"{where} has no {key}"
+            raise ValueError(msg)
 
 
 def _is_table(value: object) -> TypeGuard[dict[str, object]]:

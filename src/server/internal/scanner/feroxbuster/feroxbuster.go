@@ -1,0 +1,383 @@
+// Package feroxbuster is the runner's adapter for feroxbuster, which finds the
+// paths a site serves but may not link to by requesting each word of a
+// wordlist the image bakes in.
+//
+// A job runs feroxbuster once over every start URL, which it reads on stdin.
+// Every request goes through egress, which also resolves the hosts' names,
+// since the scan network resolves none. feroxbuster's own scope, each target's
+// host, keeps it to the job's hosts. It writes each response it keeps to a
+// JSONL file in the work directory as it goes, so a run that is stopped still
+// leaves what it found.
+//
+// A Safe job requests the words of SecLists' common.txt in each start URL's
+// directory alone. An Attack job adds those of raft-small-words.txt, which
+// lacks many of common.txt's file names, and requests them again in each
+// directory it finds, two levels deep. Both send GET alone and
+// keep feroxbuster's wildcard filter on, so a catch-all route that answers
+// every path is reported once, not once a word.
+package feroxbuster
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"outrider/internal/finding"
+	"outrider/internal/scanner/job"
+	"outrider/internal/scanner/runner"
+)
+
+// Name is the scanner's name: OUTRIDER_SCANNER's value in its image, and the
+// Scanner of its findings.
+const Name = "feroxbuster"
+
+// The rules of feroxbuster's findings.
+const (
+	// RuleDiscovered is a path the site answered: severity info, no CWE.
+	RuleDiscovered = "discovered-path"
+	// RuleSensitive is a discovered path whose name marks a backup or
+	// configuration file: severity medium, CWE 538.
+	RuleSensitive = "sensitive-file"
+)
+
+const (
+	// tool is feroxbuster's command, on the image's PATH.
+	tool = "feroxbuster"
+	// phase is the job's phase while feroxbuster runs, since it prints
+	// nothing that says how far it is.
+	phase = "content discovery"
+	// wordlistsDir holds the wordlists the image bakes in.
+	wordlistsDir = "/wordlists"
+	// safeWordlist and attackWordlist, in wordlistsDir, are SecLists'
+	// Discovery/Web-Content files of those names. An Attack job takes both.
+	safeWordlist   = "common.txt"
+	attackWordlist = "raft-small-words.txt"
+	// attackDepth is how many directory levels an Attack job requests the
+	// wordlist in, the start URL's own included.
+	attackDepth = "2"
+	// resultsFile, in the work directory, is where feroxbuster writes each
+	// response it keeps, and its statistics at the end, as lines of JSON.
+	resultsFile = "results.jsonl"
+	// versionWait bounds the wait for feroxbuster's output once its context
+	// has killed it.
+	versionWait = time.Second
+	// maxResultsSize bounds the results file. Each line quotes the response's
+	// headers, and a larger file is an error, never a truncated read.
+	maxResultsSize = 64 << 20
+	// maxResultLine bounds one line of the results.
+	maxResultLine = 1 << 20
+	// sensitiveCWE is CWE-538, insertion of sensitive information into an
+	// externally accessible file or directory.
+	sensitiveCWE = 538
+)
+
+// wordlists names each level's wordlists in wordlistsDir. feroxbuster merges
+// several and requests each word once. Attack keeps common.txt, whose file
+// names, web.config and .env among them, raft-small-words.txt lacks, so it
+// finds every path Safe does.
+var wordlists = map[job.Level][]string{
+	job.Safe:   {safeWordlist},
+	job.Attack: {safeWordlist, attackWordlist},
+}
+
+// sensitiveSuffixes end a backup or configuration file's name. A path whose
+// last segment, lowercased, ends in one is RuleSensitive.
+var sensitiveSuffixes = []string{
+	".bak", ".backup", ".old", ".orig", ".save", ".swp", "~", ".sql",
+	".zip", ".tar", ".tar.gz", ".tgz", ".gz", ".7z", ".rar",
+	".env", ".config", ".conf", ".cfg", ".ini",
+}
+
+// versionLine is what feroxbuster's --version prints.
+var versionLine = regexp.MustCompile(`feroxbuster (\S+)`)
+
+// Adapter runs feroxbuster for the runner. It holds no state but the
+// directory of its wordlists, so it is safe for concurrent use.
+type Adapter struct {
+	wordlists string
+}
+
+// New returns the feroxbuster adapter, with the image's wordlists.
+func New() Adapter {
+	return Adapter{wordlists: wordlistsDir}
+}
+
+// Steps returns j's one step: feroxbuster over the job's URLs, to the job's
+// deadline. It refuses a job it cannot build the command of.
+func (a Adapter) Steps(j job.Job) ([]runner.Step, error) {
+	args, targets, err := a.args(j)
+	if err != nil {
+		return nil, err
+	}
+	return []runner.Step{{
+		Name:  tool,
+		Phase: phase,
+		Share: 1,
+		Command: func(_ context.Context, work string, _ time.Time) (*exec.Cmd, error) {
+			// The arguments are this adapter's own flags and the job's values,
+			// checked by args, each an argument of its own with no shell
+			// between. The results open with feroxbuster's configuration,
+			// session included, and stay in work/, which the runner removes
+			// with the job.
+			cmd := exec.Command(tool, slices.Concat(args, []string{"--output", filepath.Join(work, resultsFile)})...) //nolint:gosec,noctx // gosec G204: see above. noctx: the runner owns the process and stops it itself
+			// feroxbuster saves its state, session included, to its working
+			// directory on SIGINT. The runner stops it with SIGTERM, which
+			// ends it at once and saves nothing, and work/ goes either way.
+			cmd.Dir = work
+			cmd.Stdin = strings.NewReader(targets)
+			return cmd, nil
+		},
+		Progress: func(string) string { return "" },
+		ExitOK:   a.ExitOK,
+	}}, nil
+}
+
+// args returns feroxbuster's arguments for j but its output file, and its
+// URLs as --stdin reads them, one per line.
+func (a Adapter) args(j job.Job) (args []string, targets string, err error) {
+	names, ok := wordlists[j.Level]
+	if !ok {
+		return nil, "", fmt.Errorf("the job's level %v is not one feroxbuster runs", j.Level)
+	}
+	proxyHost, proxyPort, err := j.ProxyAddress()
+	if err != nil {
+		return nil, "", err
+	}
+	if j.Rate.RequestsPerSecond < 1 || j.Rate.Concurrency < 1 {
+		return nil, "", fmt.Errorf("the job's rate of %d requests a second at a concurrency of %d is not positive",
+			j.Rate.RequestsPerSecond, j.Rate.Concurrency)
+	}
+	targets, err = targetLines(j.URLs)
+	if err != nil {
+		return nil, "", err
+	}
+	args = []string{"--stdin"}
+	for _, name := range names {
+		args = append(args, "--wordlist", filepath.Join(a.wordlists, name))
+	}
+	if j.Level == job.Attack {
+		args = append(args, "--depth", attackDepth)
+	} else {
+		args = append(args, "--no-recursion")
+	}
+	args = append(args,
+		// Every request goes through egress, and no scanner checks a
+		// certificate.
+		"--proxy", "http://"+net.JoinHostPort(proxyHost, proxyPort),
+		"--insecure",
+		// The rate limit holds each directory's scan, so one directory at a
+		// time keeps the job's rate the total, but for short bursts as each
+		// directory starts, which expect.toml measures.
+		"--rate-limit", strconv.Itoa(j.Rate.RequestsPerSecond),
+		"--threads", strconv.Itoa(j.Rate.Concurrency),
+		"--scan-limit", "1",
+		// Only guessed paths, never those the site's pages link to, which
+		// the crawlers find.
+		"--dont-extract-links",
+		"--json",
+		// No banner, and so no update check, which the banner makes.
+		"--silent",
+	)
+	// One argument a header, joined to its flag, since a name may start with
+	// a hyphen, which feroxbuster would read as a flag. job.ValidateHeaders
+	// has checked the session, and feroxbuster splits each at its first colon.
+	for _, h := range j.Headers {
+		args = append(args, "--headers="+h.Name+": "+h.Value)
+	}
+	return args, targets, nil
+}
+
+// targetLines returns the job's URLs as --stdin reads them, one per line.
+// Each must pass job.ParseStartURL.
+func targetLines(urls []string) (string, error) {
+	if len(urls) == 0 {
+		return "", errors.New("the job names no URL")
+	}
+	var b strings.Builder
+	for _, raw := range urls {
+		u, err := job.ParseStartURL(raw)
+		if err != nil {
+			return "", err
+		}
+		b.WriteString(u.String())
+		b.WriteByte('\n')
+	}
+	return b.String(), nil
+}
+
+// ExitOK reports whether code is the one feroxbuster ends a finished run
+// with. It exits 1 on an error, and on SIGINT once it saved its state.
+func (Adapter) ExitOK(code int) bool {
+	return code == 0
+}
+
+// result is the part of one line of feroxbuster's results that a finding
+// takes. The response's headers, which can echo what the request sent, are
+// never read, nor is the configuration line the results open with, which
+// holds the session.
+type result struct {
+	Type          string `json:"type"`
+	URL           string `json:"url"`
+	OriginalURL   string `json:"original_url"`
+	Wildcard      bool   `json:"wildcard"`
+	Status        int    `json:"status"`
+	Method        string `json:"method"`
+	ContentLength int64  `json:"content_length"`
+}
+
+// Findings reads the paths feroxbuster found from the results it left in
+// work, one finding of RuleDiscovered or RuleSensitive per response that shows
+// a path exists, merged by finding.Collapse into one a rule and host. A
+// missing file is a run that found nothing. It returns the findings of every
+// line it read, with an error for each malformed line, and for a line over
+// maxResultLine, which ends the read.
+func (Adapter) Findings(_ context.Context, _ job.Job, work string) ([]finding.Finding, error) {
+	f, err := os.Open(filepath.Join(work, resultsFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open the results: %w", err)
+	}
+	defer f.Close()
+	stat, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat the results: %w", err)
+	}
+	if stat.Size() > maxResultsSize {
+		return nil, fmt.Errorf("%s is larger than %d bytes", resultsFile, maxResultsSize)
+	}
+	var (
+		found []finding.Finding
+		errs  []error
+	)
+	lines := bufio.NewScanner(f)
+	lines.Buffer(nil, maxResultLine)
+	for line := 1; lines.Scan(); line++ {
+		fd, ok, err := parseResult(lines.Bytes())
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s, line %d: %w", resultsFile, line, err))
+			continue
+		}
+		if ok {
+			found = append(found, fd)
+		}
+	}
+	if err := lines.Err(); err != nil {
+		errs = append(errs, fmt.Errorf("read %s: %w", resultsFile, err))
+	}
+	return finding.Collapse(found), errors.Join(errs...)
+}
+
+// parseResult returns the finding of one line of the results, and whether it
+// is one: a response that shows a path exists, which the run did not mark as
+// an answer of the site's catch-all. The response to a start URL itself,
+// which feroxbuster requests first and names its own original URL, found
+// nothing. The configuration, statistics and every other kind of line are no
+// finding.
+func parseResult(line []byte) (finding.Finding, bool, error) {
+	var r result
+	if err := json.Unmarshal(line, &r); err != nil {
+		return finding.Finding{}, false, fmt.Errorf("not a JSON object: %w", err)
+	}
+	if r.Type != "response" || r.Wildcard || r.URL == r.OriginalURL || !discovered(r.Status) {
+		return finding.Finding{}, false, nil
+	}
+	u, err := url.Parse(r.URL)
+	if err != nil || u.Hostname() == "" {
+		return finding.Finding{}, false, fmt.Errorf("the response's URL %q is not a URL with a host", r.URL)
+	}
+	if r.Method == "" {
+		return finding.Finding{}, false, fmt.Errorf("the response to %s names no method", r.URL)
+	}
+	f := finding.Finding{
+		Scanner:     Name,
+		RuleID:      RuleDiscovered,
+		Host:        finding.NormalizeHost(u.Hostname()),
+		Title:       "Discovered path",
+		Severity:    finding.Info,
+		Description: "feroxbuster requested this path from its wordlist and the site answered it, so it is served whether or not a page links to it.",
+		Locations: []finding.Location{{
+			URL:      r.URL,
+			Method:   r.Method,
+			Evidence: "HTTP " + strconv.Itoa(r.Status) + ", " + strconv.FormatInt(r.ContentLength, 10) + " bytes",
+		}},
+	}
+	if sensitive(u.Path) {
+		f.RuleID = RuleSensitive
+		f.Title = "Backup or configuration file"
+		f.Severity = finding.Medium
+		f.CWE = sensitiveCWE
+		f.Description = "feroxbuster found a file whose name marks it as a backup, an archive or a configuration file, which can hold source code, credentials or settings the site never meant to serve."
+		f.Solution = "Remove backup and configuration files from the web root, or deny access to them."
+	}
+	return f, true, nil
+}
+
+// discovered reports whether status shows the path exists: a success, a
+// redirect, which for a directory is often to the same path with a slash, or
+// a refusal of access to something that is there. 404 and 405 say it is not,
+// and 429 and 5xx answers say nothing about it.
+func discovered(status int) bool {
+	switch status {
+	case 301, 302, 307, 308, 401, 403:
+		return true
+	}
+	return status >= 200 && status < 300
+}
+
+// sensitive reports whether path's last segment, lowercased, ends in one of
+// sensitiveSuffixes. A path that ends in a slash names a directory, never a
+// file.
+func sensitive(path string) bool {
+	name := strings.ToLower(path[strings.LastIndexByte(path, '/')+1:])
+	return name != "" && slices.ContainsFunc(sensitiveSuffixes, func(s string) bool {
+		return strings.HasSuffix(name, s)
+	})
+}
+
+// Version returns feroxbuster's version, from what its --version prints.
+func (Adapter) Version(ctx context.Context) (string, error) {
+	cmd := exec.CommandContext(ctx, tool, "--version")
+	cmd.WaitDelay = versionWait
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("run %s --version: %w", tool, err)
+	}
+	m := versionLine.FindSubmatch(out)
+	if m == nil {
+		return "", errors.New(tool + " --version printed no version")
+	}
+	return string(m[1]), nil
+}
+
+// Check reports whether feroxbuster runs, by asking it for its version, and
+// whether both wordlists can be read.
+func (a Adapter) Check(ctx context.Context) error {
+	if _, err := a.Version(ctx); err != nil {
+		return err
+	}
+	for _, name := range []string{safeWordlist, attackWordlist} {
+		f, err := os.Open(filepath.Join(a.wordlists, name))
+		if err != nil {
+			return fmt.Errorf("the wordlist: %w", err)
+		}
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("the wordlist %s: %w", name, err)
+		}
+	}
+	return nil
+}

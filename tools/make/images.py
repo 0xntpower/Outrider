@@ -65,6 +65,11 @@ IMAGES: tuple[ImageSpec, ...] = (
         "deploy/scanners/zap/Dockerfile",
         "ghcr.io/0xntpower/outrider-zap",
     ),
+    ImageSpec(
+        "outrider-feroxbuster",
+        "deploy/scanners/feroxbuster/Dockerfile",
+        "ghcr.io/0xntpower/outrider-feroxbuster",
+    ),
 )
 
 # amd64 only for now. The base images are pinned by index digest, so arm64
