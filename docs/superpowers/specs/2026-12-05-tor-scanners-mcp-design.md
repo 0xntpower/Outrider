@@ -75,7 +75,7 @@ katana:
 
 ### What Safe means for a browser
 
-At Safe a browser-based crawler behaves like a visitor: it loads pages, follows links, clicks, and lets the page's own scripts send what they send (a GraphQL site posts even its reads). It never fills in or submits a form. katana's and nuclei's Chromium reach egress through CONNECT tunnels, so egress cannot filter their methods, and the rule is held by each tool's settings and proven by the test target, which records every form submission.
+At Safe a browser-based crawler behaves like a visitor: it loads pages, follows links, clicks, and lets the page's own scripts send what they send (a GraphQL site posts even its reads). It never fills in or submits a form. Browsers reach egress through CONNECT tunnels, so egress cannot filter their methods, and the rule is held by each tool's settings and proven by the test target, which records every form submission. In 0.3.0 no tested browser crawler keeps to it: ZAP's Client Spider and katana's headless crawl both submit forms, and nuclei's headless templates cannot run here (A1, A2, A4), so Safe runs no browser crawler and every browser crawl is at Attack.
 
 ### A1. ZAP Client Spider
 
