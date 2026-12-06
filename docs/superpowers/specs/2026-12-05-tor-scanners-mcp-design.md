@@ -87,6 +87,8 @@ At Safe a browser-based crawler behaves like a visitor: it loads pages, follows 
 
 ### A2. nuclei headless templates
 
+Dropped during the build (2026-12-06). nuclei 3.11.1's headless engine looks up each page's host with its own resolver and denies the page when the lookup fails, and the scan network resolves no names by design, so 22 of the 26 headless templates would fail on every real site. It also reads a dotless host as a path. A non-forwarding DNS stub in the scanner containers or a patched nuclei build would buy four templates now, which is not worth a resolver or a fork. katana (A4) covers the same JavaScript-only paths and works in this network. What follows was the plan.
+
 - Add `-headless` and `-pt http,headless`, with `-headc 2` and `-hbs 2`. The pinned image already has Chromium.
 - Headless templates follow the same tag rules as HTTP templates: Safe leaves out `intrusive`, `dos` and `fuzz`, Attack leaves out `dos` and `fuzz`. Some untagged headless templates send XSS or redirect payloads at Safe, as some HTTP templates already do. The README describes Safe by what it runs, not by a promise.
 - Raise nuclei's `mem_limit` to fit Chromium, measured in the contract run.
