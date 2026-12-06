@@ -119,8 +119,20 @@ def test_parse_requests_reads_each_line() -> None:
         request("", "", at=1796509353.9, status=400),
     ]
     assert teststack.parse_requests("") == []
+
+
+def test_request_path_is_the_path_nginx_routes() -> None:
+    # nginx decodes the path and resolves repeated slashes and dot segments
+    # before it picks a location, and keeps a trailing slash.
     assert request("GET", "/a?b=c").path() == "/a"
     assert request("GET", "/a").path() == "/a"
+    assert request("GET", "//contact//send").path() == "/contact/send"
+    assert request("GET", "/contact/./x/../send").path() == "/contact/send"
+    assert request("GET", "/%63ontact/send").path() == "/contact/send"
+    assert request("GET", "/app/").path() == "/app/"
+    assert request("GET", "/").path() == "/"
+    # A request line nginx could not parse is logged with no URI.
+    assert request("", "").path() == ""
 
 
 def test_parse_requests_rejects_a_line_that_is_not_a_request() -> None:
@@ -136,11 +148,18 @@ def test_submissions_finds_a_post_and_a_get_with_the_field() -> None:
     # its field in the query.
     posted = request("POST", "/contact/send")
     in_query = request("GET", "/contact/send?message=x")
+    # Paths nginx routes to the form's action as well.
+    spelled = [
+        request("POST", "//contact/send"),
+        request("POST", "/contact/./send"),
+        request("POST", "/%63ontact/send"),
+    ]
     requests = [
         request("GET", "/contact/send"),
         posted,
         request("POST", "/search"),
         in_query,
         request("GET", "/contact"),
+        *spelled,
     ]
-    assert teststack.submissions(requests) == [posted, in_query]
+    assert teststack.submissions(requests) == [posted, in_query, *spelled]
