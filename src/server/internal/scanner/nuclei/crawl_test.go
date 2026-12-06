@@ -164,8 +164,8 @@ func TestCrawlDurationIsSharedByTheStartURLs(t *testing.T) {
 	}
 }
 
-// Chromium asks six Google hosts for its own reasons, whatever the page,
-// which egress would refuse. katana sends them direct instead of through
+// Chromium asks seven Google hosts for its own reasons, which egress would
+// refuse. katana sends them direct instead of through
 // egress, and Chromium fails each name itself, so no lookup is made and no
 // connection opened.
 func TestCrawlCommandFailsChromiumsOwnHosts(t *testing.T) {
@@ -181,8 +181,9 @@ func TestCrawlCommandFailsChromiumsOwnHosts(t *testing.T) {
 	}
 	hosts := strings.Split(bypass, ";")
 	// katana's own entry stays, which keeps loopback on the proxy.
-	if hosts[0] != "<-loopback>" || len(hosts) != 7 || !slices.Contains(hosts, "accounts.google.com") {
-		t.Fatalf("the bypass list %q, want <-loopback> and Chromium's six hosts", hosts)
+	if hosts[0] != "<-loopback>" || len(hosts) != 8 || !slices.Contains(hosts, "accounts.google.com") ||
+		!slices.Contains(hosts, "connectivitycheck.gstatic.com") {
+		t.Fatalf("the bypass list %q, want <-loopback> and Chromium's seven hosts", hosts)
 	}
 	want := make([]string, 0, len(hosts)-1)
 	for _, host := range hosts[1:] {
