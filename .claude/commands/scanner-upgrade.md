@@ -20,8 +20,11 @@ tests.
   `templates_sha256`, the nuclei-templates release baked into its image, and
   feroxbuster `wordlists_version`, `wordlist_safe_sha256` and
   `wordlist_attack_sha256`, the SecLists release and the two wordlists baked
-  into its. The comment at the top of the file defines each field.
-  `make.py pins` holds each scanner's Dockerfile to its entry.
+  into its. A tool baked into a scanner's image is a `[[scanner.tool]]` table
+  of that scanner's entry, with `name`, `image`, `releases`, `channel`,
+  `version` and `digest`, as katana is of nuclei's. The comment at the top of
+  the file defines each field. `make.py pins` holds each scanner's Dockerfile
+  to its entry, and each tool's `ARG <NAME>_IMAGE` to its table.
 - **The channel rule:** `lts` when the project publishes an LTS line, and then
   the newest release on that line. Otherwise `stable`: the newest stable
   release, never a pre-release, nightly or weekly build. Most scanners publish
@@ -54,7 +57,10 @@ import tomllib
 with open("deploy/scanners/scanners.toml", "rb") as f:
     scanners = tomllib.load(f).get("scanner", [])
 for s in scanners:
+    tools = s.pop("tool", [])
     print(*(f"{k}={v}" for k, v in s.items()))
+    for t in tools:
+        print("  tool", *(f"{k}={v}" for k, v in t.items()))
 if not scanners:
     print("no scanner is bundled yet")
 PY
@@ -63,8 +69,9 @@ PY
 If it prints `no scanner is bundled yet`, there is nothing to look up. Go to
 Step 3.
 
-For each entry, find the newest release that fits its channel rule, from the
-upstream source its `releases` field names. Never assume a version.
+For each entry, and each tool it lists, find the newest release that fits
+its channel rule, from the upstream source its `releases` field names. Never
+assume a version.
 
 - **`github:<owner>/<repo>`:**
 
@@ -89,8 +96,8 @@ upstream source its `releases` field names. Never assume a version.
 
 ## Step 3: stop when nothing is newer
 
-If no entry has a newer release, or the manifest has no entries, report it
-with each scanner's pinned and newest version. Remove the worktree and branch
+If no entry or tool has a newer release, or the manifest has no entries,
+report it with each scanner's and tool's pinned and newest version. Remove the worktree and branch
 from the main checkout (`git worktree remove .claude/worktrees/scanners`, then
 `git branch -D chore/scanner-upgrade`), and stop.
 
@@ -176,6 +183,22 @@ For each scanner that moves:
 
    Move the Dockerfile's `ARG WORDLISTS_VERSION`, `ARG WORDLIST_SAFE_SHA256`
    and `ARG WORDLIST_ATTACK_SHA256` to the same three values.
+
+   A tool moves as a scanner does, whenever it has a newer release, whether
+   or not its scanner moves. Take its newest release by its own channel rule,
+   as in Step 2, and change `version` and the tag in `image` in its
+   `[[scanner.tool]]` table. Resolve the new index digest from the registry:
+
+   ```bash
+   docker buildx imagetools inspect <repo>:<tag> --format '{{json .Manifest}}'
+   ```
+
+   Put it in the table's `digest`, and move the scanner's Dockerfile's
+   `ARG <NAME>_IMAGE`, `ARG KATANA_IMAGE` for katana, to `<image>@<digest>`.
+   `python make.py pins` fails until they match. Read the tool's changelog
+   as in Step 4, and check the flags its scanner's adapter passes it against
+   the new release's `-h`. A tool that moves alone still runs its scanner's
+   contract test below.
 
 2. Rebuild the images:
 

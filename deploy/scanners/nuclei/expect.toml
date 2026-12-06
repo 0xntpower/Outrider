@@ -11,6 +11,20 @@
 #
 # None of these templates is tagged intrusive, dos or fuzz, so both levels run
 # them.
+#
+# katana crawls the target before nuclei runs. /contact is linked from the
+# home page alone, so at Safe only a crawler asks for it (a few Attack
+# templates guess it too), and /api/js-only is a path the bundle builds at run
+# time, so at either level only a browser that runs the bundle does.
+#
+# rate_check holds the job to its rate. nuclei's limiter, projectdiscovery's
+# ratelimit as nuclei 3.11.1 builds it, refills a bucket of rate tokens each
+# second, so one second that spans a refill can hold twice the rate: 38 at 20
+# as nuclei started. rate_burst is that bound. katana's -rl does not hold its
+# browser, which sends a page's requests as fast as the page asks: the home
+# page, its script and the script's ten requests to /api/js-only reach the
+# target within a second, 13 at any rate. At the default rate of 20 they stay
+# under the check, and at a rate of 6 or less the browser alone would fail it.
 
 [safe]
 rules = [
@@ -20,6 +34,9 @@ rules = [
   "http-missing-security-headers:content-security-policy",
   "http-missing-security-headers:x-frame-options",
 ]
+paths = ["/contact", "/api/js-only"]
+rate_check = true
+rate_burst = 2
 
 [attack]
 rules = [
@@ -29,3 +46,6 @@ rules = [
   "http-missing-security-headers:content-security-policy",
   "http-missing-security-headers:x-frame-options",
 ]
+paths = ["/contact", "/api/js-only"]
+rate_check = true
+rate_burst = 2

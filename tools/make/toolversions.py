@@ -14,8 +14,10 @@ an upstream image as ARG SCANNER_IMAGE, or a release file as ARG
 SCANNER_VERSION, RELEASE_FILE and RELEASE_FILE_SHA256. nuclei's takes its
 templates release as ARG TEMPLATES_VERSION and TEMPLATES_SHA256, and
 feroxbuster's its wordlists as ARG WORDLISTS_VERSION, WORDLIST_SAFE_SHA256 and
-WORDLIST_ATTACK_SHA256. check_versions holds each to the scanner's entry, and
-every entry to having a Dockerfile.
+WORDLIST_ATTACK_SHA256. A tool baked into a scanner's image, a [[scanner.tool]]
+of its entry, comes in as ARG <NAME>_IMAGE, as nuclei's katana comes in as
+KATANA_IMAGE. check_versions holds each to the scanner's entry, and every entry
+to having a Dockerfile.
 
 Imported on the host through cli.py, so it stays on the standard library and
 Python 3.11.
@@ -278,15 +280,18 @@ def _check_scanner_dockerfile(
     manifest: Mapping[str, str],
 ) -> list[str]:
     """A scanner's Dockerfile: its base images as every Dockerfile's, except
-    ARG SCANNER_IMAGE, which with the release file, templates and wordlist
-    ARGs must equal the scanner's entry in scanners.toml. An ARG for a field
-    the entry leaves out must not be there. SCANNER_VERSION is held only for a
-    release file, which the version names. Only an ARG with a default pins
-    anything: a bare `ARG KEY` in a stage brings the global into scope."""
-    problems = _check_dockerfile(rel, text, manifest, exempt=(_SCANNER_IMAGE_ARG,))
+    ARG SCANNER_IMAGE and each tool's ARG <NAME>_IMAGE, which with the
+    release file, templates and wordlist ARGs must equal the scanner's entry
+    in scanners.toml. An ARG for a field the entry leaves out must not be
+    there. SCANNER_VERSION is held only for a release file, which the version
+    names. Only an ARG with a default pins anything: a bare `ARG KEY` in a
+    stage brings the global into scope."""
+    pin = pins.get(name) if pins is not None else None
+    tools = pin.tools if pin is not None else ()
+    exempt = (_SCANNER_IMAGE_ARG, *(tool.arg() for tool in tools))
+    problems = _check_dockerfile(rel, text, manifest, exempt=exempt)
     if pins is None:
         return problems
-    pin = pins.get(name)
     if pin is None:
         problems.append(
             f"{rel} builds the scanner {name}, which has no entry in {scanners.MANIFEST}"
@@ -304,6 +309,7 @@ def _check_scanner_dockerfile(
     ]
     if pin.release_file:
         pinned.append(("SCANNER_VERSION", "version", pin.version))
+    pinned.extend((tool.arg(), f"tool {tool.name}", tool.ref()) for tool in tools)
     defaults = _arg_defaults(text)
     for key, field, want in pinned:
         entry_says = (

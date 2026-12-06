@@ -89,7 +89,7 @@ tbody th { font-weight: 600 }
 <table>
 <thead><tr><th scope="col">Scanner</th><th scope="col">Version</th><th scope="col">Result</th><th scope="col">Details</th></tr></thead>
 <tbody>
-{{range .Runs}}<tr{{if not (done .)}} class="unfinished"{{end}}><th scope="row">{{.Scanner}}</th><td>{{.Version}}</td><td class="result">{{sentence .State}}</td><td>{{.Error}}</td></tr>
+{{range .Runs}}<tr{{if not (done .)}} class="unfinished"{{end}}><th scope="row">{{.Scanner}}</th><td>{{.Version}}</td><td class="result">{{sentence .State}}</td><td class="text">{{.Error}}</td></tr>
 {{end}}</tbody>
 </table>
 </section>

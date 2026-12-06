@@ -127,7 +127,7 @@ func TestRenderListsEveryScannerAndMarksFailures(t *testing.T) {
 	}
 	head := top(t, render(t, r))
 	want := map[string][]string{
-		"nuclei":  {"<td>3.4.10</td>", ">Failed<", "<td>nuclei exited with status 2</td>"},
+		"nuclei":  {"<td>3.4.10</td>", ">Failed<", `<td class="text">nuclei exited with status 2</td>`},
 		"testssl": {"<td>3.2.1</td>", ">Timed out<"},
 		"zap":     {"<td>2.16.1</td>", ">Completed<"},
 	}

@@ -321,7 +321,7 @@ func TestExportRoute(t *testing.T) {
 		"<dt>Session</dt><dd>No, the scan ran logged out.</dd>",
 		"<dt>Status</dt><dd>Completed</dd>",
 		"by Outrider " + testVersion + "</dd>",
-		`<th scope="row">nuclei</th><td>3.4.10</td><td class="result">Failed</td><td>nuclei exited with status 2</td>`,
+		`<th scope="row">nuclei</th><td>3.4.10</td><td class="result">Failed</td><td class="text">nuclei exited with status 2</td>`,
 		`<th scope="row">testssl</th><td>3.2.1</td><td class="result">Timed out</td>`,
 		`<th scope="row">zap</th><td>2.16.1</td><td class="result">Completed</td>`,
 		"2 of 3 scanners did not complete",

@@ -340,3 +340,56 @@ def test_scanner_image_dockerfile_must_not_take_a_release_file(tmp_path: Path) -
     [problem] = toolversions.check_versions(tmp_path)
     assert "ARG RELEASE_FILE_SHA256=ddd" in problem
     assert "nuclei has no release_file_sha256" in problem
+
+
+KATANA_REF = f"projectdiscovery/katana:v8.8.8@sha256:{SHA_D}"
+KATANA_TOOL = f"""
+[[scanner.tool]]
+name = "katana"
+image = "projectdiscovery/katana:v8.8.8"
+releases = "github:projectdiscovery/katana"
+channel = "stable"
+version = "8.8.8"
+digest = "sha256:{SHA_D}"
+"""
+
+
+def nuclei_dockerfile_with_katana(ref: str | None = KATANA_REF) -> str:
+    """nuclei's Dockerfile taking katana's image as ARG KATANA_IMAGE=ref, or
+    without that ARG when ref is None."""
+    arg = "" if ref is None else f"ARG KATANA_IMAGE={ref}\n"
+    return arg + nuclei_dockerfile() + "FROM ${KATANA_IMAGE} AS katana\n"
+
+
+def test_scanner_tool_arg_needs_no_manifest_key(tmp_path: Path) -> None:
+    # tool-versions.env has no KATANA_IMAGE: the scanner's entry pins it, as
+    # it pins SCANNER_IMAGE.
+    write_scanner_tree(
+        tmp_path, NUCLEI_ENTRY + KATANA_TOOL, {NUCLEI_DOCKERFILE: nuclei_dockerfile_with_katana()}
+    )
+    assert toolversions.check_versions(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("ref", "where"),
+    [(f"projectdiscovery/katana:v8.8.7@sha256:{SHA_E}", ":1"), (None, "")],
+    ids=["stale", "missing"],
+)
+def test_scanner_tool_arg_must_match_its_entry(tmp_path: Path, ref: str | None, where: str) -> None:
+    write_scanner_tree(
+        tmp_path,
+        NUCLEI_ENTRY + KATANA_TOOL,
+        {NUCLEI_DOCKERFILE: nuclei_dockerfile_with_katana(ref)},
+    )
+    [problem] = toolversions.check_versions(tmp_path)
+    assert f"{NUCLEI_DOCKERFILE}{where}" in problem
+    assert "ARG KATANA_IMAGE" in problem
+    assert f"nuclei's tool katana in {SCANNERS_TOML} is {KATANA_REF}" in problem
+
+
+def test_scanner_tool_arg_without_a_tool_entry_fails(tmp_path: Path) -> None:
+    # Without a tool entry, KATANA_IMAGE is an image ARG like any other, and
+    # tool-versions.env has no key to pin it.
+    write_scanner_tree(tmp_path, NUCLEI_ENTRY, {NUCLEI_DOCKERFILE: nuclei_dockerfile_with_katana()})
+    [problem] = toolversions.check_versions(tmp_path)
+    assert f"{NUCLEI_DOCKERFILE}:1: ARG KATANA_IMAGE has no KATANA_IMAGE entry" in problem
