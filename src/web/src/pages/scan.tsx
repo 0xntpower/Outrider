@@ -329,8 +329,8 @@ function Runs(props: { scan: ScanView }) {
           them. */}
       <Show when={props.scan.level === "safe"}>
         <p class="text-muted-foreground">
-          Safe scans crawl without a browser, with katana and ZAP's traditional spider. Attack
-          scans also crawl with katana's and ZAP's browsers, which submit forms.
+          Safe scans crawl without a browser, with katana and ZAP's traditional spider. Attack scans
+          also crawl with katana's and ZAP's browsers, which submit forms.
         </p>
       </Show>
     </Section>
