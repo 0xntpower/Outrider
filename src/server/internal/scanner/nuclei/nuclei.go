@@ -17,9 +17,9 @@
 // A Safe job leaves out the intrusive, dos and fuzz templates and every
 // out-of-band check. An Attack job runs the intrusive templates and the
 // out-of-band checks, which reach nuclei's interactsh servers through egress,
-// since egress admits them for an attack scan alone, and its crawl fills in
-// and submits forms. Neither runs the few templates that reach outside every
-// scan's scope (offScopeTemplates).
+// since egress admits them for an attack scan alone, and its crawl, in a job
+// without a session, fills in and submits forms. Neither runs the few
+// templates that reach outside every scan's scope (offScopeTemplates).
 package nuclei
 
 import (
@@ -162,34 +162,45 @@ var sessionlessTemplates = []string{
 	"CVE-2022-22536",                   // a GET / pipelined after an 82 KB body
 }
 
-// logoutTemplates are the templates that request a path job.LogoutPath
-// matches, on whatever target they run, most of them to try the redirect or
-// script a logout page's parameter takes. Many sites end the session on any
-// request to such a path, and the rest of a session job would run logged
-// out, so a session job leaves them out. A job without a session runs them.
-// These are every template of the pinned release whose request names such a
-// path, found by matching the pattern against the request paths of every
-// template, a javascript template's http request included, and the contract
-// test, which fails a session job that requests one, is how a release that
-// adds one shows it.
+// logoutTemplates are the templates that request a path and query
+// job.LogoutPath matches, on whatever target they run, most of them to try
+// the redirect or script a logout page's parameter takes. Many sites end the
+// session on any request to one, and the rest of a session job would run
+// logged out, so a session job leaves them out. A job without a session runs
+// them. These are every template of the pinned release whose request names
+// one, found by matching the pattern against the request paths of every
+// template, a javascript template's http request included, and one that
+// requests a link it reads from the page, which the contract test showed
+// when the test target's home page linked /logout. That test, which fails a
+// session job that requests a logout path, is how a release that adds one
+// shows it.
 var logoutTemplates = []string{
+	"CVE-2008-7269",            // /api.php?action=logout&forward=
 	"CVE-2011-5252",            // /orchard/Users/Account/LogOff?ReturnUrl=
 	"CVE-2016-7552",            // /cgi-bin/logoff.cgi
 	"CVE-2017-5871",            // /web/session/logout?redirect=
 	"CVE-2020-26836",           // /sap/public/bc/icf/logoff?redirecturl=
+	"CVE-2020-9043",            // /wp-login.php?action=logout&_wpnonce=
+	"CVE-2021-34370",           // /ssoAdapter/logoutAction.do?servProvCode=
+	"CVE-2021-39501",           // /index.php?m=user&c=Users&a=logout&referurl=
 	"CVE-2021-41826",           // /auth/logout?continue=
 	"CVE-2022-0597",            // /api/logout?redirect_to=
 	"CVE-2022-0666",            // /api/logout?redirect_to=
 	"CVE-2022-0678",            // /demo/api/logout?redirect_to=
 	"CVE-2022-0869",            // /user/logout?next=
 	"CVE-2022-32195",           // /logout?next=
+	"CVE-2022-38463",           // /logout_redirect.do?sysparm_url=
+	"CVE-2022-45917",           // /shib_logout.php?action=logout&return=
 	"CVE-2023-24488",           // /oauth/idp/logout?post_logout_redirect_uri=
 	"CVE-2023-2822",            // /cas/logout?url=
+	"CVE-2023-30212",           // /client/manage/ourphp_out.php?ourphp_admin=logout&out=
 	"CVE-2024-21641",           // /logout?return=
 	"CVE-2024-37656",           // /bbs/logout.php?url=
 	"CVE-2024-47308",           // POST /wp-json/templately/v1/logout
 	"CVE-2025-12101",           // POST /cgi/logout, a javascript template's http request
+	"CVE-2025-29927",           // a link it reads from the start URL's page, a logout link among them
 	"CVE-2026-130765",          // /oauth2/sign_out?rd=, after a first request matched
+	"cisco-implant-detect",     // POST /webui/logoutconfirm.html?logon_hash=1
 	"shibboleth-open-redirect", // /Shibboleth.sso/Logout?return=
 }
 

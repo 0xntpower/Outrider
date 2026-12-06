@@ -477,12 +477,13 @@ func TestPlanWithASessionExcludesLogoutPaths(t *testing.T) {
 		// ZAP matches an exclude path against the whole URL.
 		re := regexp.MustCompile(paths[1])
 		for u, want := range map[string]bool{
-			"https://a.example/logout":              true,
-			"https://a.example/Account/LogOff?r=/":  true,
-			"https://a.example:443/sign-out.php":    true,
-			"https://a.example/login":               false,
-			"https://a.example/search?next=/logout": false,
-			"https://logout.example/":               false,
+			"https://a.example/logout":                  true,
+			"https://a.example/Account/LogOff?r=/":      true,
+			"https://a.example:443/sign-out.php":        true,
+			"https://a.example/index.php?action=logout": true,
+			"https://a.example/login":                   false,
+			"https://a.example/search?next=/logout":     false,
+			"https://logout.example/":                   false,
 		} {
 			if got := re.MatchString(u); got != want {
 				t.Errorf("%v: the exclude path %q matches %q: %v, want %v", level, paths[1], u, got, want)

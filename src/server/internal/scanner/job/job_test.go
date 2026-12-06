@@ -274,6 +274,21 @@ func TestLogoutPath(t *testing.T) {
 		"//a//logout",
 		"https://site.example/logout",
 		"https://site.example:8443/a/b/Logoff.aspx?x=1",
+		// A segment that holds one of the words.
+		"/admin_logout",
+		"/dologout",
+		"/wiki/Special:UserLogout",
+		"/signout-oidc",
+		"/logout_redirect.do?sysparm_url=/",
+		"/lat_signout",
+		"/.bash_logout",
+		"/logouts",
+		// A query parameter whose value is one of the words.
+		"/index.php?action=logout",
+		"/forum/ucp.php?mode=logout&sid=1",
+		"/x?a=1&do=sign-out",
+		"https://site.example?action=LogOff",
+		"https://site.example/?a=1&b=signoff#top",
 	} {
 		if !job.LogoutPath.MatchString(p) {
 			t.Errorf("LogoutPath does not match %q", p)
@@ -286,13 +301,13 @@ func TestLogoutPath(t *testing.T) {
 		"/",
 		"/login",
 		"/log/out",
-		"/logouts",
-		"/logout-button",
-		"/lat_signout",
-		"/.bash_logout",
 		"/home?next=/logout",
+		"/x?next=logout.php",
+		"/x?action=logouts",
+		"/x?logout=1",
+		"/x#logout",
 		"https://logout.example/",
-		"https://signout.example/home",
+		"https://signout.example/home?a=b",
 	} {
 		if job.LogoutPath.MatchString(p) {
 			t.Errorf("LogoutPath matches %q", p)

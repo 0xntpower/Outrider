@@ -22,8 +22,10 @@
 # it finds, the contact form among them.
 #
 # Every contract job carries a session, so the context excludes every logout
-# path at both levels, and neither spider asks for the /logout the home page
-# links to, which would fail the job.
+# path at both levels. No spider asks for the /logout the home page links to,
+# and no post of the account page's logout form reaches the target, though
+# the spiders post the account page's other form. A request to /logout would
+# fail the job.
 
 [safe]
 rules = [

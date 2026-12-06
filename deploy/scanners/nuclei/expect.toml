@@ -25,16 +25,20 @@
 # katana crawls the target before nuclei runs at Attack alone, in the
 # image's Chromium. /api/js-only is a path the home page's bundle builds at
 # run time, so only a browser that runs the bundle asks for it. Its crawl may
-# submit the contact form and the account form at Attack. A Safe job runs no
-# crawl, so it asks for neither form's page, and the check that no form was
-# submitted at Safe covers both: the contact form's <button type="submit"> and
-# the account form's <input type="submit">, which a browser's click submits.
+# submit the account form at Attack, and the contact form in a job without a
+# session. A Safe job runs no crawl, so it asks for neither form's page, and
+# the check that no form was submitted at Safe covers both: the contact form's
+# <button type="submit"> and the account form's <input type="submit">, which a
+# browser's click submits.
 #
 # Every contract job carries a session, so a request to a logout path, such
-# as the /logout the home page links to, fails it. katana's crawl puts every
-# logout path out of its scope (-cos) and never follows that link, the key
-# check and the fuzzing leave out the logout URLs katana found, and nuclei's
-# own run leaves out the templates that request a logout path.
+# as the /logout the home page links to or the account page's logout form
+# posts to, fails it. katana's crawl puts every logout path out of its scope
+# (-cos) and never follows that link, and with a session it fills in no form
+# (no -aff), so it never clicks the logout form's <button>. It still clicks
+# the account form's <input type="submit">. The key check and the fuzzing
+# leave out the logout URLs katana found, and nuclei's own run leaves out the
+# templates that request a logout path.
 #
 # rate_check holds the job to its rate. nuclei's limiter, projectdiscovery's
 # ratelimit as nuclei 3.11.1 builds it, refills a bucket of rate tokens each

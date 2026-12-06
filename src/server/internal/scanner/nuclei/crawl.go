@@ -133,9 +133,9 @@ func crawlStep(j job.Job) runner.Step {
 // crawls them in the image's Chromium through the job's proxy, with the
 // job's session on every request to the start URL's host, until left, the
 // time before the step's deadline, is nearly up. With under minCrawl left
-// it returns no command. Chromium runs the pages' scripts and clicks, and
-// -aff fills in and submits each form katana finds, which an Attack scan
-// may: Steps runs no crawl at Safe.
+// it returns no command. Chromium runs the pages' scripts and clicks, and in
+// a job without a session -aff fills in and submits each form katana finds,
+// which an Attack scan may: Steps runs no crawl at Safe.
 func crawlCommand(j job.Job, work string, left time.Duration) (*exec.Cmd, error) {
 	if left < minCrawl {
 		return nil, nil
@@ -182,7 +182,6 @@ func crawlCommand(j job.Job, work string, left time.Duration) (*exec.Cmd, error)
 		"-fs", "fqdn",
 		"-jc",
 		"-xhr",
-		"-aff",
 		"-jsonl",
 		"-o", filepath.Join(work, crawlFile),
 		// katana prints each result to its output as well as to crawlFile,
@@ -224,20 +223,28 @@ func backgroundArgs() []string {
 	}
 }
 
-// crawlSessionArgs returns one -H per session header, which katana takes
-// whole, commas and quotes included, and a -cos that puts every URL on a
-// logout path (job.LogoutPath) out of the crawl's scope, so katana never
-// follows a link to one. katana 1.9.0 checks no form's action against it,
-// so a form it submits to a logout path still goes, a Cookie session with
-// it, as a hand run against the test target showed. A Cookie becomes
-// cookies of the start URL's host, which Chromium sends on every request to
-// it, but a pair without an = is dropped then and never reaches the site
-// during the crawl. katana adds every other header to each request inside
-// the crawl's scope alone. The runner has checked the session with
-// job.ValidateHeaders, which refuses a # that katana would cut a header at.
+// crawlSessionArgs returns the arguments that turn on the job's session h.
+// Without one, the crawl fills in and submits every form it finds (-aff).
+// With one, it takes one -H per header, which katana takes whole, commas and
+// quotes included, and a -cos that puts every URL on a logout path
+// (job.LogoutPath) out of the crawl's scope, so katana never follows a link
+// to one, and it fills in no form. katana 1.9.0 checks no form's action
+// against -cos, and hand runs against the test target showed -aff submit a
+// logout form with the session. Without -aff a <button> inside a form is
+// never clicked. Still, an <input type="submit"> logout control is clicked,
+// since katana's own check for logout controls reads an element's text,
+// which an input has none of, and so is any logout control with no logout
+// text that acts through a script, and either can end the session.
+//
+// A Cookie becomes cookies of the start URL's host, which Chromium sends on
+// every request to it, but a pair without an = is dropped then and never
+// reaches the site during the crawl. katana adds every other header to each
+// request inside the crawl's scope alone. The runner has checked the session
+// with job.ValidateHeaders, which refuses a # that katana would cut a header
+// at.
 func crawlSessionArgs(h job.Headers) []string {
 	if len(h) == 0 {
-		return nil
+		return []string{"-aff"}
 	}
 	args := make([]string, 0, 2*len(h)+2)
 	for _, hd := range h {
@@ -347,7 +354,7 @@ func firstCrawled(crawl string, j job.Job, limit int, key func(*url.URL) (string
 	seen := make(map[string]bool, len(crawled))
 	targets := make([]string, 0, min(len(crawled), limit))
 	for _, u := range crawled {
-		if len(j.Headers) > 0 && job.LogoutPath.MatchString(u.Path) {
+		if len(j.Headers) > 0 && logsOut(u) {
 			continue
 		}
 		k, ok := key(u)
@@ -361,6 +368,17 @@ func firstCrawled(crawl string, j job.Job, limit int, key func(*url.URL) (string
 		}
 	}
 	return targets, nil
+}
+
+// logsOut reports whether job.LogoutPath matches u's path and query,
+// percent-decoded as the site reads them, or as they stand when they do not
+// decode.
+func logsOut(u *url.URL) bool {
+	target := u.RequestURI()
+	if decoded, err := url.PathUnescape(target); err == nil {
+		target = decoded
+	}
+	return job.LogoutPath.MatchString(target)
 }
 
 // crawledLine is the part of a line of katana's JSONL that the key check and

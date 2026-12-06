@@ -263,20 +263,39 @@ func TestCrawlCommandPassesTheSession(t *testing.T) {
 	}
 }
 
-// A session job's crawl never follows a link to a path job.LogoutPath
-// matches, which would end the owner's session for the rest of the scan.
-// katana splits a -cos value at its commas, so the pattern holds none. A job
-// without a session crawls every link.
-func TestCrawlCommandKeepsASessionOffLogout(t *testing.T) {
+// A session job's crawl stays in the browser, never follows a link to a path
+// job.LogoutPath matches, and fills in no form: katana 1.9.0 checks no form's
+// action against -cos, and with -aff it submitted the test target's logout
+// form, session and all. katana splits a -cos value at its commas, so the
+// pattern holds none. A job without a session crawls as before, every link
+// followed and every form filled in.
+func TestCrawlCommandWithASessionKeepsOffLogout(t *testing.T) {
 	j := testJob(job.Attack, "https://site.example/")
-	cmd, _ := crawl(t, j, 10*time.Minute)
-	if got := valuesOf(cmd.Args, "-cos"); len(got) != 0 {
-		t.Errorf("without a session, -cos %q, want none", got)
-	}
+	without, _ := crawl(t, j, 10*time.Minute)
 	j.Headers = fixtureSession
-	cmd, _ = crawl(t, j, 10*time.Minute)
-	if got, want := valuesOf(cmd.Args, "-cos"), []string{job.LogoutPath.String()}; !slices.Equal(got, want) {
-		t.Errorf("with a session, -cos %q, want %q", got, want)
+	with, _ := crawl(t, j, 10*time.Minute)
+	for _, c := range []struct {
+		name        string
+		args        []string
+		has, hasNot []string
+		cos         []string
+	}{
+		{"without a session", without.Args, []string{"-headless", "-aff"}, []string{"-cos", "-H"}, nil},
+		{"with a session", with.Args, []string{"-headless", "-cos", "-H"}, []string{"-aff"}, []string{job.LogoutPath.String()}},
+	} {
+		for _, flag := range c.has {
+			if !slices.Contains(c.args, flag) {
+				t.Errorf("%s, args %q lack %s", c.name, c.args, flag)
+			}
+		}
+		for _, flag := range c.hasNot {
+			if slices.Contains(c.args, flag) {
+				t.Errorf("%s, args %q hold %s", c.name, c.args, flag)
+			}
+		}
+		if got := valuesOf(c.args, "-cos"); !slices.Equal(got, c.cos) {
+			t.Errorf("%s, -cos %q, want %q", c.name, got, c.cos)
+		}
 	}
 	if strings.Contains(job.LogoutPath.String(), ",") {
 		t.Errorf("katana would split the pattern %q at its comma", job.LogoutPath)
@@ -285,13 +304,14 @@ func TestCrawlCommandKeepsASessionOffLogout(t *testing.T) {
 
 // katana writes each link it finds whether its crawl may follow it or not, so
 // the key check and the fuzzing of a session job leave out every crawled URL
-// on a path job.LogoutPath matches, its percent-encoded spelling included. A
-// job without a session takes them.
+// whose path and query job.LogoutPath matches, its percent-encoded spelling
+// included. A job without a session takes them.
 func TestCrawledLogoutLeftOutWithASession(t *testing.T) {
 	crawled := crawlLine(t, "GET", "https://site.example/a?x=1") +
 		crawlLine(t, "GET", "https://site.example/logout?next=/") +
 		crawlLine(t, "GET", "https://site.example/%6Cogout") +
-		crawlLine(t, "GET", "https://site.example/Account/LogOff.aspx")
+		crawlLine(t, "GET", "https://site.example/Account/LogOff.aspx") +
+		crawlLine(t, "GET", "https://site.example/index.php?action=log%6Fut")
 	lists := map[int]string{keysStep: "keys.txt", dastStep: "dast.txt"}
 	for _, c := range []struct {
 		session bool
@@ -305,8 +325,12 @@ func TestCrawledLogoutLeftOutWithASession(t *testing.T) {
 			keysStep: {
 				"https://site.example/a?x=1", "https://site.example/logout?next=/",
 				"https://site.example/%6Cogout", "https://site.example/Account/LogOff.aspx",
+				"https://site.example/index.php?action=log%6Fut",
 			},
-			dastStep: {"https://site.example/a?x=1", "https://site.example/logout?next=/"},
+			dastStep: {
+				"https://site.example/a?x=1", "https://site.example/logout?next=/",
+				"https://site.example/index.php?action=log%6Fut",
+			},
 		}},
 	} {
 		j := testJob(job.Attack, "https://site.example/")
