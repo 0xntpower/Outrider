@@ -370,13 +370,18 @@ func firstCrawled(crawl string, j job.Job, limit int, key func(*url.URL) (string
 	return targets, nil
 }
 
-// logsOut reports whether job.LogoutPath matches u's path and query,
-// percent-decoded as the site reads them, or as they stand when they do not
-// decode.
+// logsOut reports whether job.LogoutPath matches u's path and query, each
+// percent-decoded as the site reads it. url.Parse has decoded the path. The
+// query is decoded apart, and stays as it stands when it does not decode, so
+// a bad escape in the query never hides a logout path.
 func logsOut(u *url.URL) bool {
-	target := u.RequestURI()
-	if decoded, err := url.PathUnescape(target); err == nil {
-		target = decoded
+	target := u.Path
+	if u.RawQuery != "" {
+		query := u.RawQuery
+		if decoded, err := url.PathUnescape(query); err == nil {
+			query = decoded
+		}
+		target += "?" + query
 	}
 	return job.LogoutPath.MatchString(target)
 }

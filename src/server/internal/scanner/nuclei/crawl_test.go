@@ -305,13 +305,16 @@ func TestCrawlCommandWithASessionKeepsOffLogout(t *testing.T) {
 // katana writes each link it finds whether its crawl may follow it or not, so
 // the key check and the fuzzing of a session job leave out every crawled URL
 // whose path and query job.LogoutPath matches, its percent-encoded spelling
-// included. A job without a session takes them.
+// included. The path and the query are decoded apart, so a query that does
+// not decode leaves a decoded logout path a match. A job without a session
+// takes them.
 func TestCrawledLogoutLeftOutWithASession(t *testing.T) {
 	crawled := crawlLine(t, "GET", "https://site.example/a?x=1") +
 		crawlLine(t, "GET", "https://site.example/logout?next=/") +
 		crawlLine(t, "GET", "https://site.example/%6Cogout") +
 		crawlLine(t, "GET", "https://site.example/Account/LogOff.aspx") +
-		crawlLine(t, "GET", "https://site.example/index.php?action=log%6Fut")
+		crawlLine(t, "GET", "https://site.example/index.php?action=log%6Fut") +
+		crawlLine(t, "GET", "https://site.example/sign%2Dout?q=%zz")
 	lists := map[int]string{keysStep: "keys.txt", dastStep: "dast.txt"}
 	for _, c := range []struct {
 		session bool
@@ -325,11 +328,11 @@ func TestCrawledLogoutLeftOutWithASession(t *testing.T) {
 			keysStep: {
 				"https://site.example/a?x=1", "https://site.example/logout?next=/",
 				"https://site.example/%6Cogout", "https://site.example/Account/LogOff.aspx",
-				"https://site.example/index.php?action=log%6Fut",
+				"https://site.example/index.php?action=log%6Fut", "https://site.example/sign%2Dout?q=%zz",
 			},
 			dastStep: {
 				"https://site.example/a?x=1", "https://site.example/logout?next=/",
-				"https://site.example/index.php?action=log%6Fut",
+				"https://site.example/index.php?action=log%6Fut", "https://site.example/sign%2Dout?q=%zz",
 			},
 		}},
 	} {
