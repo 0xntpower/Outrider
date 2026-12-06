@@ -168,6 +168,24 @@ def test_load_expectations_rejects_a_bad_rate(
         contract.load_expectations(tmp_path, "nuclei")
 
 
+@pytest.mark.parametrize(
+    ("head", "level", "key"),
+    [
+        ("takes_sesion = false\n\n", "", "takes_sesion"),
+        ("", "rate_chek = true", "rate_chek"),
+        ("", "path = []", "path"),
+        ('[sfae]\nrules = ["a"]\n\n', "", "sfae"),
+    ],
+)
+def test_load_expectations_rejects_an_unknown_key(
+    tmp_path: Path, head: str, level: str, key: str
+) -> None:
+    # A misspelt key would otherwise turn its check off without a word.
+    write_expect(tmp_path, f'{head}[safe]\nrules = ["a"]\n{level}\n\n[attack]\nrules = ["b"]\n')
+    with pytest.raises(ValueError, match=rf"^{scanners.DIR}/nuclei/expect\.toml: .*\b{key}\b"):
+        contract.load_expectations(tmp_path, "nuclei")
+
+
 def requests_of(
     *uris: str, session: str = SESSION, method: str = "GET", status: int = 200
 ) -> list[teststack.Request]:
@@ -249,12 +267,30 @@ def test_request_problems_hold_the_rate() -> None:
     expect = contract.LevelExpectation(rules=(), rate=2, rate_check=True)
     burst = requests_at(0.0, 0.3, 0.6, 0.9)
     [problem] = problems_of(burst, expect=expect)
-    assert "4" in problem
+    assert problem.startswith("4 requests")
     # Two a second for ten seconds.
     steady = requests_at(*(n * 0.5 for n in range(21)))
     assert problems_of(steady, expect=expect) == []
     unchecked = contract.LevelExpectation(rules=(), rate=2)
     assert problems_of(burst, expect=unchecked) == []
+
+
+def test_request_summary_counts_the_400s_the_session_check_leaves_out() -> None:
+    # A jump from a scanner's usual count of 400s shows on every run, since
+    # the session check does not look at them.
+    requests = [
+        *requests_of("/", "/contact"),
+        *requests_of("", session="", method="", status=400),
+        *requests_of("/cs/x", session="", status=400),
+    ]
+    assert contract.request_summary(SAFE, requests, {"testtarget"}) == (
+        "safe: 4 requests, 2 answered 400 and left out of the session check, "
+        "egress refused testtarget"
+    )
+    assert contract.request_summary(ATTACK, requests_of("/"), set()) == (
+        "attack: 1 requests, 0 answered 400 and left out of the session check, "
+        "egress refused nothing"
+    )
 
 
 def test_parse_refused_hosts_reads_egress_lines() -> None:

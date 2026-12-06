@@ -45,7 +45,7 @@ from typing import TYPE_CHECKING, TypeGuard
 from . import output, runner, scanners, teststack, toolversions
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Collection, Mapping, Sequence
     from pathlib import Path
 
 EXPECT_FILE = "expect.toml"
@@ -98,6 +98,11 @@ LEVELS = (
     Level(name="attack", scan_id=2, allow_oob=True, budget_s=40 * 60.0),
 )
 
+# The keys expect.toml may hold, at its top level and in a level's table. Any
+# other is refused, since a misspelt one would turn its check off unseen.
+_FILE_KEYS = frozenset({"takes_session", *(level.name for level in LEVELS)})
+_LEVEL_KEYS = frozenset({"rules", "paths", "rate", "rate_check"})
+
 
 @dataclass(frozen=True, slots=True)
 class LevelExpectation:
@@ -140,7 +145,10 @@ def run_contract(root: Path, version: str, names: Sequence[str]) -> bool:
     next, so one run shows every failure."""
     helper = toolversions.load_tool_versions(root).get("NGINX_IMAGE")
     if not helper:
-        output.error(f"{toolversions.MANIFEST} has no NGINX_IMAGE to write the scope with")
+        output.error(
+            f"{toolversions.MANIFEST} has no NGINX_IMAGE to write the scope and read "
+            "the refusal log with"
+        )
         return False
     if not teststack.build_testtarget(root):
         return False
@@ -170,8 +178,9 @@ def load_expectations(root: Path, name: str) -> Expectations:
 
     Raises:
         OSError: the file cannot be read.
-        ValueError: it is not TOML, a level has no rules list of strings, or
-            a field has the wrong type or value. The message names it.
+        ValueError: it is not TOML, it holds a key it may not, a level has
+            no rules list of strings, or a field has the wrong type or value.
+            The message names the file and the key.
     """
     rel = f"{scanners.DIR}/{name}/{EXPECT_FILE}"
     try:
@@ -179,6 +188,7 @@ def load_expectations(root: Path, name: str) -> Expectations:
     except tomllib.TOMLDecodeError as exc:
         msg = f"{rel} is not valid TOML: {exc}"
         raise ValueError(msg) from exc
+    _refuse_unknown_keys(rel, "the top level", doc, _FILE_KEYS)
     takes_session = _flag(rel, "takes_session", doc.get("takes_session", True))
     levels = {
         level.name: _level_expectation(rel, level.name, doc.get(level.name)) for level in LEVELS
@@ -190,6 +200,7 @@ def _level_expectation(rel: str, name: str, table: object) -> LevelExpectation:
     """Level name's table of the expect.toml at rel, as load_expectations
     reads it."""
     fields = table if _is_object(table) else {}
+    _refuse_unknown_keys(rel, f"[{name}]", fields, _LEVEL_KEYS)
     rules, paths = fields.get("rules"), fields.get("paths", [])
     rate = fields.get("rate", DEFAULT_RATE)
     if not _is_texts(rules):
@@ -207,6 +218,22 @@ def _level_expectation(rel: str, name: str, table: object) -> LevelExpectation:
         rate=rate,
         rate_check=_flag(rel, f"[{name}] rate_check", fields.get("rate_check", False)),
     )
+
+
+def _refuse_unknown_keys(
+    rel: str, where: str, table: Mapping[str, object], known: frozenset[str]
+) -> None:
+    """Refuse every key of table, where in the expect.toml at rel, that
+    known does not hold.
+
+    Raises:
+        ValueError: table holds such a key. The message names the file and
+            each such key.
+    """
+    unknown = sorted(set(table) - known)
+    if unknown:
+        msg = f"{rel}: {where} may hold only {', '.join(sorted(known))}, not {', '.join(unknown)}"
+        raise ValueError(msg)
 
 
 def _flag(rel: str, field: str, value: object) -> bool:
@@ -338,9 +365,9 @@ def request_problems(
     fall short of expect: each of its paths no request asked for, each
     submission of the contact form at Safe, the requests nginx served that
     lacked session when takes_session, and with its rate_check, more than its
-    rate + 1 in
-    one second. A window of one second can catch the first request of the
-    limiter's next second, hence the one. Empty when they pass."""
+    rate + 1 in one second. A window of one second can catch the first
+    request of the limiter's next second, hence the one. Empty when they
+    pass."""
     asked = {request.path() for request in requests}
     problems = [
         f"the target was never asked for {path}" for path in expect.paths if path not in asked
@@ -361,6 +388,22 @@ def request_problems(
                 f"past the job's rate of {expect.rate} a second"
             )
     return problems
+
+
+def request_summary(
+    level: Level, requests: Sequence[teststack.Request], refused: Collection[str]
+) -> str:
+    """The line that sums up level's job: how many requests the test target
+    logged, how many of them nginx answered 400, and the hosts egress
+    refused. The session check leaves the 400s out, and nginx also answers
+    400 to some requests after it has read their headers, so their count is
+    shown on every run, where a jump from the scanner's usual number shows."""
+    rejected = sum(1 for request in requests if request.status == _REJECTED)
+    return (
+        f"{level.name}: {len(requests)} requests, "
+        f"{rejected} answered 400 and left out of the session check, "
+        f"egress refused {', '.join(sorted(refused)) or 'nothing'}"
+    )
 
 
 def _sessionless(requests: Sequence[teststack.Request], session: str) -> list[str]:
@@ -457,10 +500,7 @@ def _run_level(
     if rules is None or requests is None or refused is None:
         return False
     output.detail(f"{level.name}: {status.state}, rules {', '.join(sorted(rules)) or 'none'}")
-    output.detail(
-        f"{level.name}: {len(requests)} requests, "
-        f"egress refused {', '.join(sorted(refused)) or 'nothing'}"
-    )
+    output.detail(request_summary(level, requests, refused))
     problems = [
         *compare(expect.rules, status, rules),
         *request_problems(

@@ -27,14 +27,16 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import posixpath
 import random
+import re
 import secrets
 import tempfile
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, unquote
 
 from . import container, images, output, runner
 
@@ -387,8 +389,16 @@ class Request:
     status: int
 
     def path(self) -> str:
-        """uri without its query."""
-        return self.uri.partition("?")[0]
+        """uri's path as nginx routes it: without its query, percent-decoded,
+        with repeated slashes merged and dot segments resolved, and keeping a
+        trailing slash. So //contact/send, /contact/./send and /%63ontact/send
+        all give /contact/send. Empty when uri is."""
+        raw = unquote(self.uri.partition("?")[0])
+        if not raw:
+            return raw
+        merged = re.sub("/+", "/", raw)
+        resolved = posixpath.normpath(merged)
+        return f"{resolved}/" if merged.endswith("/") and resolved != "/" else resolved
 
 
 def parse_requests(text: str) -> list[Request]:
