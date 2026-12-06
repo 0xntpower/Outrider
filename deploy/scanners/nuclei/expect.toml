@@ -12,23 +12,23 @@
 # None of these templates is tagged intrusive, dos or fuzz, so both levels run
 # them.
 #
-# katana crawls the target before nuclei runs. /contact and /account are
-# linked from the home page alone, so at Safe only a crawler asks for them (a
-# few Attack templates guess /contact too), which shows the Safe job's form
-# check saw both forms: the contact form's <button type="submit"> and the
-# account form's <input type="submit">, which a browser's click submits.
-# /api/js-only is a path the bundle builds at run time, so only a browser that
-# runs the bundle asks for it, and katana runs one at Attack alone.
+# katana crawls the target before nuclei runs at Attack alone, in the
+# image's Chromium. /api/js-only is a path the home page's bundle builds at
+# run time, so only a browser that runs the bundle asks for it. Its crawl may
+# submit the contact form and the account form at Attack. A Safe job runs no
+# crawl, so it asks for neither form's page, and the check that no form was
+# submitted at Safe covers both: the contact form's <button type="submit"> and
+# the account form's <input type="submit">, which a browser's click submits.
 #
 # rate_check holds the job to its rate. nuclei's limiter, projectdiscovery's
 # ratelimit as nuclei 3.11.1 builds it, refills a bucket of rate tokens each
 # second, so one second that spans a refill can hold twice the rate: 38 at 20
-# as nuclei started. rate_burst is that bound. katana's crawl at Safe takes a
-# limiter of the same kind. At Attack katana's -rl does not hold its browser,
-# which sends a page's requests as fast as the page asks: the home page, its
-# script and the script's ten requests to /api/js-only reach the target
-# within a second, 13 at any rate. At the default rate of 20 they stay under
-# the check, and at a rate of 6 or less the browser alone would fail it.
+# as nuclei started. rate_burst is that bound. At Attack katana's -rl does not
+# hold its browser, which sends a page's requests as fast as the page asks:
+# the home page, its script and the script's ten requests to /api/js-only
+# reach the target within a second, 13 at any rate. At the default rate of 20
+# they stay under the check, and at a rate of 6 or less the browser alone
+# would fail it.
 
 [safe]
 rules = [
@@ -38,7 +38,6 @@ rules = [
   "http-missing-security-headers:content-security-policy",
   "http-missing-security-headers:x-frame-options",
 ]
-paths = ["/contact", "/account"]
 rate_check = true
 rate_burst = 2
 
@@ -50,6 +49,6 @@ rules = [
   "http-missing-security-headers:content-security-policy",
   "http-missing-security-headers:x-frame-options",
 ]
-paths = ["/contact", "/account", "/api/js-only"]
+paths = ["/api/js-only"]
 rate_check = true
 rate_burst = 2

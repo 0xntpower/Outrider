@@ -15,12 +15,16 @@ import (
 	"outrider/internal/scanner/runner"
 )
 
-// crawlStep returns the first of j's steps, katana's crawl.
+// crawlStep returns katana's crawl, the first of the steps of j, an Attack
+// job.
 func crawlStep(t *testing.T, j job.Job) runner.Step {
 	t.Helper()
 	steps, err := nuclei.New().Steps(j)
 	if err != nil {
 		t.Fatalf("Steps: %v", err)
+	}
+	if steps[0].Name != "katana" {
+		t.Fatalf("the job's first step is %s, not katana's crawl", steps[0].Name)
 	}
 	return steps[0]
 }
@@ -55,22 +59,29 @@ func lastEnv(env []string, key string) string {
 	return value
 }
 
-// A nuclei job crawls the site with katana first, on a fifth of the job's
-// time, and then runs nuclei to the job's deadline, at either level.
-func TestStepsCrawlWithKatanaFirst(t *testing.T) {
-	for _, level := range []job.Level{job.Safe, job.Attack} {
+// An Attack job crawls the site with katana first, on a fifth of the job's
+// time, and then runs nuclei to the job's deadline. A Safe job runs nuclei
+// alone: katana's headless crawl clicks every <input type="submit">, which
+// submits its form, and its standard engine sends htmx's POST, PUT and PATCH
+// requests and probes the proxy for Burp Suite.
+func TestStepsCrawlWithKatanaAtAttackAlone(t *testing.T) {
+	for level, names := range map[job.Level][]string{job.Safe: {"nuclei"}, job.Attack: {"katana", "nuclei"}} {
 		j := testJob(level, "https://site.example/")
 		j.Headers = fixtureSession
 		steps, err := nuclei.New().Steps(j)
 		if err != nil {
 			t.Fatalf("%v Steps: %v", level, err)
 		}
-		if len(steps) != 2 || steps[0].Name != "katana" || steps[0].Share != 0.2 ||
-			steps[1].Name != "nuclei" || steps[1].Share != 1 {
-			t.Fatalf("%v steps = %+v, want katana with a share of 0.2, then nuclei with 1", level, steps)
+		got := make([]string, 0, len(steps))
+		for _, s := range steps {
+			got = append(got, s.Name)
 		}
+		if !slices.Equal(got, names) || steps[len(steps)-1].Share != 1 || (len(steps) == 2 && steps[0].Share != 0.2) {
+			t.Fatalf("%v steps = %+v, want %q, katana with a share of 0.2 and nuclei with 1", level, steps, names)
+		}
+		run := steps[len(steps)-1]
 		work := t.TempDir()
-		got, err := steps[1].Command(t.Context(), work, j.Deadline)
+		cmd, err := run.Command(t.Context(), work, j.Deadline)
 		if err != nil {
 			t.Fatalf("%v nuclei's step: %v", level, err)
 		}
@@ -78,29 +89,31 @@ func TestStepsCrawlWithKatanaFirst(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%v Command: %v", level, err)
 		}
-		if got.Path != want.Path || !slices.Equal(got.Args, want.Args) || got.Dir != want.Dir || !slices.Equal(got.Env, want.Env) {
-			t.Fatalf("%v nuclei's step runs %q %q in %q, want Command's %q %q in %q", level, got.Path, got.Args, got.Dir, want.Path, want.Args, want.Dir)
+		if cmd.Path != want.Path || !slices.Equal(cmd.Args, want.Args) || cmd.Dir != want.Dir || !slices.Equal(cmd.Env, want.Env) {
+			t.Fatalf("%v nuclei's step runs %q %q in %q, want Command's %q %q in %q", level, cmd.Path, cmd.Args, cmd.Dir, want.Path, want.Args, want.Dir)
 		}
 	}
 }
 
-func TestCrawlCommandSafe(t *testing.T) {
-	cmd, work := crawl(t, testJob(job.Safe, "https://site.example/", "http://site.example:8080/login?next=/"), 10*time.Minute)
+func TestCrawlCommand(t *testing.T) {
+	cmd, work := crawl(t, testJob(job.Attack, "https://site.example/", "http://site.example:8080/login?next=/"), 10*time.Minute)
 	args := cmd.Args[1:]
-	// Every request through egress at the job's rate, one start URL and one
-	// page at a time, the start URL's host alone, endpoints in scripts, each
-	// request and its response written as JSON without a header or a raw
-	// message, no update check and no colour.
+	// Headless in the image's Chromium, every request through egress, one
+	// start URL at a time, the start URL's host alone, endpoints in scripts
+	// and XHRs, each form filled in and submitted, each request and its
+	// response written as JSON without a header or a raw message, no update
+	// check and no colour.
 	wantArgs(t, args, map[string]string{
-		"-list":  filepath.Join(work, "targets.txt"),
-		"-proxy": proxy,
-		"-rl":    "20",
-		"-c":     "1",
-		"-p":     "1",
-		"-fs":    "fqdn",
-		"-o":     filepath.Join(work, "katana.jsonl"),
-		"-eof":   "headers",
-	}, "-jc", "-jsonl", "-or", "-duc", "-silent", "-nc")
+		"-list":               filepath.Join(work, "targets.txt"),
+		"-system-chrome-path": "/usr/bin/chromium",
+		"-proxy":              proxy,
+		"-rl":                 "20",
+		"-c":                  "1",
+		"-p":                  "1",
+		"-fs":                 "fqdn",
+		"-o":                  filepath.Join(work, "katana.jsonl"),
+		"-eof":                "headers",
+	}, "-headless", "-no-sandbox", "-jc", "-xhr", "-aff", "-jsonl", "-or", "-duc", "-silent", "-nc")
 	targets, err := os.ReadFile(filepath.Join(work, "targets.txt"))
 	if err != nil {
 		t.Fatal(err)
@@ -108,14 +121,10 @@ func TestCrawlCommandSafe(t *testing.T) {
 	if want := "https://site.example/\nhttp://site.example:8080/login?next=/\n"; string(targets) != want {
 		t.Errorf("targets.txt = %q, want %q", targets, want)
 	}
-	// Safe runs no browser, since katana's headless crawl clicks every
-	// <input type="submit"> it finds, which submits its form, and fills in
-	// no form. No level turns on the knowledge base, and the responses keep
-	// their bodies, which nuclei reads.
+	// The knowledge base stays off, and the responses keep their bodies,
+	// which nuclei reads.
 	for _, flag := range []string{
-		"-headless", "-hl", "-hybrid", "-hh", "-system-chrome-path", "-no-sandbox", "-ho", "-xhr",
-		"-aff", "-automatic-form-fill", "-kb", "-knowledge-base", "-kb-secrets", "-kb-validate-secrets", "-kb-endpoints",
-		"-ob", "-omit-body", "-H",
+		"-kb", "-knowledge-base", "-kb-secrets", "-kb-validate-secrets", "-kb-endpoints", "-ob", "-omit-body", "-H",
 	} {
 		if slices.Contains(args, flag) {
 			t.Errorf("args %q hold %s", args, flag)
@@ -154,7 +163,7 @@ func TestCrawlDurationIsSharedByTheStartURLs(t *testing.T) {
 		for i := range c.urls {
 			urls = append(urls, "https://site.example/"+strconv.Itoa(i))
 		}
-		cmd, _ := crawl(t, testJob(job.Safe, urls...), c.left)
+		cmd, _ := crawl(t, testJob(job.Attack, urls...), c.left)
 		ct := valuesOf(cmd.Args, "-ct")
 		if len(ct) != 1 {
 			t.Fatalf("args %q give -ct %q, want one", cmd.Args, ct)
@@ -167,9 +176,8 @@ func TestCrawlDurationIsSharedByTheStartURLs(t *testing.T) {
 }
 
 // Chromium asks seven Google hosts for its own reasons, which egress would
-// refuse. katana sends them direct instead of through
-// egress, and Chromium fails each name itself, so no lookup is made and no
-// connection opened.
+// refuse. katana sends them direct instead of through egress, and Chromium
+// fails each name itself, so no lookup is made and no connection opened.
 func TestCrawlCommandFailsChromiumsOwnHosts(t *testing.T) {
 	cmd, _ := crawl(t, testJob(job.Attack, "https://site.example/"), 10*time.Minute)
 	options := valuesOf(cmd.Args, "-ho")
@@ -196,20 +204,8 @@ func TestCrawlCommandFailsChromiumsOwnHosts(t *testing.T) {
 	}
 }
 
-// At Attack katana crawls in the image's Chromium, which runs the pages'
-// scripts, so it finds the endpoints a script builds as it runs and the XHRs
-// it sends, and it fills in and submits each form it finds.
-func TestCrawlCommandAttackCrawlsInABrowserAndFillsForms(t *testing.T) {
-	cmd, _ := crawl(t, testJob(job.Attack, "https://site.example/"), 10*time.Minute)
-	wantArgs(t, cmd.Args[1:], map[string]string{"-system-chrome-path": "/usr/bin/chromium", "-proxy": proxy},
-		"-headless", "-no-sandbox", "-xhr", "-aff", "-jc", "-or")
-	if slices.Contains(cmd.Args, "-kb") {
-		t.Errorf("args %q turn on the knowledge base", cmd.Args)
-	}
-}
-
 func TestCrawlCommandPassesTheSession(t *testing.T) {
-	j := testJob(job.Safe, "https://site.example/")
+	j := testJob(job.Attack, "https://site.example/")
 	j.Headers = job.Headers{
 		{Name: "Cookie", Value: "session=s3cr3t; theme=dark"},
 		{Name: "X-Api-Token", Value: `t0k"en,with\,commas<&>`},
@@ -227,7 +223,7 @@ func TestCrawlCommandPassesTheSession(t *testing.T) {
 // the step is skipped and nuclei gets the time.
 func TestCrawlSkippedUnderAMinute(t *testing.T) {
 	work := t.TempDir()
-	cmd, err := crawlStep(t, testJob(job.Safe, "https://site.example/")).Command(t.Context(), work, time.Now().Add(50*time.Second))
+	cmd, err := crawlStep(t, testJob(job.Attack, "https://site.example/")).Command(t.Context(), work, time.Now().Add(50*time.Second))
 	if cmd != nil || err != nil {
 		t.Fatalf("Command = %v, %v, want no command", cmd, err)
 	}
@@ -239,12 +235,11 @@ func TestCrawlSkippedUnderAMinute(t *testing.T) {
 func TestCrawlCommandRefusesABadJob(t *testing.T) {
 	for name, change := range map[string]func(*job.Job){
 		"no URL":    func(j *job.Job) { j.URLs = nil },
-		"no level":  func(j *job.Job) { j.Level = 0 },
 		"no rate":   func(j *job.Job) { j.Rate.RequestsPerSecond = 0 },
 		"bad proxy": func(j *job.Job) { j.Proxy = "http://a,b:3128" },
 	} {
 		t.Run(name, func(t *testing.T) {
-			j := testJob(job.Safe, "https://site.example/")
+			j := testJob(job.Attack, "https://site.example/")
 			change(&j)
 			if _, err := crawlStep(t, j).Command(t.Context(), t.TempDir(), time.Now().Add(10*time.Minute)); err == nil {
 				t.Fatal("Command accepted the job")

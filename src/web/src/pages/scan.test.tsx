@@ -186,10 +186,10 @@ test("a scan whose scanners all completed has no missing-findings warning", asyn
 })
 
 // ZAP's Client Spider and katana's browser both submit forms, so only Attack
-// runs them.
+// runs them, and katana runs at Attack alone.
 test("the scan page says which crawlers a Safe scan runs", async () => {
   const note =
-    "Safe scans crawl without a browser, with katana and ZAP's traditional spider. Attack scans also crawl with katana's and ZAP's browsers, which submit forms."
+    "Safe scans crawl with ZAP's traditional spider alone, without a browser. Attack scans also crawl with katana's and ZAP's browsers, which submit forms."
   openScan({ "GET /api/v1/scans/9": json({ ...running, level: "safe" }) })
   const scanners = await screen.findByRole("region", { name: "Scanners" })
   await within(scanners).findByRole("row", { name: /zap/ })

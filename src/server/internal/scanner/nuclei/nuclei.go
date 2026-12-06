@@ -1,22 +1,22 @@
 // Package nuclei is the runner's adapter for nuclei, which runs the HTTP
 // templates of the nuclei-templates release baked into its image against the
-// URLs a job names, and for katana, which crawls them first.
+// URLs a job names, and for katana, which crawls them first at Attack.
 //
-// A job runs two steps. katana crawls every start URL, on a fifth of the
-// job's time, and keeps what it fetched in the work directory. nuclei then runs once over every start URL, to the job's
-// deadline. Every request goes through egress, which also resolves the
-// hosts' names, since the scan network resolves none. Neither tool fetches
-// templates or checks for updates. nuclei's findings land in a JSONL file in
-// the work directory as it finds them, so a run that is stopped still leaves
-// what it found.
+// An Attack job runs two steps: katana crawls every start URL in the
+// image's Chromium, on a fifth of the job's time, and keeps what it fetched in
+// the work directory, and nuclei then runs once over every start URL, to the
+// job's deadline. A Safe job runs nuclei alone. Every request goes through
+// egress, which also resolves the hosts' names, since the scan network
+// resolves none. Neither tool fetches templates or checks for updates.
+// nuclei's findings land in a JSONL file in the work directory as it finds
+// them, so a run that is stopped still leaves what it found.
 //
 // A Safe job leaves out the intrusive, dos and fuzz templates and every
-// out-of-band check, and its crawl runs no browser and fills in no form. An
-// Attack job runs the intrusive templates and the out-of-band checks, which
-// reach nuclei's interactsh servers through egress, since egress admits them
-// for an attack scan alone, and its crawl runs in the image's Chromium and
-// fills in and submits forms. Neither runs the few
-// templates that reach outside every scan's scope (offScopeTemplates).
+// out-of-band check. An Attack job runs the intrusive templates and the
+// out-of-band checks, which reach nuclei's interactsh servers through egress,
+// since egress admits them for an attack scan alone, and its crawl fills in
+// and submits forms. Neither runs the few templates that reach outside every
+// scan's scope (offScopeTemplates).
 package nuclei
 
 import (
@@ -158,10 +158,15 @@ func New() Adapter {
 	return Adapter{}
 }
 
-// Steps returns j's two steps: katana's crawl, then the nuclei run Command
-// prepares, to the job's deadline.
+// Steps returns j's steps: at Attack katana's crawl and then the nuclei run
+// Command prepares, to the job's deadline, and at Safe that run alone.
+// katana cannot crawl at Safe: its headless crawl clicks every
+// <input type="submit"> it finds, which submits the form around it, and its
+// standard engine sends a POST, PUT or PATCH for each htmx attribute that
+// names one and asks the proxy for http://burpsuite/ to see whether it is
+// Burp Suite, a refusal on every scan.
 func (a Adapter) Steps(j job.Job) ([]runner.Step, error) {
-	return []runner.Step{crawlStep(j), {
+	run := runner.Step{
 		Name:  tool,
 		Share: 1,
 		Command: func(ctx context.Context, work string, _ time.Time) (*exec.Cmd, error) {
@@ -169,7 +174,11 @@ func (a Adapter) Steps(j job.Job) ([]runner.Step, error) {
 		},
 		Progress: a.Progress,
 		ExitOK:   a.ExitOK,
-	}}, nil
+	}
+	if j.Level == job.Attack {
+		return []runner.Step{crawlStep(j), run}, nil
+	}
+	return []runner.Step{run}, nil
 }
 
 // Command writes the job's URLs to the work directory and returns the nuclei
