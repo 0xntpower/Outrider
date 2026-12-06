@@ -31,8 +31,9 @@ type limitKey struct {
 	level   job.Level
 }
 
-// gentle is the rate of every job: 20 requests a second, 4 at a time. It is
-// the rate the contract tests ran each scanner at, under a seventh of
+// gentle is the rate of every job: 20 requests a second, 4 at a time. The
+// contract tests ran each scanner at it until they moved to the test rate,
+// and the times below were measured at it. It is under a seventh of
 // nuclei's own default of 150 a second. ZAP, nuclei and feroxbuster run side
 // by side, so a site sees about 60 a second from the three, which a small
 // production site carries. 20 divides 1000, so ZAP's limiter, which spaces
