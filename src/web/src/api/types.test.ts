@@ -23,10 +23,13 @@ const queued = {
   id: 7,
   site_id: 1,
   level: "safe",
+  route: "direct",
   has_session: false,
   urls: ["https://example.com/"],
   hosts: ["example.com"],
   status: "queued",
+  blocked_warning: false,
+  blocked_reason: "",
   queued_at: "2026-12-01T10:00:00Z",
   runs: [{ scanner: "zap", state: "pending" }],
 }
@@ -34,7 +37,10 @@ const queued = {
 const ended = {
   ...queued,
   level: "attack",
+  route: "tor",
   status: "failed",
+  blocked_warning: true,
+  blocked_reason: "Blocked through Tor at the end: https://example.com/.",
   error: "Outrider restarted mid-scan",
   started_at: "2026-12-01T10:01:00Z",
   finished_at: "2026-12-01T10:20:00Z",
@@ -103,9 +109,19 @@ describe("isScan", () => {
     },
   )
 
+  test.each(["direct", "tor"])("takes the route %s", (route) => {
+    expect(isScan({ ...queued, route })).toBe(true)
+  })
+
   test.each([
     ["an unknown status", { ...queued, status: "paused" }],
     ["an unknown level", { ...queued, level: "active" }],
+    ["a missing route", { ...queued, route: undefined }],
+    ["an unknown route", { ...queued, route: "onion" }],
+    ["a missing blocked warning", { ...queued, blocked_warning: undefined }],
+    ["a blocked warning that is text", { ...queued, blocked_warning: "no" }],
+    ["a missing blocked reason", { ...queued, blocked_reason: undefined }],
+    ["a blocked reason that is not text", { ...queued, blocked_reason: null }],
     ["an unknown run state", { ...queued, runs: [{ scanner: "zap", state: "done" }] }],
     ["a missing queue time", { ...queued, queued_at: undefined }],
     ["a start time that is not text", { ...queued, started_at: 5 }],
@@ -124,23 +140,44 @@ describe("isScan", () => {
 describe("isScanView", () => {
   const view = {
     ...ended,
-    refusals: [{ host: "cdn.example.net", port: 443, reason: "host out of scope" }],
+    refusals: [{ host: "www.example.com", port: 443, reason: "host out of scope" }],
+    third_party: [{ host: "cdn.example.net", port: 443, reason: "host out of scope" }],
     coverage_warning: true,
+    certificate_changed: true,
+    exits: [{ fingerprint: "A".repeat(40), nickname: "exit1", address: "198.51.100.7" }],
   }
 
-  test("takes a scan with the destinations egress refused", () => {
+  test("takes a scan with the destinations egress refused and the Tor exits it used", () => {
     expect(isScanView(view)).toBe(true)
   })
 
-  test("takes a scan with no refusals", () => {
-    expect(isScanView({ ...queued, refusals: [], coverage_warning: false })).toBe(true)
+  test("takes a scan with no refusals and no exits", () => {
+    const none = {
+      ...queued,
+      refusals: [],
+      third_party: [],
+      coverage_warning: false,
+      certificate_changed: false,
+      exits: [],
+    }
+    expect(isScanView(none)).toBe(true)
   })
 
   test.each([
     ["missing refusals", { ...view, refusals: undefined }],
+    ["missing other sites' hosts", { ...view, third_party: undefined }],
+    ["other sites' hosts that are not a list", { ...view, third_party: {} }],
+    ["another site's host without a reason", { ...view, third_party: [{ host: "a.example" }] }],
     ["a missing coverage warning", { ...view, coverage_warning: undefined }],
     ["a port that is text", { ...view, refusals: [{ ...view.refusals[0], port: "443" }] }],
     ["a refusal without a reason", { ...view, refusals: [{ host: "cdn.example.net", port: 443 }] }],
+    ["a missing certificate flag", { ...view, certificate_changed: undefined }],
+    ["a certificate flag that is text", { ...view, certificate_changed: "yes" }],
+    ["missing exits", { ...view, exits: undefined }],
+    ["exits that are not a list", { ...view, exits: {} }],
+    ["an exit without a fingerprint", { ...view, exits: [{ nickname: "a", address: "" }] }],
+    ["an exit without a nickname", { ...view, exits: [{ fingerprint: "A", address: "" }] }],
+    ["an exit without an address", { ...view, exits: [{ fingerprint: "A", nickname: "a" }] }],
     ["a scan that is not valid", { ...view, status: "paused" }],
   ])("refuses %s", (_name, value) => {
     expect(isScanView(value)).toBe(false)
@@ -201,6 +238,7 @@ describe("isFindingsView", () => {
     findings: [full, bare],
     fixed: [fixed],
     dismissed_count: 1,
+    coverage_warning: false,
   }
 
   test("takes a scan's findings compared with a baseline", () => {
@@ -209,7 +247,13 @@ describe("isFindingsView", () => {
 
   test("takes findings with no baseline, which leaves its id out", () => {
     expect(
-      isFindingsView({ has_baseline: false, findings: [], fixed: [], dismissed_count: 0 }),
+      isFindingsView({
+        has_baseline: false,
+        findings: [],
+        fixed: [],
+        dismissed_count: 0,
+        coverage_warning: true,
+      }),
     ).toBe(true)
   })
 
@@ -229,6 +273,8 @@ describe("isFindingsView", () => {
     ["a fixed finding that is not valid", { ...view, fixed: [{ ...fixed, title: undefined }] }],
     ["a baseline id that is text", { ...view, baseline_scan_id: "7" }],
     ["a missing dismissed count", { ...view, dismissed_count: undefined }],
+    ["a missing coverage warning", { ...view, coverage_warning: undefined }],
+    ["a coverage warning that is text", { ...view, coverage_warning: "true" }],
     ["missing findings", { ...view, findings: undefined }],
   ])("refuses %s", (_name, value) => {
     expect(isFindingsView(value)).toBe(false)

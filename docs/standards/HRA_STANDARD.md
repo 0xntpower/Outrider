@@ -172,10 +172,12 @@ internal/
   scanner/           # the scanner side
     job/             #   the job contract shared by the server and the runner
     runner/          #   the runner loop
-    zap/ nuclei/ testssl/   # one adapter per scanner
+    zap/ nuclei/ testssl/ feroxbuster/   # one adapter per scanner
   egress/            # scope file, address policy, refusal log, proxy
   report/            # the HTML export
-  platform/          # buildinfo, db, httpguard, httpjson, httpserve, logging, safego
+  platform/          # buildinfo, db, httpguard, httpjson, httpserve, logging, safego, torcontrol
+    torcontrol/      #   the Unix-socket client of Tor's control port
+  transport/mcp/     # the MCP server at /mcp (package mcptransport)
   webui/ health/     # thin HTTP packages, unchanged
 ```
 
@@ -192,15 +194,25 @@ What each subsystem owns:
   the runner both import, `runner` runs one job at a time in a scanner container, and each
   adapter starts its tool and turns the tool's output into findings.
 - `egress`: the scope file, the policy that refuses non-public addresses, the log of
-  refused destinations, and the forward proxy that `outrider-egress` runs.
+  refused destinations, and the forward proxy that `outrider-egress` runs, in direct
+  mode or in Tor mode, where it hands every connection to Tor's SOCKS port.
 - `report`: the HTML export of a scan.
 
 Each binary under `cmd/` is a composition root (1.4): env parsing, construction, wiring
 and lifecycle. `cmd/outrider` also carries the healthcheck subcommand the image runs.
 
 `webui` and `health` hold no domain logic. They are thin HTTP packages (1.3) that
-`cmd/outrider` mounts. A subsystem that brings its own routes registers its own
-sub-router (5.4), and `cmd/outrider` mounts it beside them.
+`cmd/outrider` mounts. `transport/mcp` is a transport whose tools call the JSON API in
+process, so an agent gets what the dashboard's requests get. It is not as thin as 1.3
+asks, and stays in transport on purpose. In front of an Attack start it runs a handshake
+only MCP needs: it reads the site and its scans, checks the confirmation the agent sends
+back against its HMAC key, records it as spent and then sends the start, holding a slot
+that keeps the agent's own site changes out of that sequence, as the MCP server it was
+copied from does. The handshake decides only whether the agent may send the API's own
+`confirm_attack`, and the scan API still refuses an Attack start without it. The
+dashboard asks the owner directly, so no subsystem has a use for the handshake. A
+subsystem that brings its own routes registers its own sub-router (5.4), and
+`cmd/outrider` mounts it beside them.
 
 ### Shared kernel
 

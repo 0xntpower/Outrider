@@ -1,0 +1,18 @@
+2026-12-06 23:40:14,748 [main ] INFO  Scanner - scanner with ID 0 started
+2026-12-06 23:40:28,197 [ZAP-Scanner-0] INFO  HostProcess - completed host/plugin https://testtarget | PathTraversalScanRule in 12.411s with 60 message(s) sent and 0 alert(s) raised.
+2026-12-06 23:40:36,602 [ZAP-Scanner-0] INFO  HostProcess - completed host/plugin https://testtarget | RemoteFileIncludeScanRule in 8.404s with 40 message(s) sent and 0 alert(s) raised.
+2026-12-06 23:40:38,405 [ZAP-ActiveScanner-0] INFO  HostProcess - completed host/plugin https://testtarget | SourceCodeDisclosureWebInfScanRule in 1.803s with 3 message(s) sent and 0 alert(s) raised.
+2026-12-06 23:40:39,206 [ZAP-Scanner-0] INFO  HostProcess - completed host/plugin https://testtarget | ShellShockScanRule in 2.603s with 8 message(s) sent and 0 alert(s) raised.
+2026-12-06 23:40:39,209 [ZAP-ActiveScanner-0] INFO  HostProcess - completed host/plugin https://testtarget | HeartBleedActiveScanRule in 0.003s with 0 message(s) sent and 0 alert(s) raised.
+2026-12-06 23:40:41,806 [ZAP-Scanner-0] INFO  HostProcess - completed host/plugin https://testtarget | SourceCodeDisclosureCve20121823ScanRule in 2.598s with 11 message(s) sent and 0 alert(s) raised.
+2026-12-06 23:40:48,613 [ZAP-Scanner-0] INFO  HostProcess - completed host/plugin https://testtarget | RemoteCodeExecutionCve20121823ScanRule in 6.807s with 32 message(s) sent and 0 alert(s) raised.
+2026-12-06 23:40:56,218 [ZAP-Scanner-0] INFO  HostProcess - completed host/plugin https://testtarget | ExternalRedirectScanRule in 7.604s with 36 message(s) sent and 0 alert(s) raised.
+2026-12-06 23:40:59,820 [ZAP-Scanner-0] INFO  HostProcess - completed host/plugin https://testtarget | ServerSideIncludeScanRule in 3.601s with 16 message(s) sent and 0 alert(s) raised.
+2026-12-06 23:41:03,624 [ZAP-Scanner-0] INFO  HostProcess - completed host/plugin https://testtarget | CrossSiteScriptingScanRule in 3.803s with 17 message(s) sent and 1 alert(s) raised.
+2026-12-06 23:41:04,825 [ZAP-Scanner-0] INFO  HostProcess - completed host/plugin https://testtarget | PersistentXssPrimeScanRule in 1.2s with 4 message(s) sent and 0 alert(s) raised.
+2026-12-06 23:41:08,425 [ZAP-Scanner-0] INFO  HostProcess - completed host/plugin https://testtarget | PersistentXssSpiderScanRule in 3.6s with 16 message(s) sent and 0 alert(s) raised.
+2026-12-06 23:41:08,839 [ZAP-Scanner-0] INFO  HostProcess - completed host/plugin https://testtarget | PersistentXssScanRule in 0.414s with 0 message(s) sent and 0 alert(s) raised.
+2026-12-06 23:41:14,840 [ZAP-Scanner-0] INFO  HostProcess - stopped host/plugin https://testtarget | SqlInjectionScanRule in 6.001s with 29 message(s) sent and 0 alert(s) raised.
+2026-12-06 23:41:15,632 [ZAP-Scanner-0] INFO  HostProcess - completed host https://testtarget in 60.867s with 1 alert(s) raised.
+2026-12-06 23:41:15,633 [Thread-11] INFO  Scanner - scanner with ID 0 completed in 60.884s
+2026-12-06 23:41:16,171 [main ] INFO  CommandLine - Automation plan succeeded!

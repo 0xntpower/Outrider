@@ -75,14 +75,38 @@ COPY --from=runner --chown=65532:65532 /out/mounts/ /
 # the JVM reads under either cgroup version, and running out of it ends ZAP
 # rather than leaving it to limp on. The file is root's and read-only.
 COPY --from=runner /out/jvm/ /home/zap/.ZAP/
+# Firefox, which the Client Spider and the DOM XSS rule drive, gets one
+# hardened configuration for every scan, direct or through Tor: policies.json
+# in the install's distribution directory (/usr/lib/firefox-esr/distribution
+# links to this one), which turns off telemetry, studies, updates, the
+# captive portal check and DNS over HTTPS and locks four preferences, and
+# firefox-prefs.js, which locks the two the Preferences policy refuses,
+# resistFingerprinting and English, in /etc/firefox-esr, which Debian's
+# Firefox reads as default preferences. Checked in this image's Firefox
+# 153.8.0esr under geckodriver, in its chrome context: Services.policies
+# reported its status active with those six policies and no policy error, and
+# each preference held its value, locked, against a profile that set
+# resistFingerprinting off. A page on a host in Europe/Amsterdam then saw
+# Atlantic/Reykjavik, en-US first and no RTCPeerConnection.
+COPY deploy/scanners/zap/policies.json /usr/share/firefox-esr/distribution/policies.json
+COPY deploy/scanners/zap/firefox-prefs.js /etc/firefox-esr/outrider.js
 # ZAP's own home (-dir) is made for each job in the job's work directory, and
-# goes with it.
+# goes with it, and so do its browsers' profiles and caches, whose TMPDIR and
+# XDG_CACHE_HOME the adapter sets there for each job. Selenium Manager sends
+# no usage statistics and fetches no driver, and the JVM and every browser
+# run in UTC.
 ENV OUTRIDER_SCANNER=zap \
-    HOME=/home/zap
-# Upstream's check asks ZAP's API, which a run from the command line never
-# opens.
+    HOME=/home/zap \
+    SE_AVOID_STATS=true \
+    SE_OFFLINE=true \
+    TZ=UTC
+# Upstream's check fetches port 8080, where ZAP's main proxy listens on
+# loopback in a command-line run too and serves its API, which takes only the
+# job's key. ZAP runs only while a job does, so that check would fail an idle
+# container.
 HEALTHCHECK CMD ["/outrider-runner", "healthcheck"]
 # Outrider's user, not the image's own zap (1000). ZAP and its add-ons are
 # world-readable, and ZAP writes only to the job's work directory and to /tmp.
+# The files above are root's and read-only to it.
 USER 65532:65532
 ENTRYPOINT ["/outrider-runner"]

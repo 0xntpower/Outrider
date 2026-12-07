@@ -42,7 +42,8 @@ def run(
 
     env is added to the inherited environment, overriding a variable of the
     same name. stdin_text, when given, is the child's whole stdin, and
-    otherwise its stdin is closed. Raises nothing: a command that
+    otherwise its stdin is closed. The child runs in a session of its own, so
+    a terminal's Ctrl-C does not reach it. Raises nothing: a command that
     cannot start, or runs past timeout_s seconds and is killed, comes back as a
     failed RunResult saying so.
     """
@@ -58,6 +59,12 @@ def run(
             # a TUI probe) must see EOF, not a pipe that never closes.
             stdin=subprocess.DEVNULL if stdin_text is None else None,
             input=stdin_text,
+            # A session of its own, so a terminal's Ctrl-C, which signals the
+            # whole foreground process group, reaches make.py alone. make.py
+            # then stops its children itself, and a child that cleans up, a
+            # test stack's `down`, is not killed halfway. Every child here is
+            # captured and reads no terminal. POSIX only, Windows ignores it.
+            start_new_session=True,
             capture_output=True,
             text=True,
             encoding="utf-8",

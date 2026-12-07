@@ -75,7 +75,7 @@ func (p *Proxy) tunnel(ctx context.Context, w http.ResponseWriter, scanID int64,
 		// The tunnel never opened, so a failed close leaves nothing behind.
 		upstream.Close()
 		p.Logger.ErrorContext(ctx, "cannot take over the client's connection", "host", d.host, "port", d.port, "error", err)
-		http.Error(w, "egress cannot open a tunnel", http.StatusInternalServerError)
+		p.answer(w, "egress cannot open a tunnel", http.StatusInternalServerError)
 		return
 	}
 	t := &tunnel{scanID: scanID, client: client, upstream: upstream, start: time.Now()}

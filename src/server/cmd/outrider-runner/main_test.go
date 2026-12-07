@@ -7,7 +7,6 @@ import (
 	"errors"
 	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -24,16 +23,14 @@ func env(vars map[string]string) func(string) string {
 }
 
 // fakeAdapter answers Check with checkErr. The runner loop never runs in
-// these tests, so the tool itself is never started.
+// these tests, so no step is ever run.
 type fakeAdapter struct {
 	checkErr error
 }
 
-func (*fakeAdapter) Command(context.Context, job.Job, string) (*exec.Cmd, error) {
-	return nil, errors.New("not started in these tests")
+func (*fakeAdapter) Steps(job.Job) ([]runner.Step, error) {
+	return nil, errors.New("not run in these tests")
 }
-func (*fakeAdapter) Progress(string) string { return "" }
-func (*fakeAdapter) ExitOK(code int) bool   { return code == 0 }
 func (*fakeAdapter) Findings(context.Context, job.Job, string) ([]finding.Finding, error) {
 	return nil, nil
 }

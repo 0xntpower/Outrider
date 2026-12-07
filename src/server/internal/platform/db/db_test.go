@@ -1,6 +1,7 @@
 package db_test
 
 import (
+	"bytes"
 	"database/sql"
 	"errors"
 
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"outrider/internal/platform/db"
 )
@@ -307,6 +309,32 @@ func TestMigrateRebuildingATableKeepsItsChildren(t *testing.T) {
 	}
 }
 
+// A scan an earlier build stored, before scans had a route, went out from the
+// host's own address, and reads as direct once the database is migrated. No
+// build before then judged blocks, so it reads as not blocked.
+func TestScanFromBeforeRoutesReadsAsDirect(t *testing.T) {
+	d := open(t)
+	initSQL, err := os.ReadFile("migrations/0001_init.sql")
+	if err != nil {
+		t.Fatalf("read the first migration: %v", err)
+	}
+	if err := db.MigrateFS(t.Context(), d, fstest.MapFS{"0001_init.sql": {Data: initSQL}}); err != nil {
+		t.Fatalf("MigrateFS 0001: %v", err)
+	}
+	exec(t, d, `INSERT INTO sites (id, name, created_at) VALUES (1, 'shop', 1)`)
+	exec(t, d, `INSERT INTO scans (id, site_id, level, has_session, urls, hosts, status, queued_at)
+		VALUES (1, 1, 'safe', 0, '[]', 'shop.example', 'completed', 1)`)
+	if err := db.Migrate(t.Context(), d); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	if got := strs(t, d, `SELECT route FROM scans WHERE id = 1`); !slices.Equal(got, []string{"direct"}) {
+		t.Fatalf("the earlier scan's route = %v, want direct", got)
+	}
+	if got := strs(t, d, `SELECT blocked FROM scans WHERE id = 1`); !slices.Equal(got, []string{""}) {
+		t.Fatalf("the earlier scan's blocked reason = %q, want none", got)
+	}
+}
+
 func TestMigrateFailsAMigrationThatLeavesAnOrphan(t *testing.T) {
 	d := open(t)
 	fsys := fstest.MapFS{
@@ -361,16 +389,20 @@ func TestSchemaHasEveryTable(t *testing.T) {
 		"site_urls": {"site_id", "position", "url"},
 		"scans": {
 			"id", "site_id", "level", "has_session", "urls", "hosts", "status", "error",
-			"queued_at", "started_at", "finished_at",
+			"queued_at", "started_at", "finished_at", "route", "blocked",
 		},
 		"scanner_runs": {"scan_id", "scanner", "state", "phase", "version", "error", "started_at", "finished_at"},
 		"findings": {
 			"id", "scan_id", "fingerprint", "scanner", "rule_id", "host", "title", "severity",
 			"confidence", "cwe", "description", "solution", "refs", "locations", "location_count", "partial",
 		},
-		"dismissals":        {"site_id", "fingerprint", "reason", "created_at"},
-		"refusals":          {"scan_id", "host", "port", "reason"},
-		"schema_migrations": {"version", "applied_at"},
+		"dismissals":          {"site_id", "fingerprint", "reason", "created_at"},
+		"refusals":            {"scan_id", "host", "port", "reason"},
+		"scan_exits":          {"scan_id", "fingerprint", "nickname", "address", "first_seen"},
+		"scan_certificates":   {"scan_id", "host", "port", "sha256"},
+		"secret_keys":         {"name", "value", "created_at"},
+		"spent_confirmations": {"mac", "expires_at"},
+		"schema_migrations":   {"version", "applied_at"},
 	}
 	tables := strs(t, d, `SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite!_%' ESCAPE '!' ORDER BY name`)
 	names := make([]string, 0, len(want))
@@ -395,11 +427,17 @@ func TestSchemaRefusesTextOutsideItsForms(t *testing.T) {
 		`INSERT INTO scans (site_id, level, has_session, urls, hosts, status, queued_at) VALUES (1, 'loud', 0, '[]', '', 'queued', 1)`,
 		`INSERT INTO scans (site_id, level, has_session, urls, hosts, status, queued_at) VALUES (1, 'safe', 0, '[]', '', 'paused', 1)`,
 		`INSERT INTO scans (site_id, level, has_session, urls, hosts, status, queued_at) VALUES (1, 'safe', 2, '[]', '', 'queued', 1)`,
+		`INSERT INTO scans (site_id, level, has_session, urls, hosts, status, queued_at, route) VALUES (1, 'safe', 0, '[]', '', 'queued', 1, 'onion')`,
+		`INSERT INTO scans (site_id, level, has_session, urls, hosts, status, queued_at, route) VALUES (1, 'safe', 0, '[]', '', 'queued', 1, NULL)`,
+		`INSERT INTO scans (site_id, level, has_session, urls, hosts, status, queued_at, blocked) VALUES (1, 'safe', 0, '[]', '', 'queued', 1, NULL)`,
 		// STRICT: a timestamp bound as text, as the driver binds a time.Time.
 		`INSERT INTO scans (site_id, level, has_session, urls, hosts, status, queued_at) VALUES (1, 'safe', 0, '[]', '', 'queued', '2026-12-03 10:00:00')`,
 		// A site that does not exist.
 		`INSERT INTO scans (site_id, level, has_session, urls, hosts, status, queued_at) VALUES (2, 'safe', 0, '[]', '', 'queued', 1)`,
 		`INSERT INTO sites (name, created_at) VALUES ('A', 1)`,
+		// A key is 32 bytes, as a blob.
+		`INSERT INTO secret_keys (name, value, created_at) VALUES ('short', zeroblob(31), 1)`,
+		`INSERT INTO secret_keys (name, value, created_at) VALUES ('text', '0123456789abcdef0123456789abcdef', 1)`,
 	} {
 		if _, err := d.ExecContext(t.Context(), insert); err == nil {
 			t.Errorf("the schema accepted %s", insert)
@@ -419,11 +457,128 @@ func TestDeletingASiteDeletesEverythingUnderIt(t *testing.T) {
 		VALUES (1, 'f', 'zap', '10038', 'shop.example', 'CSP', 'medium', '[]', '[]', 0, 0)`)
 	exec(t, d, `INSERT INTO dismissals (site_id, fingerprint, created_at) VALUES (1, 'f', 1)`)
 	exec(t, d, `INSERT INTO refusals (scan_id, host, port, reason) VALUES (1, '10.0.0.1', 443, 'private')`)
+	exec(t, d, `INSERT INTO scan_exits (scan_id, fingerprint, nickname, address, first_seen)
+		VALUES (1, 'A1B2C3D4E5F60718293A4B5C6D7E8F9012345678', 'ExitAlpha', '198.51.100.23', 1)`)
+	exec(t, d, `INSERT INTO scan_certificates (scan_id, host, port, sha256) VALUES (1, 'shop.example', 443, ?)`,
+		strings.Repeat("a", 64))
 
 	exec(t, d, `DELETE FROM sites WHERE id = 1`)
-	for _, table := range []string{"site_urls", "scans", "scanner_runs", "findings", "dismissals", "refusals"} {
+	for _, table := range []string{
+		"site_urls", "scans", "scanner_runs", "findings", "dismissals", "refusals", "scan_exits", "scan_certificates",
+	} {
 		if n := count(t, d, `SELECT count(*) FROM `+table); n != 0 {
 			t.Errorf("%d rows left in %s after their site was deleted", n, table)
 		}
+	}
+}
+
+// migratedAt opens the database at path and brings its schema up to date.
+// The caller closes it.
+func migratedAt(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	d, err := db.Open(t.Context(), path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := db.Migrate(t.Context(), d); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	return d
+}
+
+func key(t *testing.T, d *sql.DB, name string) []byte {
+	t.Helper()
+	k, err := db.Key(t.Context(), d, name)
+	if err != nil {
+		t.Fatalf("Key(%s): %v", name, err)
+	}
+	return k
+}
+
+func TestKeyIsMadeOnceAndKept(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "outrider.db")
+	d := migratedAt(t, path)
+	first := key(t, d, "mcp-confirm")
+	if len(first) != 32 || bytes.Equal(first, make([]byte, 32)) {
+		t.Fatalf("Key = %x, want 32 random bytes", first)
+	}
+	if second := key(t, d, "mcp-confirm"); !bytes.Equal(second, first) {
+		t.Fatal("a second Key call made another key")
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened := migratedAt(t, path)
+	defer func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}()
+	if after := key(t, reopened, "mcp-confirm"); !bytes.Equal(after, first) {
+		t.Fatal("the key changed when the database was opened again")
+	}
+}
+
+func TestKeysDifferByName(t *testing.T) {
+	d := migrated(t)
+	if bytes.Equal(key(t, d, "a"), key(t, d, "b")) {
+		t.Fatal("the keys a and b are the same")
+	}
+}
+
+// spend is Spend on d, failing the test on an error.
+func spend(t *testing.T, d *sql.DB, mac string, expires, prune time.Time) bool {
+	t.Helper()
+	fresh, err := db.NewSpentConfirmations(d).Spend(t.Context(), mac, expires, prune)
+	if err != nil {
+		t.Fatalf("Spend(%s): %v", mac, err)
+	}
+	return fresh
+}
+
+func TestSpendCountsAConfirmationOnceAcrossARestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "outrider.db")
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	expires := now.Add(24 * time.Hour)
+	d := migratedAt(t, path)
+	if !spend(t, d, "mac-a", expires, now) {
+		t.Fatal("a confirmation never used was spent already")
+	}
+	if spend(t, d, "mac-a", expires, now) {
+		t.Fatal("a confirmation was spent twice")
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened := migratedAt(t, path)
+	defer func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}()
+	if spend(t, reopened, "mac-a", expires, now.Add(time.Hour)) {
+		t.Fatal("a confirmation spent before the database was opened again was spent again after")
+	}
+	if !spend(t, reopened, "mac-b", expires, now) {
+		t.Fatal("another confirmation was spent already")
+	}
+}
+
+func TestSpendDropsOnlyExpiredRecords(t *testing.T) {
+	d := migrated(t)
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	spend(t, d, "ends-at-11", now.Add(time.Hour), now)
+	spend(t, d, "ends-at-12", now.Add(2*time.Hour), now)
+	// At 11:00 the first has expired, to the millisecond, and the second has
+	// not.
+	spend(t, d, "ends-at-13", now.Add(3*time.Hour), now.Add(time.Hour))
+	got := strs(t, d, `SELECT mac FROM spent_confirmations ORDER BY mac`)
+	if want := []string{"ends-at-12", "ends-at-13"}; !slices.Equal(got, want) {
+		t.Fatalf("the records after 11:00 are %v, want %v", got, want)
+	}
+	if spend(t, d, "ends-at-12", now.Add(2*time.Hour), now.Add(time.Hour)) {
+		t.Fatal("a record that had not expired was dropped")
 	}
 }
