@@ -26,7 +26,7 @@ The dashboard answers only requests addressed to `127.0.0.1`, `localhost` or `[:
 
 ## Install with Docker Compose
 
-You need an x86-64 (amd64) host with Docker and the Compose plugin. The containers' memory limits add up to about 7 GB, 4 GB of it ZAP's and 2 GB nuclei's.
+You need an x86-64 (amd64) host with Docker and the Compose plugin. Every install needs the address range `10.234.0.0/29` unused on the host, and scans through Tor need a recent Docker Engine, as [Docker version and address range](#docker-version-and-address-range) explains. The containers' memory limits add up to about 7.5 GB, 4 GB of it ZAP's and 2 GB nuclei's.
 
 Make a directory for Outrider and download `compose.yaml` into it:
 
@@ -97,9 +97,9 @@ The hosts of the start URLs are the site's scope. A scan reaches those exact hos
 
 ### Start a scan
 
-On the site's page, choose **Start a scan**, pick a level, add a session if the scan needs one, and start it. Outrider runs one scan at a time, and a scan started while another runs waits in a queue. ZAP, nuclei and testssl.sh run side by side, and the scan's page shows each one's progress. **Cancel scan** stops them. nuclei and testssl.sh keep what they found so far, marked partial, and ZAP keeps nothing.
+On the site's page, choose **Start a scan**, pick a level and a route, add a session if the scan needs one, and start it. Outrider runs one scan at a time, and a scan started while another runs waits in a queue. ZAP, nuclei and testssl.sh run side by side, and the scan's page shows each one's progress. **Cancel scan** stops them. nuclei and testssl.sh keep what they found so far, marked partial, and ZAP keeps nothing.
 
-ZAP and nuclei each send at most 20 requests a second, 4 at a time, so the site sees about 40 a second from the two. testssl.sh sends few. At that rate a Safe scan of the small test site takes about 13 minutes. A site with more pages or more start URLs takes longer. Each scanner has a time limit that grows with the number of start URLs, and one that runs out ends timed out.
+In a direct scan, ZAP and nuclei each send at most 20 requests a second, 4 at a time, so the site sees about 40 a second from the two. testssl.sh sends few. At that rate a Safe scan of the small test site takes about 13 minutes. A site with more pages or more start URLs takes longer. Each scanner has a time limit that grows with the number of start URLs, and one that runs out ends timed out. [Scanning through Tor](#scanning-through-tor) gives a Tor scan's rate and limits.
 
 If Outrider restarts during a scan, that scan fails with "Outrider restarted mid-scan". A queued scan stays queued, unless it has a session (see [Sessions](#sessions)).
 
@@ -123,7 +123,7 @@ A scan with a session runs over HTTPS only. Every start URL of the site must be 
 
 ### Scope and refused destinations
 
-The scanners sit on a Docker network with no route out. Their only way out is `outrider-egress`, a proxy that admits a connection only to the running scan's hosts and ports, or in an Attack scan to nuclei's out-of-band servers, and only when every address the host resolves to is public. It always refuses private, loopback, link-local and shared (CGNAT, which Tailscale uses) addresses, so neither a DNS record nor a redirect can send a scan into your network.
+The scanners sit on a Docker network with no route out. Their only way out is an egress proxy, `outrider-egress` in a direct scan and `outrider-egress-tor` in a scan through Tor, which admits a connection only to the running scan's hosts and ports, or in an Attack scan to nuclei's out-of-band servers. `outrider-egress` admits one only when every address the host resolves to is public. It always refuses private, loopback, link-local and shared (CGNAT, which Tailscale uses) addresses, so neither a DNS record nor a redirect can send a scan into your network. `outrider-egress-tor` resolves no name: it hands each connection it admits to Tor with the host's name, and the Tor exit resolves it.
 
 When a site redirects to a host you did not name, or a scanner follows a link to one, egress refuses those requests. When that host is on the site's own domain, such as `www.example.com` while you scan `example.com`, the scan's page warns that coverage was cut short and lists the refused destinations, grouped by host, and the export lists them too. To scan such a host, add a start URL on it to the site and scan again. A start URL's host and port that egress cannot connect to is listed the same way, as unreachable, so a site that is down never reads as clean. Hosts on other domains, such as the fonts, analytics and CDN files a page loads, are listed apart under **Not fetched from other sites**, and do not set the warning on their own. A start URL that redirects to another site does cut coverage, since that site's pages were not scanned. As a scan without a session starts, Outrider requests each start URL through egress and lists such a redirect with the warning, naming the start URL and the host it leads to. A scan with a session lists none: that request carries no session, and a start URL that sends a visitor without one to a login on another site does not send the scanners there, since they carry it.
 
@@ -133,11 +133,93 @@ A scan's findings are one list sorted by severity: critical, high, medium, low a
 
 Open a finding to see its details, and choose **Dismiss** to mark it a false positive, with a reason if you want one. A dismissal holds in every scan of the site, later ones included. Dismissed findings move under the **Dismissed** filter, and **Restore** brings one back.
 
-A scan is compared with the site's latest earlier completed scan that matches it on level, on whether it had a session, and on hosts. The **New** filter lists the findings that earlier scan did not have, and **Fixed since the earlier scan** lists the ones it had that are gone. When a scanner did not complete in one of the two scans, its findings are marked **Unknown** instead of new, and it adds nothing to the fixed list. With no such earlier scan, the page says there is nothing to compare with yet.
+A scan is compared with the site's latest earlier completed scan that matches it on level, on route, on whether it had a session, and on hosts. The **New** filter lists the findings that earlier scan did not have, and **Fixed since the earlier scan** lists the ones it had that are gone. When a scanner did not complete in one of the two scans, its findings are marked **Unknown** instead of new, and it adds nothing to the fixed list. With no such earlier scan, the page says there is nothing to compare with yet.
 
 ### Export
 
 **Export report** on a scan's page downloads the scan as one HTML file. It states which scanners ran, at which level, and which did not complete, ahead of the findings. It leaves out the dismissed findings and says how many there were, and it says whether the scan had a session without holding it. The file loads nothing and runs no script, so it reads the same opened from disk. To make a PDF, print it from the browser.
+
+## Scanning through Tor
+
+A scan can leave through Tor instead of from your host's address. On the new scan form, choose **Through Tor** under **Route**, at either level. The scan's requests then leave from Tor exits, and the site never sees your host's address. **Direct**, the default, scans from your host's address. Each Tor scan, and each scanner in it, gets Tor circuits of its own, and Outrider asks Tor for new circuits when a scan ends.
+
+The route shows on the scan's page, in the site's list of scans and in the export. A Tor scan's page also lists the Tor exits its circuits used, which the export leaves out.
+
+Tor connects to the Tor network when Outrider starts, which takes a few minutes. Until it has, Outrider refuses to start a Tor scan and says Tor is not ready.
+
+### What a Tor scan takes
+
+- A Tor scan takes no session. The scanners do not check certificates, so a Tor exit could read a session, and a session names your account anyway. The form turns the **Session** field off, and Outrider refuses a Tor scan that carries one.
+- Its start URLs need host names, not IP addresses. Outrider's Tor client refuses a request for an IP address, so Outrider refuses a Tor scan of a site with a start URL on one, and names each such URL.
+- It takes hours. Each scanner sends 5 requests a second through Tor, 4 at a time, a quarter of the direct rate, so ZAP, nuclei and feroxbuster together send the site about 15 a second. At that rate nuclei's Safe templates alone take about an hour for each start URL. In an Attack scan, katana's browser can reach about 13 requests a second while it loads a page, above the Tor rate.
+- Each scanner's time limit is fixed: 6 hours, and 2 for testssl.sh, however many start URLs the site has. A scanner that runs out of time ends timed out. Outrider runs one scan at a time, so a Tor scan that uses its whole limit keeps the next scan waiting for more than 6 hours.
+- feroxbuster requests the Safe wordlist (4,751 words) at both levels, and an Attack scan still searches each directory it finds. The Attack list's 43,897 words would take about 2.4 hours per directory at 5 a second.
+
+### Blocked scans
+
+Many sites block or challenge Tor. A scan Outrider finds blocked is never shown as clean. Its page, the site's page and the site's list of scans show a blocked warning, and so does the export, with the reason and a note that findings may be missing.
+
+As a Tor scan starts, and again when its scanners finish unless you cancelled it, `outrider-egress-tor` requests each start URL through Tor with a plain GET that carries Tor Browser's user agent. An answer counts as blocked when it is a Cloudflare challenge or a known block or captcha page from Cloudflare, Akamai, Imperva, PerimeterX, Wordfence, Sucuri, AWS WAF, hCaptcha, reCAPTCHA or DataDome. Most of those count only on a 403, 429 or 503, so a page that merely embeds a captcha is no block. A plain 403 is no block either, since sites answer it for private paths. A start URL that gives no answer through Tor, after one retry, counts as blocked.
+
+- Every start URL blocked at the start: the scan fails before any scanner runs, with "Blocked through Tor: the site challenged or refused Tor", or "No start URL answered through Tor" when none answered at all.
+- Some blocked at the start, or any blocked at the end: the scan gets the warning, which names them.
+- If `outrider-egress-tor` cannot probe the start URLs within 10 minutes at the start, the scan fails with "Outrider could not probe the site through Tor" before any scanner runs. A probe that cannot run at the end gives the warning.
+
+When Tor stops in the middle of a scan, nothing falls back to your host's address. The scanners' requests fail, and the end probe reads the start URLs as blocked, or cannot run, and either way the scan gets the warning.
+
+On both routes, ZAP and feroxbuster count how many of their answers were walls: a 403, 429 or 503, and for feroxbuster also each answer in a run of 50 or more that are all the same page, as a wall served with a 200 gives. When walls make half or more of at least 50 answers, or of fewer when every answer was one and a probe found a start URL answering with a 403, 429 or 503, the scan gets the warning too.
+
+What this cannot catch:
+
+- A direct scan probes its start URLs only for redirects to other sites, and is judged by those counts alone. On a direct scan, a block that starts late in the scan, or a wall the site serves as an ordinary page with a 200, can read clean.
+- A firewall that blocks only scanners' user agents lets the probes through, since they send Tor Browser's, so on either route only the counts can show it.
+- A start URL that redirects through a cookie check is judged by the redirect it ends on, and reads as not blocked, since the probes keep no cookies.
+- A start URL that redirects to another site cuts the scan's coverage on either route, as [Scope and refused destinations](#scope-and-refused-destinations) describes.
+
+### Changed certificates
+
+The scanners do not check certificates, so a Tor exit could answer with a certificate of its own and feed the scan false findings. testssl.sh records the certificate each HTTPS host and port serves. When a scan's certificate on a host and port differs from the one the site's latest earlier scan saw there, on either route, the scan's page, the site's page and the export flag **Certificate changed**. A renewal flags it too, so check when the site's certificate was issued. A site's first scan, and a host no earlier scan saw a certificate on, have nothing to compare with.
+
+### What a Tor scan cannot hide
+
+- The site, and a CDN in front of it, sees Tor exits and can tell a scanner from a person.
+- A site you scan both directly and through Tor can link the two kinds of scan by their request pattern. The new scan form says so when the site already has scans of the other route.
+- In an Attack scan, katana's Chromium reports your host's CPU core count to the pages it loads.
+
+### Tor's guards
+
+Tor keeps its state in the `tor-data` volume, which only `outrider-tor` mounts. The state holds Tor's guards, the relays it enters the Tor network through, so across restarts Tor shows your host's address to as few relays as it can. `docker compose down --volumes` deletes the volume, and Tor then picks new guards, so leave the volume in place.
+
+### Docker version and address range
+
+- Docker Engine must be 26.0.0 or later, or 25.0.5 or 23.0.11 or later in those release lines. The scanners and `outrider-egress-tor` sit only on internal networks. Older engines still forward a DNS lookup from such a container to the host's resolvers, so a name a scanner or its browser looked up itself would go out from your network instead of through Tor. `docker version --format '{{.Server.Version}}'` prints your engine's version.
+- The address range `10.234.0.0/29` must be unused on the host. `compose.yaml` pins `tor-link`, the network between `outrider-egress-tor` and `outrider-tor`, to it, with `outrider-tor` at `10.234.0.2` and `outrider-egress-tor` at `10.234.0.3`, because the Tor egress reaches Tor by address and Tor admits only the Tor egress's address. If another Docker network already uses part of the range, `docker compose up` stops with Docker's "Pool overlaps" error, even for an install that never scans through Tor. To move it, put a `compose.override.yaml` beside `compose.yaml`, which Compose reads with it, and change the subnet, both addresses and the three settings that name them, as this example does for `10.234.1.0/29`:
+
+  ```yaml
+  services:
+    outrider-egress-tor:
+      networks:
+        tor-link:
+          ipv4_address: 10.234.1.3
+      environment:
+        OUTRIDER_EGRESS_TOR_SOCKS: "10.234.1.2:9050"
+    outrider-tor:
+      networks:
+        tor-link:
+          ipv4_address: 10.234.1.2
+      environment:
+        OUTRIDER_TOR_SOCKS_ADDRESS: 10.234.1.2
+        OUTRIDER_TOR_CLIENT_ADDRESS: 10.234.1.3
+  networks:
+    tor-link:
+      ipam:
+        config:
+          - subnet: 10.234.1.0/29
+  ```
+
+### Tor's version
+
+`outrider-tor` installs Tor from the Tor Project's package repository, at the version `deploy/scanners/scanners.toml` pins. The repository keeps only its newest build, so each Tor release, and each republish of the repository's signing key, breaks every image build (`python make.py images`) until `/scanner-upgrade` moves the pin. A Tor release shows as apt's `Version '<package>' for 'tor' was not found`, and a new key as a `digest mismatch` on the key's download. This matters only when you build the images.
 
 ## Updating
 
