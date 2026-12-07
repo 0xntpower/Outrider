@@ -12,8 +12,8 @@ it writes at each start, as Tor does, and answers what the server's Tor
 control client sends: the bootstrap phase (always done), the circuit status
 (one BUILT circuit per SOCKS user whose CONNECT it took, each leaving through
 one made-up exit), that exit's router status, and SIGNAL NEWNYM, which it
-prints as a JSON line too. A test reads those lines from the container's log,
-and the fake's own notices go to stderr.
+prints as a JSON line too. A test reads those lines from the container's log
+with read_log, and the fake's own notices go to stderr.
 
 `faketor.py healthcheck` is the image's health probe. It reads the cookie as
 its owner and asks the control socket for the bootstrap phase, since a
@@ -107,6 +107,8 @@ _NOT_ALLOWED = 2
 _HANDSHAKE_TIMEOUT_S = 30.0
 _HEALTHCHECK_TIMEOUT_S = 5.0
 _CHUNK = 64 * 1024
+# What starts each of the fake's notices on stderr, which read_log skips.
+_NOTICE_PREFIX = "faketor: "
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -469,6 +471,46 @@ def main(argv: Sequence[str]) -> int:
     return 0
 
 
+def read_log(text: str) -> list[SocksRequest]:
+    """The CONNECTs the fake printed in text, its container's log, in order.
+    Its notices, the NEWNYM lines and empty lines are skipped.
+
+    Raises:
+        ValueError: a line is none of those and no CONNECT with every field
+            of SocksRequest. The message quotes it.
+    """
+    requests: list[SocksRequest] = []
+    for line in text.splitlines():
+        if not line or line.startswith(_NOTICE_PREFIX):
+            continue
+        try:
+            doc: object = json.loads(line)
+        except json.JSONDecodeError as exc:
+            msg = f"a line of the fake Tor's log is not JSON: {line!r}"
+            raise ValueError(msg) from exc
+        match doc:
+            case {"event": "newnym"}:
+                continue
+            case {
+                "event": "connect",
+                "atyp": int() as atyp,
+                "host": str() as host,
+                "port": int() as port,
+                "user": str() as user,
+                "password": str() as password,
+                "client": str() as client,
+            } if not isinstance(atyp, bool) and not isinstance(port, bool):
+                requests.append(
+                    SocksRequest(
+                        atyp=atyp, host=host, port=port, user=user, password=password, client=client
+                    )
+                )
+            case _:
+                msg = f"a line of the fake Tor's log is no event it prints: {line}"
+                raise ValueError(msg)
+    return requests
+
+
 def _event(doc: dict[str, str | int]) -> None:
     """Print doc as one JSON line on stdout, at once, for a test to read from
     the container's log."""
@@ -476,7 +518,7 @@ def _event(doc: dict[str, str | int]) -> None:
 
 
 def _notice(text: str) -> None:
-    print(f"faketor: {text}", file=sys.stderr, flush=True)
+    print(f"{_NOTICE_PREFIX}{text}", file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":

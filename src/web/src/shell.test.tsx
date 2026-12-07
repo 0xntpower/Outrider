@@ -27,15 +27,20 @@ const scan = {
   id: 9,
   site_id: 1,
   level: "safe",
+  route: "direct",
   has_session: false,
   urls: example.urls,
   hosts: example.hosts,
   status: "completed",
+  blocked_warning: false,
+  blocked_reason: "",
   queued_at: "2026-12-02T09:00:00Z",
   runs: [{ scanner: "zap", state: "completed" }],
   refusals: [],
   third_party: [],
   coverage_warning: false,
+  certificate_changed: false,
+  exits: [],
 }
 
 /** Opens path with the sites Example and Shop saved. */

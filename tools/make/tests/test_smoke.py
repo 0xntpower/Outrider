@@ -1,8 +1,10 @@
+import dataclasses
 import json
+from pathlib import Path
 
 import pytest
 
-from tools.make import container, smoke, teststack
+from tools.make import container, faketor, runner, smoke, teststack
 from tools.make.tests.overridedoc import entry
 
 SUBNETS = teststack.Subnets(
@@ -15,16 +17,22 @@ SUBNETS = teststack.Subnets(
 LABEL = '    labels:\n      outrider-ci-run: "42-1"\n'
 SCANNERS = ("nuclei", "testssl", "zap")
 # The fields every scan view holds, empty.
-EMPTY_VIEW = ', "refusals": [], "third_party": [], "coverage_warning": false'
+EMPTY_VIEW = (
+    ', "refusals": [], "third_party": [], "coverage_warning": false,'
+    ' "route": "direct", "blocked_warning": false, "exits": []'
+)
 # GET /api/v1/scans/{id} on a running scan, as the server answers it.
 RUNNING = {
     "id": 7,
     "site_id": 1,
     "level": "safe",
+    "route": "direct",
     "has_session": False,
     "urls": ["https://testtarget/"],
     "hosts": ["testtarget"],
     "status": "running",
+    "blocked_warning": False,
+    "blocked_reason": "",
     "queued_at": "2026-12-03T10:00:00Z",
     "started_at": "2026-12-03T10:00:01Z",
     "runs": [
@@ -35,6 +43,8 @@ RUNNING = {
     "refusals": [],
     "third_party": [],
     "coverage_warning": False,
+    "certificate_changed": False,
+    "exits": [],
 }
 
 
@@ -232,10 +242,14 @@ def test_parse_scan_reads_the_refusals() -> None:
     assert scan.coverage_warning
 
 
-# Every view holds its refusals, its third-party hosts and its coverage
-# warning, so one without any of them fails smoke rather than reading as a
-# scan that refused nothing and warns of nothing.
-@pytest.mark.parametrize("field", ["refusals", "third_party", "coverage_warning"])
+# Every view holds its refusals, its third-party hosts, its coverage warning,
+# its route, its blocked warning and its exits, so one without any of them
+# fails smoke rather than reading as a scan that refused nothing, warns of
+# nothing, or went through no exit.
+@pytest.mark.parametrize(
+    "field",
+    ["refusals", "third_party", "coverage_warning", "route", "blocked_warning", "exits"],
+)
 def test_parse_scan_rejects_a_view_without_its_refusals_or_warning(field: str) -> None:
     doc = {key: value for key, value in RUNNING.items() if key != field}
     with pytest.raises(ValueError, match="the scan has no"):
@@ -388,3 +402,287 @@ def test_scan_problems_allow_the_third_party_host_alone() -> None:
         "the scan warns that its coverage was cut short",
         "coverage cut short: static.third-party.invalid port 443, host out of scope",
     ]
+
+
+def test_scan_problems_name_a_blocked_warning() -> None:
+    # The test target blocks nothing, so a scan of it that warns of a block,
+    # on either route, means the block detection misjudges a plain site.
+    counts: dict[str, int] = dict.fromkeys(SCANNERS, 1)
+    doc = {**RUNNING, "status": "completed", "blocked_warning": True, "blocked_reason": "walls"}
+    doc["runs"] = [{"scanner": name, "state": "completed"} for name in SCANNERS]
+    assert smoke.scan_problems(smoke.parse_scan(json.dumps(doc)), counts, SCANNERS, []) == [
+        "the scan warns that it was blocked"
+    ]
+
+
+# The fake Tor's exit, as the scan view lists it.
+FAKE_EXIT = {"fingerprint": "A" * 40, "nickname": "fakeexit", "address": "192.0.2.1"}
+
+
+def test_parse_scan_reads_the_route_and_exits() -> None:
+    doc = {**RUNNING, "route": "tor", "blocked_warning": True, "exits": [FAKE_EXIT]}
+    scan = smoke.parse_scan(json.dumps(doc))
+    assert scan.route == "tor"
+    assert scan.blocked_warning
+    assert scan.exits == (
+        smoke.Exit(fingerprint="A" * 40, nickname="fakeexit", address="192.0.2.1"),
+    )
+    direct = smoke.parse_scan(json.dumps(RUNNING))
+    assert direct.route == "direct"
+    assert not direct.blocked_warning
+    assert direct.exits == ()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"route": ""},
+        {"route": 2},
+        {"blocked_warning": "false"},
+        {"exits": {}},
+        {"exits": [{"nickname": "fakeexit", "address": "192.0.2.1"}]},
+        {"exits": [{"fingerprint": "A" * 40, "nickname": None, "address": "192.0.2.1"}]},
+    ],
+)
+def test_parse_scan_rejects_a_route_or_exits_it_cannot_read(fields: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match="the scan has"):
+        smoke.parse_scan(json.dumps({**RUNNING, **fields}))
+
+
+SCAN_ID = 8
+
+
+def test_smoke_starts_the_tor_scan_with_route_tor(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[list[str]] = []
+
+    def answer(cmd: list[str], **_kwargs: object) -> runner.RunResult:
+        sent.append(list(cmd))
+        return runner.RunResult(ok=True, stdout=json.dumps({"id": SCAN_ID, "status": "queued"}))
+
+    monkeypatch.setattr(runner, "run", answer)
+    stack = teststack.Stack(
+        root=Path(), project="outrider-smoke-ab12", argv=(), env={}, subnets=SUBNETS
+    )
+    assert smoke.start_scan(stack, "nginx:test", 3, "tor") == SCAN_ID
+    # The direct scan names no route, which the server reads as direct.
+    assert smoke.start_scan(stack, "nginx:test", 3, "direct") == SCAN_ID
+    tor, direct = sent
+    assert json.loads(tor[tor.index("--post-data") + 1]) == {"level": "safe", "route": "tor"}
+    assert json.loads(direct[direct.index("--post-data") + 1]) == {"level": "safe"}
+    assert tor[-1] == f"http://{teststack.SERVER_ADDRESS}/api/v1/sites/3/scans"
+
+
+NONCE = "0f" * 16
+# The Tor egress's SOCKS password for a probe, a fixed label and no secret.
+PROBE_PASSWORD = "probe"  # noqa: S105
+FAKE_ADDRESS = "10.236.14.2"
+SCANNER_ADDRESS = "10.236.11.5"
+# The Tor egress on tor-link, the fake's one client, and on no scan network.
+TOR_EGRESS_ADDRESS = "10.236.13.3"
+COUNTS: dict[str, int] = dict.fromkeys(SCANNERS, 1)
+
+
+def socks_request(
+    *,
+    atyp: int = 3,
+    host: str = "testtarget",
+    user: str = NONCE,
+    password: str = SCANNER_ADDRESS,
+) -> faketor.SocksRequest:
+    """A CONNECT as the fake Tor records it, from the Tor egress."""
+    return faketor.SocksRequest(
+        atyp=atyp, host=host, port=443, user=user, password=password, client=TOR_EGRESS_ADDRESS
+    )
+
+
+# What a clean Tor scan leaves: the probe's request and a scanner's, both by
+# name and with the scan's nonce, every request to the test target from the
+# fake, no decision of the direct egress, and no session or submission.
+CLEAN = smoke.TorEvidence(
+    socks=(socks_request(password=PROBE_PASSWORD), socks_request()),
+    target_clients=(FAKE_ADDRESS, FAKE_ADDRESS),
+    direct_decisions=0,
+    fake_address=FAKE_ADDRESS,
+    scanner_network=SUBNETS.scan,
+    requests=(teststack.Request(time=1.0, method="GET", uri="/", session="", status=200),),
+)
+
+
+def tor_scan(**fields: object) -> smoke.Scan:
+    """A completed Tor scan as the server answers it, through the fake's
+    exit, with fields changed."""
+    runs = [{"scanner": name, "state": "completed"} for name in SCANNERS]
+    doc = {**RUNNING, "status": "completed", "route": "tor", "runs": runs, "exits": [FAKE_EXIT]}
+    return smoke.parse_scan(json.dumps({**doc, **fields}))
+
+
+def with_socks(*requests: faketor.SocksRequest) -> smoke.TorEvidence:
+    return dataclasses.replace(CLEAN, socks=requests)
+
+
+@pytest.mark.parametrize(
+    ("scan_fields", "evidence", "problem"),
+    [
+        pytest.param(
+            {},
+            with_socks(*CLEAN.socks, socks_request(atyp=1, host="10.236.14.10")),
+            "the fake Tor got a request by address type 1, not by name: 10.236.14.10 port 443",
+            id="address-type-1",
+        ),
+        pytest.param(
+            {},
+            with_socks(*CLEAN.socks, socks_request(host="static.third-party.invalid")),
+            "the fake Tor got a request for a host not in the scan: "
+            "static.third-party.invalid port 443",
+            id="another-host",
+        ),
+        pytest.param(
+            {},
+            with_socks(*CLEAN.socks, socks_request(user="f0" * 16)),
+            "the scan's SOCKS requests carried 2 users, not one",
+            id="second-user",
+        ),
+        pytest.param(
+            {},
+            with_socks(socks_request(user="", password=PROBE_PASSWORD), socks_request(user="")),
+            "a SOCKS request to the fake Tor carried no user",
+            id="no-user",
+        ),
+        pytest.param(
+            {},
+            with_socks(socks_request()),
+            "the fake Tor never saw the probe's password, probe",
+            id="no-probe-password",
+        ),
+        pytest.param(
+            {},
+            with_socks(
+                socks_request(password=PROBE_PASSWORD), socks_request(password=TOR_EGRESS_ADDRESS)
+            ),
+            "the fake Tor saw no scanner's address on 10.236.11.0/24 as a password",
+            id="no-scanner-address",
+        ),
+        pytest.param(
+            {},
+            with_socks(),
+            "the fake Tor got no SOCKS request",
+            id="no-socks",
+        ),
+        pytest.param(
+            {},
+            dataclasses.replace(CLEAN, target_clients=(*CLEAN.target_clients, "10.236.12.3")),
+            "1 of the test target's requests came from 10.236.12.3, not the fake Tor at "
+            "10.236.14.2",
+            id="target-line-from-another-address",
+        ),
+        pytest.param(
+            {},
+            dataclasses.replace(CLEAN, target_clients=()),
+            "the test target logged no request during the Tor scan",
+            id="no-target-line",
+        ),
+        pytest.param(
+            {},
+            dataclasses.replace(CLEAN, direct_decisions=1),
+            "outrider-egress made decisions during the Tor scan: 1",
+            id="direct-egress-decision",
+        ),
+        pytest.param(
+            {"exits": []},
+            CLEAN,
+            "the scan does not list the fake Tor's exit, fakeexit",
+            id="no-exit",
+        ),
+        pytest.param(
+            {"blocked_warning": True},
+            CLEAN,
+            "the scan warns that it was blocked",
+            id="blocked-warning",
+        ),
+        pytest.param(
+            {"route": "direct"},
+            CLEAN,
+            "the scan ran on route direct, not tor",
+            id="direct-route",
+        ),
+        pytest.param(
+            {},
+            dataclasses.replace(
+                CLEAN,
+                requests=(
+                    *CLEAN.requests,
+                    teststack.Request(time=2.0, method="GET", uri="/a", session="s", status=200),
+                ),
+            ),
+            "requests to the test target carried a session: 1, the first GET /a",
+            id="session",
+        ),
+        pytest.param(
+            {},
+            dataclasses.replace(
+                CLEAN,
+                requests=(
+                    teststack.Request(
+                        time=2.0, method="POST", uri="/contact/send", session="", status=200
+                    ),
+                ),
+            ),
+            "the Safe scan submitted a form: POST /contact/send",
+            id="submission",
+        ),
+    ],
+)
+def test_tor_scan_problems_name_each_leak(
+    scan_fields: dict[str, object], evidence: smoke.TorEvidence, problem: str
+) -> None:
+    assert smoke.tor_scan_problems(tor_scan(**scan_fields), COUNTS, SCANNERS, evidence) == [problem]
+
+
+def test_tor_scan_problems_pass_clean_evidence() -> None:
+    assert smoke.tor_scan_problems(tor_scan(), COUNTS, SCANNERS, CLEAN) == []
+    # What scan_problems finds counts too.
+    assert smoke.tor_scan_problems(tor_scan(), {}, SCANNERS, CLEAN) == [
+        f"no finding from {name}" for name in SCANNERS
+    ]
+
+
+def test_target_clients_reads_the_access_log_and_the_error_log_clients() -> None:
+    # A TLS handshake that fails before any request reaches only the error
+    # log, which names its client too.
+    text = (
+        '10.236.14.2 - - [07/Dec/2026:10:00:00 +0000] "GET / HTTP/1.1" 200 512 "-" "Mozilla/5.0"\n'
+        "2026/12/07 10:00:01 [notice] 1#1: signal process started\n"
+        '10.236.12.3 - - [07/Dec/2026:10:00:02 +0000] "GET /?q=1 HTTP/1.1" 200 40 "-" "nuclei"\n'
+        "2026/12/07 10:00:03 [crit] 30#30: *7 SSL_do_handshake() failed while SSL handshaking,"
+        " client: 10.236.12.4, server: 0.0.0.0:443\n"
+    )
+    assert smoke.target_clients(text) == ["10.236.14.2", "10.236.12.3", "10.236.12.4"]
+
+
+def test_target_clients_reads_an_error_line_a_newline_split() -> None:
+    # nginx's error log escapes nothing, so a %0a in a path splits the line,
+    # as nuclei's request for /index.php/%0a did in smoke's Tor scan.
+    text = (
+        '2026/12/07 11:48:30 [error] 30#30: *9 open() "/srv/site/index.php/\n'
+        '" failed (2: No such file or directory), client: 10.236.239.2, server: testtarget,'
+        ' request: "GET /index.php/%0a HTTP/1.1", host: "testtarget"\n'
+        "faketor: nothing a test target prints\n"
+    )
+    assert smoke.target_clients(text) == ["10.236.239.2"]
+
+
+def test_count_decisions_counts_each_decision_line() -> None:
+    decisions = [
+        {"level": "INFO", "msg": "connection allowed", "decision": "allowed"},
+        {"level": "INFO", "msg": "connection refused", "decision": "refused"},
+    ]
+    probe = {"level": "INFO", "msg": "probing start URLs", "scan_id": 2}
+    text = "".join(json.dumps(line) + "\n" for line in [*decisions, probe])
+    assert smoke.count_decisions(text) == len(decisions)
+    assert smoke.count_decisions("") == 0
+
+
+@pytest.mark.parametrize("line", ["connection allowed testtarget:443", "[]"])
+def test_count_decisions_rejects_a_line_that_is_not_a_json_object(line: str) -> None:
+    with pytest.raises(ValueError, match="outrider-egress's log is not"):
+        smoke.count_decisions(line)

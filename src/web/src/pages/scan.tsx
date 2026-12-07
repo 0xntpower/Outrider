@@ -16,9 +16,17 @@ import {
   Show,
   Switch,
 } from "solid-js"
-import { cancelScan, exportPath, getScan, levelNames, scanEnded, scanKey } from "~/api/scans"
+import {
+  cancelScan,
+  exportPath,
+  getScan,
+  levelNames,
+  routeNames,
+  scanEnded,
+  scanKey,
+} from "~/api/scans"
 import { getSite, siteKey } from "~/api/sites"
-import type { Refusal, Run, RunState, ScanView } from "~/api/types"
+import type { Exit, Refusal, Run, RunState, ScanView } from "~/api/types"
 import { Alert, AlertDescription, AlertTitle } from "~/components/primitives/alert"
 import {
   AlertDialog,
@@ -42,18 +50,25 @@ import {
   TableRow,
 } from "~/components/primitives/table"
 import { Button } from "~/components/ui/button"
+import { CertificateChanged } from "~/components/ui/certificate-changed"
 import { Findings } from "~/components/ui/findings"
 import { LoadError } from "~/components/ui/load-error"
-import { Fact, Facts, PageHeader, Section } from "~/components/ui/page"
+import { EmptyState, Fact, Facts, PageHeader, Section } from "~/components/ui/page"
 import { PageTrail, sitesCrumb } from "~/components/ui/page-trail"
-import { FindingMarkBadge, RunStateBadge, ScanStatusBadge } from "~/components/ui/status-badge"
+import {
+  FindingMarkBadge,
+  RunStateBadge,
+  ScanBlockedBadge,
+  ScanStatusBadge,
+} from "~/components/ui/status-badge"
 import { Time } from "~/components/ui/time"
 
 type CancelMutation = UseMutationResult<undefined, Error, number>
 
-/** One scan: its progress per scanner, cancelling it while it runs, the
- *  destinations egress refused, its findings, and its export. The scan is
- *  polled every 2 s until it ends. */
+/** One scan: its progress per scanner, cancelling it while it runs, whether
+ *  it was blocked or saw another certificate, the destinations
+ *  egress refused, its findings, a Tor scan's exits, and its export. The scan
+ *  is polled every 2 s until it ends. */
 export function ScanPage() {
   const params = useParams<{ id: string }>()
   const scanId = () => Number(params.id)
@@ -133,7 +148,14 @@ function ScanBody(props: { scan: ScanView }) {
     <>
       <PageHeader
         title={`${levelNames[props.scan.level]} scan`}
-        status={<ScanStatusBadge status={props.scan.status} />}
+        status={
+          <>
+            <ScanStatusBadge status={props.scan.status} />
+            <Show when={props.scan.blocked_warning}>
+              <ScanBlockedBadge />
+            </Show>
+          </>
+        }
         actions={
           <>
             <a href={exportPath(props.scan.id)} class={buttonVariants({ variant: "secondary" })}>
@@ -164,6 +186,12 @@ function ScanBody(props: { scan: ScanView }) {
         </Alert>
       </Show>
       <ScanOutcome scan={props.scan} />
+      <Show when={props.scan.blocked_warning}>
+        <Blocked reason={props.scan.blocked_reason} error={props.scan.error} />
+      </Show>
+      <Show when={props.scan.certificate_changed}>
+        <CertificateChanged />
+      </Show>
       <ScanFacts scan={props.scan} />
       <Runs scan={props.scan} />
       <Show when={props.scan.coverage_warning}>
@@ -173,7 +201,33 @@ function ScanBody(props: { scan: ScanView }) {
         <OtherSites refused={props.scan.third_party} />
       </Show>
       <Findings scan={props.scan} />
+      <Show when={props.scan.route === "tor"}>
+        <Exits exits={props.scan.exits} ended={scanEnded(props.scan.status)} />
+      </Show>
     </>
+  )
+}
+
+/** That the scan was blocked or could not reach the site, on a scan of any
+ *  status, so its findings never read as the whole site: the server's reason,
+ *  then what that means. The title names no culprit, since a Tor scan that no
+ *  start URL answered, or whose Tor stopped, reads as blocked too. A warn
+ *  alert with a title over what happened, as the coverage warning is, and with
+ *  the scan's other verdicts at the top of the page. The reason is its own
+ *  paragraph, as the server wrote it: a scanner's share reason opens with the
+ *  scanner's name in lower case. A scan that failed blocked at its start has
+ *  the reason as its error, which Scan failed gives, so it shows once. */
+function Blocked(props: { reason: string; error: string | undefined }) {
+  return (
+    <Alert variant="warn">
+      <AlertTitle>This scan was blocked or could not reach the site</AlertTitle>
+      <AlertDescription>
+        <Show when={props.reason !== props.error}>
+          <p>{props.reason}</p>
+        </Show>
+        <p>Findings may be missing, so this is not a clean result.</p>
+      </AlertDescription>
+    </Alert>
   )
 }
 
@@ -244,6 +298,7 @@ function ScanFacts(props: { scan: ScanView }) {
               <For each={props.scan.urls}>{(url) => <li class="wrap-break-word">{url}</li>}</For>
             </ul>
           </Fact>
+          <Fact label="Route">{routeNames[props.scan.route]}</Fact>
           <Fact label="Session">{props.scan.has_session ? "Yes" : "No"}</Fact>
           <Fact label="Queued" class="tabular-nums">
             <Time value={props.scan.queued_at} withTime />
@@ -463,7 +518,8 @@ const unreachable = "unreachable"
 /** What the coverage warning says happened to refused, a scan's refused and
  *  unreachable destinations, and the step that fixes it: a start URL for a
  *  host the owner did not name, a site that answers for one that could not
- *  be reached. */
+ *  be reached. A host a start URL redirects to is out of the scan's scope, so
+ *  it is a refused one, and a start URL on it is the fix too. */
 function coverageText(refused: Refusal[]): string {
   const down = refused.some((r) => r.reason === unreachable)
   const out = refused.some((r) => r.reason !== unreachable)
@@ -476,10 +532,11 @@ function coverageText(refused: Refusal[]): string {
   return "Outrider refused these destinations, so what they serve was not scanned. To scan another host, add a start URL on it."
 }
 
-/** The destinations egress refused or could not reach, grouped by host, so
- *  the owner sees what the site depends on that the scan could not reach. A
- *  start URL's host and port egress could not connect to has the reason
- *  unreachable. */
+/** The destinations egress refused or could not reach, and the hosts on other
+ *  sites the start URLs redirect to, grouped by host, so the owner sees what
+ *  the site depends on that the scan could not reach. A start URL's host and
+ *  port egress could not connect to has the reason unreachable, and a
+ *  redirect's reason names the start URL. */
 function Refusals(props: { refusals: Refusal[] }) {
   const groups = createMemo(() => byHost(props.refusals))
   return (
@@ -524,10 +581,10 @@ function Refusals(props: { refusals: Refusal[] }) {
 }
 
 /** The hosts of other sites egress refused, the fonts, analytics and CDN
- *  files the site's pages ask for, once each in the server's order. Outrider
- *  does not count them as cutting its coverage, so they show in muted text
- *  with no alert, and a note that a start URL redirected to one of them left
- *  that site unscanned. */
+ *  files the site's pages ask for, once each in the server's order. They do
+ *  not cut the scan's coverage on their own, so they show in muted text with
+ *  no alert, and a note that a start URL redirected to another site does,
+ *  which the server lists with the refusals for a scan without a session. */
 function OtherSites(props: { refused: Refusal[] }) {
   const labelId = createUniqueId()
   const hosts = createMemo(() => [...new Set(props.refused.map((r) => r.host))])
@@ -538,9 +595,57 @@ function OtherSites(props: { refused: Refusal[] }) {
         <For each={hosts()}>{(host) => <li class="wrap-anywhere">{host}</li>}</For>
       </ul>
       <p>
-        Not counted as cutting coverage. If a start URL redirects to one of these sites, that site's
-        pages were not scanned.
+        These alone do not cut coverage. A start URL that redirects to another site does, and a scan
+        without a session lists it above.
       </p>
     </div>
+  )
+}
+
+/** The Tor exits a Tor scan's circuits used, in the order first seen: the
+ *  addresses the site saw instead of this server's. A running scan's samples
+ *  add to them, so while it runs none may be recorded yet. An exit that had
+ *  left Tor's consensus when Outrider asked for it has no address. */
+function Exits(props: { exits: Exit[]; ended: boolean }) {
+  return (
+    <Section title="Tor exits">
+      <Show
+        when={props.exits.length > 0}
+        fallback={<EmptyState>{props.ended ? "None recorded." : "None recorded yet."}</EmptyState>}
+      >
+        {/* A sheet under the heading, a ruled row per exit at every width. */}
+        <div class="border-t">
+          <Table sheet>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Nickname</TableHead>
+                <TableHead>Fingerprint</TableHead>
+                <TableHead>Address</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <For each={props.exits} keyed={(exit) => exit.fingerprint}>
+                {(exit) => (
+                  <TableRow>
+                    <TableCell class="font-medium wrap-anywhere">{exit().nickname}</TableCell>
+                    <TableCell data-label="Fingerprint" class="font-mono wrap-anywhere">
+                      {exit().fingerprint}
+                    </TableCell>
+                    <TableCell data-label="Address" class="font-mono wrap-anywhere">
+                      <Show
+                        when={exit().address !== ""}
+                        fallback={<span class="font-sans text-muted-foreground">Not known</span>}
+                      >
+                        {exit().address}
+                      </Show>
+                    </TableCell>
+                  </TableRow>
+                )}
+              </For>
+            </TableBody>
+          </Table>
+        </div>
+      </Show>
+    </Section>
   )
 }

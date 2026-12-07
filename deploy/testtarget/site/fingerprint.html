@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Browser check</title>
+</head>
+<body>
+<h1>Browser check</h1>
+<p>What this browser shows a page about the machine it runs on.</p>
+<p><a href="/">Home</a></p>
+<script>
+// Probe: what a browser shows a page about its host, sent to /fingerprint as
+// a GET query, which the request log keeps whole: the time zone, the
+// languages in order, and the ICE candidates a peer connection gathers in up
+// to two seconds, none where the browser has no RTCPeerConnection, as
+// Firefox with WebRTC off has none. check repeats the three as a JSON array,
+// so the contract test tells the page's request from a scanner's replay of
+// it with one value changed.
+const candidates = []
+let sent = false
+function send() {
+  if (sent) {
+    return
+  }
+  sent = true
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
+  const languages = Array.from(navigator.languages)
+  const query = new URLSearchParams({ timeZone })
+  for (const language of languages) {
+    query.append('languages', language)
+  }
+  for (const candidate of candidates) {
+    query.append('iceCandidates', candidate)
+  }
+  query.append('check', JSON.stringify([timeZone, languages, candidates]))
+  fetch('/fingerprint?' + query)
+}
+if (typeof RTCPeerConnection === 'function') {
+  const peer = new RTCPeerConnection()
+  // A null candidate ends the gathering, which is soon without ICE servers.
+  peer.onicecandidate = (event) => {
+    if (event.candidate === null) {
+      send()
+    } else if (event.candidate.candidate) {
+      candidates.push(event.candidate.candidate)
+    }
+  }
+  peer.createDataChannel('probe')
+  peer.createOffer().then((offer) => peer.setLocalDescription(offer))
+  setTimeout(send, 2000)
+} else {
+  send()
+}
+</script>
+</body>
+</html>
