@@ -14,6 +14,7 @@ import (
 
 	"outrider/internal/finding"
 	"outrider/internal/scanner/job"
+	"outrider/internal/scanner/runner"
 	"outrider/internal/scanner/testssl"
 )
 
@@ -526,6 +527,104 @@ func TestFindingsRefusesMalformedResults(t *testing.T) {
 			writeResults(t, work, e)
 			if _, err := testssl.New().Findings(t.Context(), testJob("https://site.example:8443/"), work); err == nil {
 				t.Fatal("Findings accepted the entry")
+			}
+		})
+	}
+}
+
+// The runner reaches Observe through runner.Observer alone, so a signature
+// that drifts from it would drop every certificate without a word.
+var _ runner.Observer = testssl.Adapter{}
+
+// The test target served one certificate, which testssl.sh fingerprints
+// under cert_fingerprintSHA256 in uppercase hex. The fixture's value is the
+// SHA-256 of the certificate its cert entry holds.
+func TestObserveReadsTheCertificateFingerprint(t *testing.T) {
+	work := workWith(t, "testtarget_p443.json")
+	got, err := testssl.New().Observe(t.Context(), testJob("https://testtarget/"), work)
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	want := job.Observations{Certificates: []job.Certificate{
+		{Host: "testtarget", Port: 443, SHA256: "12d6709824da3326b5d40afafc934896f3394c57130cff6eac1117538c2a93f4"},
+	}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Observe = %+v, want %+v", got, want)
+	}
+}
+
+// A host that serves several certificates, as one with an RSA and an ECDSA
+// key does, has testssl.sh fingerprint each under cert_fingerprintSHA256
+// <hostCert#n>, and each is a certificate it served. The fingerprints of
+// their intermediates are not. The fixture is shaped after testssl.sh
+// 3.2.5's output for such a host, since the test target serves one.
+func TestObserveSeesEveryCertificateOfAHost(t *testing.T) {
+	work := workWith(t, "twocerts_p443.json")
+	got, err := testssl.New().Observe(t.Context(), testJob("https://site.example/"), work)
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	want := job.Observations{Certificates: []job.Certificate{
+		{Host: "site.example", Port: 443, SHA256: "ccbf76d20974e563eb51d22ff1171a30472e0ae643b17863befd53614e7fefad"},
+		{Host: "site.example", Port: 443, SHA256: "bac57df66fe6368188d1d4521bcffaecee76a03a50ff297a13439f7164de0a5f"},
+	}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Observe = %+v, want %+v", got, want)
+	}
+}
+
+// A job with no https URL leaves testssl.sh nothing to test, so it saw no
+// certificate, which is no error.
+func TestObserveOfARunWithoutHTTPSIsEmpty(t *testing.T) {
+	got, err := testssl.New().Observe(t.Context(), testJob("http://site.example/"), t.TempDir())
+	if err != nil || !reflect.DeepEqual(got, job.Observations{}) {
+		t.Fatalf("Observe = %+v, %v, want nothing observed", got, err)
+	}
+}
+
+// A certificate list goes on the job's status as Observe returns it, so
+// Observe refuses one it cannot vouch for whole: a fingerprint that is not
+// SHA-256, a certificate of a host and port the job never named, and a
+// results file it cannot read to its end.
+func TestObserveRefusesWhatItCannotTrust(t *testing.T) {
+	sum := strings.Repeat("AB", 32)
+	for name, c := range map[string]struct {
+		url     string
+		entries []string
+		cut     bool
+		says    string
+	}{
+		"not hex": {
+			url: "https://site.example:8443/", entries: []string{entry("cert_fingerprintSHA256", "INFO", "", "", "ZZ"+sum[2:])},
+			says: "site.example:8443: entry cert_fingerprintSHA256: encoding/hex: invalid byte",
+		},
+		"a SHA-1 fingerprint": {
+			url: "https://site.example:8443/", entries: []string{entry("cert_fingerprintSHA256", "INFO", "", "", sum[:40])},
+			says: "site.example:8443: entry cert_fingerprintSHA256 holds 20 bytes, not a SHA-256 fingerprint",
+		},
+		"another target": {
+			url: "https://site.example/", entries: []string{entry("cert_fingerprintSHA256", "INFO", "", "", sum)},
+			says: "entry cert_fingerprintSHA256 is about site.example:8443, which is not one of the job's targets",
+		},
+		"a cut file": {url: "https://testtarget/", cut: true, says: "testtarget_p443.json ends early"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			work := t.TempDir()
+			if c.cut {
+				b, err := os.ReadFile(filepath.Join("testdata", "testtarget_p443.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				// The cut falls after the certificate's entries, which a
+				// partial read would report as all the host served.
+				if err := os.WriteFile(filepath.Join(work, "testtarget_p443.json"), b[:len(b)*3/4], 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeResults(t, work, c.entries...)
+			}
+			if got, err := testssl.New().Observe(t.Context(), testJob(c.url), work); err == nil || !strings.Contains(err.Error(), c.says) {
+				t.Fatalf("Observe = %+v, %v, want an error saying %q", got, err, c.says)
 			}
 		})
 	}
