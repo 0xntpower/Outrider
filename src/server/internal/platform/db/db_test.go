@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"outrider/internal/platform/db"
 )
@@ -369,10 +370,11 @@ func TestSchemaHasEveryTable(t *testing.T) {
 			"id", "scan_id", "fingerprint", "scanner", "rule_id", "host", "title", "severity",
 			"confidence", "cwe", "description", "solution", "refs", "locations", "location_count", "partial",
 		},
-		"dismissals":        {"site_id", "fingerprint", "reason", "created_at"},
-		"refusals":          {"scan_id", "host", "port", "reason"},
-		"secret_keys":       {"name", "value", "created_at"},
-		"schema_migrations": {"version", "applied_at"},
+		"dismissals":          {"site_id", "fingerprint", "reason", "created_at"},
+		"refusals":            {"scan_id", "host", "port", "reason"},
+		"secret_keys":         {"name", "value", "created_at"},
+		"spent_confirmations": {"mac", "expires_at"},
+		"schema_migrations":   {"version", "applied_at"},
 	}
 	tables := strs(t, d, `SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite!_%' ESCAPE '!' ORDER BY name`)
 	names := make([]string, 0, len(want))
@@ -485,5 +487,61 @@ func TestKeysDifferByName(t *testing.T) {
 	d := migrated(t)
 	if bytes.Equal(key(t, d, "a"), key(t, d, "b")) {
 		t.Fatal("the keys a and b are the same")
+	}
+}
+
+// spend is Spend on d, failing the test on an error.
+func spend(t *testing.T, d *sql.DB, mac string, expires, now time.Time) bool {
+	t.Helper()
+	fresh, err := db.NewSpentConfirmations(d).Spend(t.Context(), mac, expires, now)
+	if err != nil {
+		t.Fatalf("Spend(%s): %v", mac, err)
+	}
+	return fresh
+}
+
+func TestSpendCountsAConfirmationOnceAcrossARestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "outrider.db")
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	expires := now.Add(24 * time.Hour)
+	d := migratedAt(t, path)
+	if !spend(t, d, "mac-a", expires, now) {
+		t.Fatal("a confirmation never used was spent already")
+	}
+	if spend(t, d, "mac-a", expires, now) {
+		t.Fatal("a confirmation was spent twice")
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened := migratedAt(t, path)
+	defer func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}()
+	if spend(t, reopened, "mac-a", expires, now.Add(time.Hour)) {
+		t.Fatal("a confirmation spent before the database was opened again was spent again after")
+	}
+	if !spend(t, reopened, "mac-b", expires, now) {
+		t.Fatal("another confirmation was spent already")
+	}
+}
+
+func TestSpendDropsOnlyExpiredRecords(t *testing.T) {
+	d := migrated(t)
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	spend(t, d, "ends-at-11", now.Add(time.Hour), now)
+	spend(t, d, "ends-at-12", now.Add(2*time.Hour), now)
+	// At 11:00 the first has expired, to the millisecond, and the second has
+	// not.
+	spend(t, d, "ends-at-13", now.Add(3*time.Hour), now.Add(time.Hour))
+	got := strs(t, d, `SELECT mac FROM spent_confirmations ORDER BY mac`)
+	if want := []string{"ends-at-12", "ends-at-13"}; !slices.Equal(got, want) {
+		t.Fatalf("the records after 11:00 are %v, want %v", got, want)
+	}
+	if spend(t, d, "ends-at-12", now.Add(2*time.Hour), now.Add(time.Hour)) {
+		t.Fatal("a record that had not expired was dropped")
 	}
 }
