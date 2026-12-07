@@ -63,9 +63,7 @@ func apiRoutes(t *testing.T) map[string]bool {
 				return err
 			}
 			ast.Inspect(file, func(n ast.Node) bool {
-				pattern, ok := routePattern(t, fset, n)
-				// A pattern is a method, a space and a path, or a path alone.
-				if ok && strings.HasPrefix(pattern[strings.IndexByte(pattern, ' ')+1:], "/api/") {
+				if pattern, ok := routePattern(t, fset, n); ok && isAPIPattern(pattern) {
 					found[pattern] = true
 				}
 				return true
@@ -79,8 +77,21 @@ func apiRoutes(t *testing.T) map[string]bool {
 	return found
 }
 
+// isAPIPattern reports whether a route pattern takes a path under /api/. It
+// does not parse the pattern, so a method and path split by a tab or by two
+// spaces, or a path behind a host, all of which ServeMux takes, still count,
+// and must be in a map as they are written.
+func isAPIPattern(pattern string) bool {
+	return strings.Contains(pattern, "/api/")
+}
+
 // routePattern is the pattern n registers when n is a call of Handle or
 // HandleFunc, and fails the test when that pattern is not a string literal.
+//
+// It takes every call by those names, a slog.Handler's Handle too. A Handle
+// method on warnAndAbove in server.go that calls h.Handler.Handle(ctx, r)
+// would fail here as a route pattern that is not a string literal. Tell that
+// call apart by its receiver then, rather than drop the check.
 func routePattern(t *testing.T, fset *token.FileSet, n ast.Node) (string, bool) {
 	t.Helper()
 	call, ok := n.(*ast.CallExpr)
@@ -102,6 +113,25 @@ func routePattern(t *testing.T, fset *token.FileSet, n ast.Node) (string, bool) 
 		return "", false
 	}
 	return pattern, true
+}
+
+func TestAPIPatternsCountHoweverTheyAreWritten(t *testing.T) {
+	for pattern, want := range map[string]bool{
+		"GET /api/v1/x":     true,
+		"GET\t/api/v1/x":    true,
+		"GET  /api/v1/x":    true,
+		"GET host/api/v1/x": true,
+		"/api/v1/x":         true,
+		"GET /api/":         true,
+		"GET /healthz":      false,
+		"POST /mcp":         false,
+		"GET /":             false,
+		"GET /apiary":       false,
+	} {
+		if got := isAPIPattern(pattern); got != want {
+			t.Errorf("isAPIPattern(%q) = %v, want %v", pattern, got, want)
+		}
+	}
 }
 
 func TestEveryAPIRouteHasATool(t *testing.T) {
