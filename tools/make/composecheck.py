@@ -20,6 +20,10 @@ only way out to Tor:
   no volume the layout does not list. No service takes another container's
   volumes through volumes_from. The mounts are the access control between
   the server and the containers it shares no network with.
+- No service mounts anything but named volumes, except outrider's binds of
+  its state directory at /data and of the host's time zone, so no container
+  reaches a host path such as the Docker socket. compose renders a service's
+  tmpfs apart from its mounts.
 - No service but outrider sets a time zone, locale or proxy variable or mounts
   the host's time zone, so the scanners' browsers look the same on both
   routes and no tool goes around egress.
@@ -79,6 +83,10 @@ _SERVER_ONLY_VARIABLES = frozenset(
 )
 _LOCALE_PREFIX = "LC_"
 _SERVER_ONLY_MOUNTS = frozenset({"/etc/localtime", "/etc/timezone"})
+# The one mount kind the layout takes, and the targets outrider alone may bind
+# from the host: its state directory and the host's time zone.
+_VOLUME = "volume"
+_SERVER_BINDS = frozenset({"/data"}) | _SERVER_ONLY_MOUNTS
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +132,7 @@ def problems(config: Mapping[str, object]) -> list[str]:
     found += _tor_link_problems(by_name, networks.get(TOR_LINK))
     found += _mode_problems(by_name)
     found += _volume_problems(services, declared)
+    found += _mount_kind_problems(services)
     found += _server_only_problems(services)
     return found
 
@@ -206,7 +215,7 @@ def _volume_problems(services: Iterable[_Service], declared: set[str]) -> list[s
                 "container's volumes past the layout"
             )
         for mount in service.mounts:
-            if mount.kind == "volume" and mount.source:
+            if mount.kind == _VOLUME and mount.source:
                 mounted.setdefault(mount.source, set()).add((service.name, mount.read_only))
     want = dict(_VOLUMES)
     for name in sorted(declared | set(mounted)):
@@ -226,6 +235,17 @@ def _volume_problems(services: Iterable[_Service], declared: set[str]) -> list[s
     if _TOR_DATA not in declared:
         found.append(f"volume {_TOR_DATA} is not a named volume the file declares")
     return found
+
+
+def _mount_kind_problems(services: Iterable[_Service]) -> list[str]:
+    return [
+        f"service {service.name} mounts {mount.source or 'nothing'} at {mount.target} as a "
+        f"{mount.kind} mount, and the layout mounts only named volumes"
+        for service in services
+        for mount in service.mounts
+        if mount.kind != _VOLUME
+        and not (service.name == SERVER and mount.kind == "bind" and mount.target in _SERVER_BINDS)
+    ]
 
 
 def _server_only_problems(services: Iterable[_Service]) -> list[str]:

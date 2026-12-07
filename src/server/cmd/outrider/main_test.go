@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -743,6 +744,54 @@ func TestScanStartQueuesADirectScan(t *testing.T) {
 		t.Fatalf("scan_start started %+v, want %+v", answer.Scan, want)
 	}
 	// The scan is stored that way, as the API reads it back.
+	rec := serveLoopback(handler, http.MethodGet, "/api/v1/scans/"+strconv.FormatInt(want.ID, 10))
+	var stored queuedScan
+	if err := json.Unmarshal(rec.Body.Bytes(), &stored); rec.Code != http.StatusOK || err != nil || stored != want {
+		t.Fatalf("GET the scan = %d %s, want 200 with %+v", rec.Code, rec.Body, want)
+	}
+}
+
+// confirmation finds the confirmation in scan_start's question.
+var confirmation = regexp.MustCompile(`"confirm": "([^"]*)"`)
+
+// An attack scan_start goes through the real API: the first call asks the
+// owner and starts nothing, and the call again with its confirmation sends
+// the start body the real route takes as confirmed, which queues the scan at
+// attack.
+func TestScanStartQueuesAnAttackScanOnItsConfirmation(t *testing.T) {
+	handler := testServer(t, slog.New(slog.DiscardHandler)).Handler
+	session := mcpSession(t, handler)
+	saved := callTool(t, session, "site_change",
+		map[string]any{"action": "create", "name": "Shop", "urls": []string{"https://shop.example/"}})
+	var site struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(saved), &site); err != nil || site.ID == 0 {
+		t.Fatalf("site_change create = %s (%v), want the site", saved, err)
+	}
+	args := map[string]any{"site": site.ID, "level": "attack"}
+
+	asked := callTool(t, session, "scan_start", args)
+	m := confirmation.FindStringSubmatch(asked)
+	if len(m) != 2 || !strings.Contains(asked, "Start an Attack scan of Shop through a direct connection?") {
+		t.Fatalf("scan_start at attack = %q, want the question with a confirmation", asked)
+	}
+	if rec := serveLoopback(handler, http.MethodGet, "/api/v1/sites/"+strconv.FormatInt(site.ID, 10)+"/scans"); rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != "[]" {
+		t.Fatalf("the site's scans after the question = %d %s, want none", rec.Code, rec.Body)
+	}
+
+	args["confirm"] = m[1]
+	started := callTool(t, session, "scan_start", args)
+	var answer struct {
+		Scan queuedScan `json:"scan"`
+	}
+	if err := json.Unmarshal([]byte(started), &answer); err != nil || answer.Scan.ID == 0 {
+		t.Fatalf("scan_start with its confirmation = %s (%v), want the scan", started, err)
+	}
+	want := queuedScan{ID: answer.Scan.ID, Level: "attack", Route: "direct", Status: "queued"}
+	if answer.Scan != want {
+		t.Fatalf("scan_start started %+v, want %+v", answer.Scan, want)
+	}
 	rec := serveLoopback(handler, http.MethodGet, "/api/v1/scans/"+strconv.FormatInt(want.ID, 10))
 	var stored queuedScan
 	if err := json.Unmarshal(rec.Body.Bytes(), &stored); rec.Code != http.StatusOK || err != nil || stored != want {

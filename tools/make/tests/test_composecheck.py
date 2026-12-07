@@ -54,8 +54,8 @@ def server(*extra: Doc, environment: Mapping[str, str | None] | None = None) -> 
     return service(on("default"), mounts, environment or {"OUTRIDER_HOSTS": ""})
 
 
-def egress(environment: Mapping[str, str | None] | None = None) -> Doc:
-    mounts = [volume("scope", "/scope", read_only=True), volume("egress-log", "/log")]
+def egress(*extra: Doc, environment: Mapping[str, str | None] | None = None) -> Doc:
+    mounts = [volume("scope", "/scope", read_only=True), volume("egress-log", "/log"), *extra]
     return service(on("scan", "outbound"), mounts, environment)
 
 
@@ -276,6 +276,31 @@ def test_volume_outside_the_layout_is_a_problem(*, mounted: bool) -> None:
     assert naming(composecheck.problems(config), "volume shared")
 
 
+DOCKER_SOCKET = bind("/var/run/docker.sock", "/var/run/docker.sock")
+
+
+@pytest.mark.parametrize(
+    ("name", "doc"),
+    [
+        ("outrider-zap", scanner("zap", DOCKER_SOCKET)),
+        ("outrider-egress", egress(DOCKER_SOCKET)),
+        ("outrider-egress-tor", egress_tor(DOCKER_SOCKET)),
+        ("outrider-tor", tor(volume("tor-data", "/var/lib/tor"), DOCKER_SOCKET)),
+        ("outrider", server(DOCKER_SOCKET)),
+    ],
+    ids=["scanner", "egress", "egress-tor", "tor", "server"],
+)
+def test_docker_socket_bind_is_a_problem(name: str, doc: Doc) -> None:
+    found = composecheck.problems(conforming({name: doc}))
+    assert naming(found, name, "/var/run/docker.sock")
+
+
+@pytest.mark.parametrize("target", ["/etc/localtime", "/etc/timezone"])
+def test_zone_mount_on_the_server_is_allowed(target: str) -> None:
+    config = conforming({"outrider": server(bind(target, target))})
+    assert composecheck.problems(config) == []
+
+
 def test_volumes_from_is_a_problem() -> None:
     # compose keeps volumes_from as its own key, apart from the mounts.
     zap = scanner("zap")
@@ -328,7 +353,7 @@ def test_egress_tor_not_in_tor_mode_is_a_problem() -> None:
 
 @pytest.mark.parametrize("name", ["OUTRIDER_EGRESS_MODE", "OUTRIDER_EGRESS_TOR_SOCKS"])
 def test_tor_variable_on_the_direct_egress_is_a_problem(name: str) -> None:
-    config = conforming({"outrider-egress": egress({name: ""})})
+    config = conforming({"outrider-egress": egress(environment={name: ""})})
     assert naming(composecheck.problems(config), "outrider-egress", name)
 
 

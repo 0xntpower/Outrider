@@ -370,7 +370,7 @@ def completed_scan(
 
 
 def test_scan_problems_name_a_form_submission() -> None:
-    # Smoke scans at Safe, which never submits a form.
+    # Smoke scans at Safe, which posts no form.
     counts: dict[str, int] = dict.fromkeys(SCANNERS, 1)
     posted = teststack.Request(time=1.5, method="POST", uri="/contact/send", session="", status=200)
     [problem] = smoke.scan_problems(completed_scan([]), counts, SCANNERS, [posted])

@@ -231,8 +231,8 @@ func wantClientSpider(t *testing.T, p plan, minutes int, urls ...string) {
 }
 
 // The Client Spider fills in and submits every form it finds, and ZAP's
-// client add-on has no option that stops it. Safe never submits a form, so
-// a Safe plan crawls with the traditional spider alone.
+// client add-on has no option that stops it. Safe posts no form, so a Safe
+// plan crawls with the traditional spider alone.
 func TestPlanSafeLeavesTheClientSpiderOut(t *testing.T) {
 	j := testJob(job.Safe, 40*time.Minute, "https://site.example/")
 	j.Headers = job.Headers{{Name: "Cookie", Value: "session=s3cr3t"}}

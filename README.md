@@ -144,7 +144,7 @@ A scan with a session keeps off logout paths, URLs with logout, logoff, signout 
 A scan with a session still has these limits:
 
 - katana fills in no form when the scan has a session, so an Attack scan with one can find less behind forms than one without.
-- katana's crawl can still end the session by clicking an `<input type="submit">` logout button, which submits its form to the logout path, or by following a redirect from a page in scope into a logout path. ZAP's crawls cannot: its spider skips logout paths, and ZAP answers its Client Spider's request to one itself.
+- katana's crawl can still end the session by clicking an `<input type="submit">` logout button, which submits its form to the logout path, or by following a redirect from a page in scope into a logout path. ZAP's crawls cannot: its spider skips logout paths, and ZAP answers its Client Spider's request to one itself. A logout path with none of the words above, such as `/session/end`, is not kept off: any scanner's request to it ends the session, and so does ZAP's spider or katana submitting its form at Attack.
 - Either browser crawl can end the session through a control with no logout text that logs out through a script.
 - `delete`, `remove`, `unsubscribe` and words like them stay in feroxbuster's wordlists, so it requests those paths with the session.
 - Outrider does not notice when the session expires during the scan and the site sends the scanners to an identity provider's login, so the rest of the scan runs logged out.
