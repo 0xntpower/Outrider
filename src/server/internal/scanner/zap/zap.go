@@ -9,8 +9,8 @@
 // since the scan network resolves none. ZAP runs with -silent, so it never
 // checks for updates or news, and the plan installs no add-on: the image's
 // own are all it has. ZAP's home, which holds its session database and the
-// replacer rules that carry a session, is made in the work directory for
-// each job and goes with it.
+// replacer rules that carry a session, and its browsers' profiles and caches
+// are made in the work directory for each job and go with it.
 //
 // ZAP writes its report at the end of the plan, even when the plan stops
 // early. A run that leaves none, as one the runner stops does, has no
@@ -20,6 +20,7 @@ package zap
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,6 +57,14 @@ const (
 	reportFile = "report.json"
 	// homeDir, in the work directory, is ZAP's home for the job.
 	homeDir = "home"
+	// tmpDir and cacheDir, in the work directory, are the TMPDIR and
+	// XDG_CACHE_HOME of ZAP's run. geckodriver makes each Firefox profile
+	// under TMPDIR, and Firefox keeps its cache under XDG_CACHE_HOME, which
+	// it must be able to write or it never finishes starting. In the image's
+	// /tmp both would outlive the job, a job the runner stopped included, and
+	// carry the cookies a site set to the next one.
+	tmpDir   = "tmp"
+	cacheDir = "cache"
 	// passiveLeftFile, in the work directory, is where the plan's script
 	// writes how many records the passive scan had left once its wait ended.
 	passiveLeftFile = "passive-left.txt" //nolint:gosec // G101: a file's name, whose "pass" in passive the rule reads as a password, and no credential
@@ -157,11 +166,19 @@ func (a Adapter) Steps(j job.Job) ([]runner.Step, error) {
 	}}, nil
 }
 
-// Command writes the job's plan and ZAP's home into the work directory, and
-// returns the ZAP run of that plan. Every request goes through the job's
-// proxy, at most the job's requests a second. The active scan takes one host
-// at a time, so its threads per host bound what it has in flight, as the
-// spider's threads bound what the spider has.
+// Command writes the job's plan, ZAP's home and its browsers' directories
+// (tmpDir, cacheDir) into the work directory, and returns the ZAP run of that
+// plan. Every request goes through the job's proxy, at most the job's requests
+// a second. The active scan takes one host at a time, so its threads per host
+// bound what it has in flight, as the spider's threads bound what the spider
+// has.
+//
+// At Attack the Client Spider's proxy serves ZAP's API to its browser, which
+// runs the site's own scripts, and the API would hand a script the replacer's
+// rules, which carry the session. So every API call takes a key of the job's
+// own, 128 random bits on ZAP's command line, which the runner never logs,
+// and in ZAP's home, which goes with the job. Neither a key that is off nor
+// safe operations without one let a call past it.
 func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, error) {
 	host, port, err := j.ProxyAddress()
 	if err != nil {
@@ -178,12 +195,21 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 	if err := os.Mkdir(home, 0o700); err != nil {
 		return nil, fmt.Errorf("create ZAP's home: %w", err)
 	}
+	tmp, cache := filepath.Join(work, tmpDir), filepath.Join(work, cacheDir)
+	for _, dir := range []string{tmp, cache} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("create a directory for ZAP's browsers: %w", err)
+		}
+	}
 	planPath := filepath.Join(work, planFile)
 	if err := os.WriteFile(planPath, p, 0o600); err != nil {
 		return nil, fmt.Errorf("write the plan: %w", err)
 	}
 	args := []string{"-cmd", "-silent", "-dir", home, "-autorun", planPath}
 	for _, c := range []string{
+		"api.disablekey=false",
+		"api.nokeyforsafeops=false",
+		"api.key=" + rand.Text(),
 		"network.connection.httpProxy.enabled=true",
 		"network.connection.httpProxy.host=" + host,
 		"network.connection.httpProxy.port=" + port,
@@ -207,6 +233,7 @@ func (Adapter) Command(_ context.Context, j job.Job, work string) (*exec.Cmd, er
 	// session is in the plan alone.
 	cmd := exec.Command(tool, args...) //nolint:gosec,noctx // gosec G204: see above. noctx: the runner owns the process and stops it itself, ctx bounds only this preparation
 	cmd.Dir = work
+	cmd.Env = append(os.Environ(), "TMPDIR="+tmp, "XDG_CACHE_HOME="+cache)
 	return cmd, nil
 }
 

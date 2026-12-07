@@ -34,7 +34,10 @@
 # session. A Safe job runs no crawl, so it asks for neither form's page, and
 # the check that no form was submitted at Safe covers both: the contact form's
 # <button type="submit"> and the account form's <input type="submit">, which a
-# browser's click submits.
+# browser's click submits. Chromium runs at Attack alone, so only there must
+# /fingerprint.html, which the home page links to, send what the browser
+# shows a page of its host: the time zone UTC, en-US first among its
+# languages, and no ICE candidate.
 #
 # Every contract job carries a session, so a request to a logout path fails
 # it: the /logout and /logoff the home page links to, or the /logout the
@@ -81,5 +84,6 @@ rules = [
   "reflected-xss",
 ]
 paths = ["/api/js-only", "/account/settings/email"]
+fingerprint = true
 rate_check = true
 rate_burst = 2

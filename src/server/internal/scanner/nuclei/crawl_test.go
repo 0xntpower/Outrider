@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -239,32 +240,88 @@ func TestCrawlDurationIsSharedByTheStartURLs(t *testing.T) {
 	}
 }
 
-// Chromium asks seven Google hosts for its own reasons, which egress would
-// refuse. katana sends them direct instead of through egress, and Chromium
-// fails each name itself, so no lookup is made and no connection opened.
-func TestCrawlCommandFailsChromiumsOwnHosts(t *testing.T) {
-	cmd, _ := crawl(t, testJob(job.Attack, "https://site.example/"), 10*time.Minute)
-	options := valuesOf(cmd.Args, "-ho")
-	if len(options) != 2 {
-		t.Fatalf("-ho %q, want two", options)
+// chromiumSwitches returns the switches katana 1.9.0 hands Chromium for the
+// -ho values in args. goflags splits each value at every comma no backslash
+// escapes and drops the escape, and katana adds a piece without an = to the
+// switch before it, after a comma (ParseHeadlessOptionalArguments in its
+// pkg/types/options.go). A later value of one switch replaces an earlier one.
+func chromiumSwitches(args []string) map[string]string {
+	switches := map[string]string{}
+	last := ""
+	for _, value := range valuesOf(args, "-ho") {
+		for piece := range strings.SplitSeq(strings.ReplaceAll(value, `\,`, "\x00"), ",") {
+			piece = strings.ReplaceAll(piece, "\x00", ",")
+			if strings.TrimSpace(piece) == "" {
+				continue
+			}
+			name, v, ok := strings.Cut(piece, "=")
+			name, v = strings.TrimSpace(name), strings.TrimSpace(v)
+			switch {
+			case ok && name != "" && v != "":
+				switches[name], last = v, name
+			case !ok && !strings.HasPrefix(piece, "--"):
+				switches[last] += "," + piece
+			case !ok:
+				switches[piece] = ""
+			}
+		}
 	}
-	bypass, bypassOK := strings.CutPrefix(options[0], "proxy-bypass-list=")
-	rules, rulesOK := strings.CutPrefix(options[1], "host-resolver-rules=")
-	if !bypassOK || !rulesOK {
-		t.Fatalf("-ho %q, want the proxy bypass list, then the host resolver rules", options)
-	}
-	hosts := strings.Split(bypass, ";")
-	// katana's own entry stays, which keeps loopback on the proxy.
-	if hosts[0] != "<-loopback>" || len(hosts) != 8 || !slices.Contains(hosts, "accounts.google.com") ||
-		!slices.Contains(hosts, "connectivitycheck.gstatic.com") {
-		t.Fatalf("the bypass list %q, want <-loopback> and Chromium's seven hosts", hosts)
-	}
-	want := make([]string, 0, len(hosts)-1)
-	for _, host := range hosts[1:] {
-		want = append(want, "MAP "+host+" ~NOTFOUND")
-	}
-	if got := strings.Split(rules, ","); !slices.Equal(got, want) {
-		t.Errorf("the resolver rules %q, want %q", got, want)
+	return switches
+}
+
+// katana's Chromium gets one hardened configuration, whichever egress the
+// job leaves through. Every name but the job's proxy's fails inside Chromium
+// before any lookup (^NOTFOUND), so Chromium looks up no name itself and
+// resolves its proxy alone. Its own seven Google hosts go direct and fail with
+// the rest. Its pages see en-US, and WebRTC sends nothing a proxy does not
+// carry. katana splits a -ho value at its commas, so the rules escape theirs
+// and reach Chromium as one switch, and each list is one switch, never a
+// second that replaces the first. The crawl runs incognito, with katana's
+// profile in its home in the work directory (TestCrawlCommand).
+func TestKatanaStepHardensItsChromium(t *testing.T) {
+	bypass := strings.Join([]string{
+		"<-loopback>",
+		"clients2.google.com",
+		"accounts.google.com",
+		"android.clients.google.com",
+		"content-autofill.googleapis.com",
+		"optimizationguide-pa.googleapis.com",
+		"www.google.com",
+		"connectivitycheck.gstatic.com",
+	}, ";")
+	for _, egress := range []string{"outrider-egress", "outrider-egress-tor"} {
+		t.Run(egress, func(t *testing.T) {
+			j := testJob(job.Attack, "https://site.example/")
+			j.Proxy = "http://" + egress + ":3128"
+			cmd, _ := crawl(t, j, 10*time.Minute)
+			args := cmd.Args[1:]
+			want := map[string]string{
+				"proxy-bypass-list":               bypass,
+				"host-resolver-rules":             "MAP * ^NOTFOUND , EXCLUDE " + egress,
+				"lang":                            "en-US",
+				"accept-lang":                     "en-US",
+				"force-webrtc-ip-handling-policy": "disable_non_proxied_udp",
+			}
+			if got := chromiumSwitches(args); !maps.Equal(got, want) {
+				t.Errorf("Chromium gets %q, want %q", got, want)
+			}
+			for _, name := range []string{"proxy-bypass-list", "host-resolver-rules"} {
+				n := 0
+				for _, value := range valuesOf(args, "-ho") {
+					if strings.HasPrefix(value, name+"=") {
+						n++
+					}
+				}
+				if n != 1 {
+					t.Errorf("-ho %q sets %s %d times, want once", valuesOf(args, "-ho"), name, n)
+				}
+			}
+			for _, flag := range []string{"-no-incognito", "-noi", "-chrome-data-dir", "-cdd"} {
+				if slices.Contains(args, flag) {
+					t.Errorf("args %q hold %s", args, flag)
+				}
+			}
+		})
 	}
 }
 
