@@ -30,9 +30,10 @@ func NewSpentConfirmations(db *sql.DB) SpentConfirmations {
 
 // Spend records the confirmation named mac as used until expires, and
 // reports whether it was unused until now. In the same transaction it drops
-// every record that expired by prune, which the caller sets far enough
-// before now that a clock put right after a jump forward finds no
-// confirmation that holds again without its record.
+// every record that expired by prune. The caller sets prune a margin before
+// now, so a clock that jumps forward by up to that margin and is put right
+// finds no confirmation that holds again without its record. A longer jump
+// can drop one.
 func (s SpentConfirmations) Spend(ctx context.Context, mac string, expires, prune time.Time) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, spendTimeout)
 	defer cancel()

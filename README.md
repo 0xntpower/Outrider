@@ -141,7 +141,7 @@ A scan is compared with the site's latest earlier completed scan that matches it
 
 ### Use Outrider from an agent (MCP)
 
-Outrider serves an MCP server at `/mcp` on its own port. It sits behind the same Host and cross-site rules as the dashboard, so an MCP client reaches it where a browser reaches the dashboard. Add it to Claude Code through the SSH tunnel from [Keep it private](#keep-it-private):
+Outrider serves an MCP server at `/mcp` on the dashboard's port. It sits behind the same Host and cross-site rules as the dashboard, so an MCP client reaches it where a browser reaches the dashboard. Add it to Claude Code through the SSH tunnel from [Keep it private](#keep-it-private):
 
 ```sh
 claude mcp add --transport http outrider http://127.0.0.1:8730/mcp
@@ -157,9 +157,9 @@ The tools do what the dashboard does: `status_view` gives the version and whethe
 
 Sessions stay in the dashboard. No tool takes or returns one, so an agent starts only scans without a session.
 
-An Attack start asks you first. `scan_start` at the Attack level starts nothing and answers with a question, which the agent asks you in its own question dialog. Only your yes starts the scan, and one yes starts one scan.
+An Attack start asks you first. `scan_start` at the Attack level starts nothing and answers with a question and a confirmation. Outrider's instructions tell the agent to ask you that question in its own question dialog and to send the confirmation back only on your yes. A confirmation starts one scan.
 
-The confirmation binds agents that use MCP. Any program that can reach the dashboard can start an Attack scan through the JSON API, as the dashboard does, so an agent with a shell on a machine that reaches Outrider is not held by it. Closing that needs a login, which Outrider does not have.
+The confirmation holds only for an agent that follows those instructions. The answer that asks the question also carries the confirmation, so an agent that ignores them can send it back without asking you. So can an agent steered by text from a scanned site, which reaches it through `findings_view`. The confirmation also binds only agents that use MCP. Any program that can reach the dashboard can start an Attack scan through the JSON API, as the dashboard does, so an agent with a shell on a machine that reaches Outrider is not held by it. Closing that needs a login, which Outrider does not have.
 
 ## Updating
 
