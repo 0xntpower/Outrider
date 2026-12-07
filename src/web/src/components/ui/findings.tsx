@@ -203,23 +203,29 @@ function FindingsList(props: { view: FindingsView; scan: Scan; source: boolean }
   )
 }
 
+/** The clause an empty list of a blocked scan ends with, so it never reads
+ *  clean. It names no culprit: Tor that stopped, or a start URL no exit
+ *  reached, reads as blocked too. */
+const notClean = "this scan was blocked or could not reach the site, so this is not a clean result."
+
 /** What an empty list says: why the scan has no findings, or why the filter
- *  holds none, and where to look instead. A scan the site blocked never reads
+ *  holds none, and where to look instead. A blocked scan's list never reads
  *  clean, while it runs either, since the server warns as soon as it sees a
  *  block. */
 function emptyText(filter: Filter, view: FindingsView, scan: Scan): string {
   if (view.findings.length === 0) {
-    if (scan.blocked_warning) {
-      return "No findings, but the site blocked or challenged this scan, so this is not a clean result."
-    }
+    if (scan.blocked_warning) return `No findings, but ${notClean}`
     return scanEnded(scan.status)
       ? "No findings in this scan."
       : "No findings yet. Each scanner's findings show here when it ends."
   }
   if (filter === "new") {
-    return view.has_baseline
-      ? "No new findings since the earlier scan."
-      : "No finding is marked new without an earlier scan to compare with."
+    if (!view.has_baseline) {
+      return "No finding is marked new without an earlier scan to compare with."
+    }
+    return scan.blocked_warning
+      ? `No new findings since the earlier scan, but ${notClean}`
+      : "No new findings since the earlier scan."
   }
   if (filter === "dismissed") return "No dismissed findings. Open a finding to dismiss it."
   return "Every finding is dismissed. Choose Dismissed to list them."
@@ -670,23 +676,29 @@ function Dismissal(props: {
  *  It names no scanner: the view holds only this scan's runs, and a scanner
  *  that failed in the baseline but completed now with nothing found leaves
  *  no trace in it, so a list would read as complete when it may not be.
- *  When the site blocked or challenged this scan, a scanner that completed
- *  may have met the block where the finding was, so the section says so. */
+ *  A blocked scan's scanner may have met the block where the finding was, so
+ *  for one the section claims no fixes: its heading says the findings were
+ *  not found this time, and the caveat stands in the foreground under it. */
 function Fixed(props: { findings: Finding[]; blocked: boolean }) {
   return (
-    <Section title="Fixed since the earlier scan">
-      <div class="flex flex-col gap-1 text-muted-foreground">
-        <p>Covers scanners that completed in both scans.</p>
+    <Section title={props.blocked ? "Not found this time" : "Fixed since the earlier scan"}>
+      <div class="flex flex-col gap-1">
         <Show when={props.blocked}>
-          <p>
-            The site blocked or challenged this scan, so a finding it no longer shows may not be
-            fixed.
+          <p class="font-medium text-foreground">
+            This scan was blocked or could not reach the site, so these may still be there.
           </p>
         </Show>
+        <p class="text-muted-foreground">Covers scanners that completed in both scans.</p>
       </div>
       <Show
         when={props.findings.length > 0}
-        fallback={<EmptyState>Nothing fixed since the earlier scan.</EmptyState>}
+        fallback={
+          <EmptyState>
+            {props.blocked
+              ? "Everything the earlier scan found, this one found too."
+              : "Nothing fixed since the earlier scan."}
+          </EmptyState>
+        }
       >
         {/* A sheet under the heading, as the findings list is. */}
         <ul class="border-t">
