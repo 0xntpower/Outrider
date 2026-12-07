@@ -65,9 +65,10 @@ type Prober interface {
 }
 
 // Tor is the Tor client's control socket. Start and the worker ask it whether
-// Tor has finished bootstrapping before a Tor scan starts, the worker reads
-// from it the exits of a running Tor scan's circuits, by the scan's nonce,
-// and asks it for new circuits at the scan's end. A direct scan never calls
+// Tor has finished bootstrapping before a Tor scan starts, and the worker asks
+// again while one runs. The worker reads from it the exits of a running Tor
+// scan's circuits, by the scan's nonce, and asks it for new circuits at the
+// scan's end. A direct scan never calls
 // it. torcontrol.Client implements it, and cmd/outrider wires it in
 // (HRA 5.2). Each call ends within the implementation's own timeout, so the
 // worker can make the end's calls under a context its stop does not end.
@@ -199,7 +200,8 @@ type dir struct {
 //
 // A Tor scan starts only while Tor has finished bootstrapping, which Start
 // and the worker each ask. While it runs the worker stores the exits of its
-// circuits, and its end asks Tor for new circuits.
+// circuits, and fails it once Tor has stayed not ready for torDownLimit, and
+// its end asks Tor for new circuits.
 //
 // A scan the site blocked never reads as clean. The worker probes a Tor
 // scan's start URLs through Tor before any job and as the scan ends

@@ -31,6 +31,9 @@ const (
 	reasonOtherScope    = "Outrider could not clear the scope of the other route's egress"
 	reasonTorNotReady   = "Tor was not ready when the scan was to start"
 	reasonNoneCompleted = "no scanner completed its run"
+	// reasonTorDown fails a running Tor scan whose Tor stayed not ready for
+	// torDownLimit, and names that limit.
+	reasonTorDown = "Tor stopped answering for 2 minutes, so the scan stopped."
 	// reasonProbe fails a Tor scan whose start probe egress could not answer
 	// within the probe wait.
 	reasonProbe = "Outrider could not probe the site through Tor"
@@ -44,6 +47,13 @@ const (
 	reasonNoAnswerAtStart = "No start URL answered through Tor"
 )
 
+// torDownLimit is how long a running Tor scan's Tor may stay not ready, at
+// every ask (watchTor), before the scan fails with reasonTorDown. A Tor that
+// stopped leaves every request of the scan failing, and the scanners keep
+// failing at their rate until their deadlines, 6 hours through Tor, holding
+// the queue.
+const torDownLimit = 2 * time.Minute
+
 var (
 	// errVanished means the scan was deleted with its site while it ran
 	// (R36). It is no failure of the worker's: the scan's jobs stop and the
@@ -55,6 +65,9 @@ var (
 	// not finished bootstrapping, or could not be asked, when it was to
 	// start.
 	errTorNotReady = errors.New("tor was not ready")
+	// errTorDown is the cause of a running Tor scan that failed because Tor
+	// stayed not ready for torDownLimit.
+	errTorDown = errors.New("tor stayed not ready mid-scan")
 	// errBlockedAtStart is the cause of a Tor scan whose every start URL was
 	// blocked at its start probe.
 	errBlockedAtStart = errors.New("the start probe found every start URL blocked through Tor")
@@ -97,6 +110,9 @@ type running struct {
 	// exitErr is the text of the last failed read or store of a Tor scan's
 	// exits, empty once one works.
 	exitErr string
+	// torDown is when the first of an unbroken run of watchTor's asks found
+	// Tor not ready, and zero while Tor is ready.
+	torDown time.Time
 	// blocked are the parts of the scan's blocked reason found so far, in
 	// the order found.
 	blocked []string
@@ -409,11 +425,11 @@ func (s *Service) submit(ctx context.Context, sc Scan, name, proxy string, heade
 }
 
 // supervise follows the scan's jobs every Poll until each run has ended, and
-// a Tor scan's exits every ExitSample. When the owner cancels the scan, each
-// open job gets its cancel file, and the worker waits for the scanners to
-// hand back what they found. It returns errStopping once ctx ends,
-// errVanished when the scan was deleted, and a *failure that ends the scan
-// at once.
+// a Tor scan's exits and Tor's readiness (watchTor) every ExitSample. When the
+// owner cancels the scan, each open job gets its cancel file, and the worker
+// waits for the scanners to hand back what they found. It returns errStopping
+// once ctx ends, errVanished when the scan was deleted, and a *failure that
+// ends the scan at once.
 func (s *Service) supervise(ctx context.Context, r *running) error {
 	tick := time.NewTicker(s.cfg.Poll)
 	defer tick.Stop()
@@ -430,6 +446,9 @@ func (s *Service) supervise(ctx context.Context, r *running) error {
 			return errStopping
 		case <-sample:
 			s.sampleExits(ctx, r)
+			if err := s.watchTor(ctx, r); err != nil {
+				return err
+			}
 			continue
 		case <-s.wake:
 		case <-tick.C:
@@ -476,6 +495,45 @@ func (s *Service) sampleExits(ctx context.Context, r *running) {
 		r.exitErr = msg
 		slog.WarnContext(ctx, "cannot record the exits of the scan's circuits", "scan_id", r.scan.ID, "error", err)
 	}
+}
+
+// watchTor asks Tor, at each exit sample of a running Tor scan, whether it is
+// still ready, as begin asked before the scan's first job. Once every ask
+// since the first that found Tor not ready has found it so for torDownLimit,
+// the scan is a *failure with reasonTorDown, which ends it at once: its end
+// clears the job directories, which stops every open job, and runs no end
+// probe through the Tor that stopped. One ready answer starts the count
+// again, so a single failed ask never ends a scan. A scan the owner cancelled
+// is left to end cancelled. A stop of the worker, before the ask or during
+// it, is errStopping, never Tor not ready.
+func (s *Service) watchTor(ctx context.Context, r *running) error {
+	if r.cancelled {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return errStopping
+	}
+	ready := s.torReady(ctx, "scan_id", r.scan.ID)
+	if ctx.Err() != nil {
+		return errStopping
+	}
+	now := time.Now()
+	switch {
+	case ready:
+		if !r.torDown.IsZero() {
+			slog.InfoContext(ctx, "Tor is ready again", "scan_id", r.scan.ID, "down_for", now.Sub(r.torDown))
+			r.torDown = time.Time{}
+		}
+		return nil
+	case r.torDown.IsZero():
+		r.torDown = now
+		slog.WarnContext(ctx, "Tor is not ready mid-scan, and the scan fails if it stays so", "scan_id", r.scan.ID,
+			"limit", torDownLimit)
+		return nil
+	case now.Sub(r.torDown) < torDownLimit:
+		return nil
+	}
+	return &failure{reason: reasonTorDown, err: errTorDown}
 }
 
 // cancelJob writes the cancel file of a job the owner's cancel has not yet
