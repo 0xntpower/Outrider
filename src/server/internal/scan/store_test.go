@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"outrider/internal/platform/db"
+	"outrider/internal/platform/torcontrol"
 	"outrider/internal/scan"
+	"outrider/internal/scanner/feroxbuster"
 	"outrider/internal/scanner/job"
 	"outrider/internal/scanner/nuclei"
 	"outrider/internal/scanner/testssl"
@@ -22,7 +24,7 @@ import (
 
 // scanners are the bundled scanners, by their adapters' names, in an order
 // that is not sorted, so a test can tell Enqueue's order from the names'.
-var scanners = []string{zap.Name, nuclei.Name, testssl.Name}
+var scanners = []string{zap.Name, nuclei.Name, testssl.Name, feroxbuster.Name}
 
 // openDB opens a migrated database in a fresh temporary directory and closes
 // it when the test ends.
@@ -79,15 +81,22 @@ func addSite(t *testing.T, d *sql.DB, name string) int64 {
 	return id
 }
 
-// enqueue queues a scan of the site by every bundled scanner, with one start
-// URL per host.
+// enqueue queues a direct scan of the site by every bundled scanner, with one
+// start URL per host.
 func enqueue(t *testing.T, s *scan.Store, siteID int64, level job.Level, session bool, hosts ...string) scan.Scan {
+	t.Helper()
+	return enqueueOn(t, s, siteID, level, scan.RouteDirect, session, hosts...)
+}
+
+// enqueueOn queues a scan of the site on route by every bundled scanner, with
+// one start URL per host.
+func enqueueOn(t *testing.T, s *scan.Store, siteID int64, level job.Level, route scan.Route, session bool, hosts ...string) scan.Scan {
 	t.Helper()
 	urls := make([]string, 0, len(hosts))
 	for _, h := range hosts {
 		urls = append(urls, "https://"+h+"/")
 	}
-	sc, err := s.Enqueue(t.Context(), siteID, level, session, urls, hosts, scanners)
+	sc, err := s.Enqueue(t.Context(), siteID, level, route, session, urls, hosts, scanners)
 	if err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
@@ -185,7 +194,7 @@ func TestEnqueueCreatesPendingRuns(t *testing.T) {
 	shop := addSite(t, d, "Shop")
 	urls := []string{"https://b.example/", "https://a.example/x", "http://b.example:8080/"}
 	before := time.Now().Add(-time.Millisecond)
-	got, err := s.Enqueue(t.Context(), shop, job.Attack, true, urls, []string{"b.example", "a.example", "b.example"}, scanners)
+	got, err := s.Enqueue(t.Context(), shop, job.Attack, scan.RouteDirect, true, urls, []string{"b.example", "a.example", "b.example"}, scanners)
 	after := time.Now()
 	if err != nil {
 		t.Fatalf("Enqueue: %v", err)
@@ -223,7 +232,7 @@ func TestEnqueueCreatesPendingRuns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
-	for _, key := range []string{`"status":"queued"`, `"level":"attack"`, `"has_session":true`, `"queued_at":"`,
+	for _, key := range []string{`"status":"queued"`, `"level":"attack"`, `"route":"direct"`, `"has_session":true`, `"queued_at":"`,
 		`"hosts":["a.example","b.example"]`, `{"scanner":"zap","state":"pending"}`} {
 		if !strings.Contains(string(raw), key) {
 			t.Errorf("scan JSON %s has no %s", raw, key)
@@ -236,7 +245,7 @@ func TestEnqueueCreatesPendingRuns(t *testing.T) {
 	}
 
 	// A scan with no URLs, hosts or scanners has empty lists, never nil.
-	bare, err := s.Enqueue(t.Context(), shop, job.Safe, false, nil, nil, nil)
+	bare, err := s.Enqueue(t.Context(), shop, job.Safe, scan.RouteDirect, false, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("Enqueue with no lists: %v", err)
 	}
@@ -256,14 +265,16 @@ func TestEnqueueIsAtomic(t *testing.T) {
 		name     string
 		siteID   int64
 		level    job.Level
+		route    scan.Route
 		scanners []string
 	}{
-		{"a scanner named twice", shop, job.Safe, []string{zap.Name, nuclei.Name, zap.Name}},
-		{"an unset level", shop, 0, scanners},
-		{"a site that does not exist", shop + 100, job.Safe, scanners},
+		{"a scanner named twice", shop, job.Safe, scan.RouteDirect, []string{zap.Name, nuclei.Name, zap.Name}},
+		{"an unset level", shop, 0, scan.RouteDirect, scanners},
+		{"an unset route", shop, job.Safe, 0, scanners},
+		{"a site that does not exist", shop + 100, job.Safe, scan.RouteDirect, scanners},
 	}
 	for _, tc := range cases {
-		if _, err := s.Enqueue(t.Context(), tc.siteID, tc.level, false, urls, hosts, tc.scanners); err == nil {
+		if _, err := s.Enqueue(t.Context(), tc.siteID, tc.level, tc.route, false, urls, hosts, tc.scanners); err == nil {
 			t.Errorf("Enqueue with %s succeeded", tc.name)
 		}
 	}
@@ -786,9 +797,9 @@ func TestRefusalsRoundTrip(t *testing.T) {
 	}
 }
 
-// TestStatesRoundTripThroughTheDatabase puts every level, status and run
-// state through its CHECKed column and reads it back, so the CHECK lists in
-// 0001_init.sql cannot drift from the Go text forms unseen.
+// TestStatesRoundTripThroughTheDatabase puts every level, route, status and
+// run state through its CHECKed column and reads it back, so the CHECK lists
+// in the migrations cannot drift from the Go text forms unseen.
 func TestStatesRoundTripThroughTheDatabase(t *testing.T) {
 	s, d := newStore(t)
 	shop := addSite(t, d, "Shop")
@@ -803,6 +814,21 @@ func TestStatesRoundTripThroughTheDatabase(t *testing.T) {
 		sc := enqueue(t, s, shop, level, false, "a.example")
 		if got := get(t, s, sc.ID).Level; got != level {
 			t.Fatalf("level %v came back as %v", level, got)
+		}
+	}
+
+	routes := upFrom(scan.RouteDirect)
+	if !slices.Contains(routes, scan.RouteTor) {
+		t.Fatalf("the walk found the routes %v", routes)
+	}
+	for _, route := range routes {
+		sc := enqueueOn(t, s, shop, job.Safe, route, false, "a.example")
+		if got := get(t, s, sc.ID).Route; got != route {
+			t.Fatalf("route %v came back as %v", route, got)
+		}
+		var text string
+		if err := d.QueryRowContext(t.Context(), `SELECT route FROM scans WHERE id = ?`, sc.ID).Scan(&text); err != nil || text != route.String() {
+			t.Fatalf("route %v is stored as %q, %v", route, text, err)
 		}
 	}
 
@@ -869,17 +895,388 @@ func TestStatesRoundTripThroughTheDatabase(t *testing.T) {
 	}
 }
 
-func TestLimitsCoverEveryScannerAndLevel(t *testing.T) {
+func TestLimitsCoverEveryScannerLevelAndRoute(t *testing.T) {
+	routes := upFrom(scan.RouteDirect)
 	for _, name := range scanners {
 		for _, level := range upFrom(job.Safe) {
-			l := scan.LimitsFor(name, level)
-			// Above 1000 a second ZAP reads the rate as no limit at all.
-			if l.Deadline <= 0 || l.Rate.RequestsPerSecond < 1 || l.Rate.RequestsPerSecond > 1000 || l.Rate.Concurrency < 1 {
-				t.Errorf("LimitsFor(%s, %v) = %+v", name, level, l)
+			for _, route := range routes {
+				l := scan.LimitsFor(name, level, route)
+				// Above 1000 a second ZAP reads the rate as no limit at all.
+				if l.Deadline <= 0 || l.Rate.RequestsPerSecond < 1 || l.Rate.RequestsPerSecond > 1000 || l.Rate.Concurrency < 1 {
+					t.Errorf("LimitsFor(%s, %v, %v) = %+v", name, level, route, l)
+				}
+				// Only direct rows grow with the start URLs, and of them not
+				// feroxbuster's Attack row, whose 4 hours are the whole job's.
+				perURL := route == scan.RouteDirect && (name != feroxbuster.Name || level != job.Attack)
+				if l.PerStartURL != perURL {
+					t.Errorf("LimitsFor(%s, %v, %v).PerStartURL = %v, want %v", name, level, route, l.PerStartURL, perURL)
+				}
+				want := l.Deadline
+				if perURL {
+					want *= 3
+				}
+				if got := l.JobDeadline(3); got != want {
+					t.Errorf("LimitsFor(%s, %v, %v).JobDeadline(3) = %v, want %v", name, level, route, got, want)
+				}
 			}
 		}
 	}
-	if l := scan.LimitsFor("w3af", job.Safe); l != (scan.Limits{}) {
-		t.Fatalf("LimitsFor of an unknown scanner = %+v, want none", l)
+	for _, l := range []scan.Limits{scan.LimitsFor("w3af", job.Safe, scan.RouteDirect), scan.LimitsFor(zap.Name, job.Safe, 0)} {
+		if l != (scan.Limits{}) {
+			t.Fatalf("LimitsFor of an unknown scanner or route = %+v, want none", l)
+		}
+	}
+}
+
+func TestEnqueueStoresTheRoute(t *testing.T) {
+	s, d := newStore(t)
+	shop := addSite(t, d, "Shop")
+	got, err := s.Enqueue(t.Context(), shop, job.Attack, scan.RouteTor, false, []string{"https://a.example/"},
+		[]string{"a.example"}, scanners)
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	if got.Route != scan.RouteTor {
+		t.Fatalf("Enqueue = %+v, want a Tor scan", got)
+	}
+	if read := get(t, s, got.ID); !reflect.DeepEqual(read, got) {
+		t.Fatalf("Get = %+v, want what Enqueue returned, %+v", read, got)
+	}
+	if n := count(t, d, `SELECT count(*) FROM scans WHERE id = ? AND route = 'tor'`, got.ID); n != 1 {
+		t.Fatal("the route column does not hold tor")
+	}
+	raw, err := json.Marshal(got)
+	if err != nil || !strings.Contains(string(raw), `"route":"tor"`) {
+		t.Fatalf("scan JSON = %s, %v, want its route", raw, err)
+	}
+}
+
+// New and fixed compare a scan only with an earlier scan of its own route, so
+// a site that blocks Tor never makes its direct findings read as fixed.
+func TestBaselineComparesOneRoute(t *testing.T) {
+	s, d := newStore(t)
+	shop := addSite(t, d, "Shop")
+	endedOn := func(route scan.Route) scan.Scan {
+		t.Helper()
+		sc := enqueueOn(t, s, shop, job.Safe, route, false, "a.example")
+		markRunning(t, s, sc.ID)
+		finish(t, s, sc.ID, scan.Completed, "")
+		return get(t, s, sc.ID)
+	}
+	baseline := func(sc scan.Scan) (int64, bool) {
+		t.Helper()
+		got, ok, err := s.Baseline(t.Context(), sc)
+		if err != nil {
+			t.Fatalf("Baseline(%d): %v", sc.ID, err)
+		}
+		return got.ID, ok
+	}
+	firstDirect := endedOn(scan.RouteDirect)
+	firstTor := endedOn(scan.RouteTor)
+	if id, ok := baseline(firstTor); ok {
+		t.Fatalf("the first Tor scan's baseline = %d, want none, as the only earlier scan is direct", id)
+	}
+	// Each later scan comes after a scan of the other route, which the
+	// route missing from the filter would pick.
+	laterDirect := endedOn(scan.RouteDirect)
+	laterTor := endedOn(scan.RouteTor)
+	if id, ok := baseline(laterDirect); !ok || id != firstDirect.ID {
+		t.Fatalf("the later direct scan's baseline = %d, %v, want %d", id, ok, firstDirect.ID)
+	}
+	if id, ok := baseline(laterTor); !ok || id != firstTor.ID {
+		t.Fatalf("the later Tor scan's baseline = %d, %v, want %d", id, ok, firstTor.ID)
+	}
+}
+
+// A scan keeps each exit once, in the order first seen. An exit Tor had no
+// router status for, so with no address, takes the address a later read
+// finds, and an address once known is kept. Exits go with their scan.
+func TestExitsRoundTrip(t *testing.T) {
+	s, d := newStore(t)
+	shop := addSite(t, d, "Shop")
+	sc := enqueueOn(t, s, shop, job.Safe, scan.RouteTor, false, "a.example")
+	markRunning(t, s, sc.ID)
+	exits := func(id int64) []torcontrol.Exit {
+		t.Helper()
+		got, err := s.Exits(t.Context(), id)
+		if err != nil {
+			t.Fatalf("Exits(%d): %v", id, err)
+		}
+		return got
+	}
+	if got := exits(sc.ID); got == nil || len(got) != 0 {
+		t.Fatalf("Exits of a scan with none = %#v, want an empty list", got)
+	}
+
+	const (
+		alpha   = "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678"
+		bravo   = "3C4D5E6F708192A3B4C5D6E7F8091A2B3C4D5E6F"
+		charlie = "9A8B7C6D5E4F30211203F4E5D6C7B8A9F0E1D2C3"
+	)
+	reads := [][]torcontrol.Exit{
+		{{Fingerprint: alpha, Nickname: "ExitAlpha"}, {Fingerprint: bravo, Nickname: "ExitBravo", Address: "203.0.113.41"}},
+		{
+			{Fingerprint: charlie, Nickname: "ExitCharlie", Address: "192.0.2.77"},
+			{Fingerprint: alpha, Nickname: "ExitAlpha", Address: "198.51.100.23"},
+			{Fingerprint: bravo, Nickname: "ExitBravo"},
+		},
+		{{Fingerprint: bravo, Nickname: "ExitBravo", Address: "203.0.113.99"}, {Fingerprint: alpha, Nickname: "ExitAlpha"}},
+	}
+	for _, read := range reads {
+		if err := s.SaveExits(t.Context(), sc.ID, read); err != nil {
+			t.Fatalf("SaveExits(%+v): %v", read, err)
+		}
+	}
+	want := []torcontrol.Exit{
+		{Fingerprint: alpha, Nickname: "ExitAlpha", Address: "198.51.100.23"},
+		{Fingerprint: bravo, Nickname: "ExitBravo", Address: "203.0.113.41"},
+		{Fingerprint: charlie, Nickname: "ExitCharlie", Address: "192.0.2.77"},
+	}
+	if got := exits(sc.ID); !reflect.DeepEqual(got, want) {
+		t.Fatalf("Exits = %+v, want %+v", got, want)
+	}
+
+	// No exits is a no-op, even for a scan that does not exist, and a scan
+	// that does not exist is ErrNotFound.
+	for _, es := range [][]torcontrol.Exit{nil, {}} {
+		if err := s.SaveExits(t.Context(), sc.ID+100, es); err != nil {
+			t.Fatalf("SaveExits(%#v) = %v, want nil", es, err)
+		}
+	}
+	if err := s.SaveExits(t.Context(), sc.ID+100, want); !errors.Is(err, scan.ErrNotFound) {
+		t.Fatalf("SaveExits of a missing scan = %v, want ErrNotFound", err)
+	}
+	other := enqueueOn(t, s, shop, job.Safe, scan.RouteTor, false, "a.example")
+	if got := exits(other.ID); len(got) != 0 {
+		t.Fatalf("another scan's Exits = %+v", got)
+	}
+
+	finish(t, s, sc.ID, scan.Completed, "")
+	if got := exits(sc.ID); !reflect.DeepEqual(got, want) {
+		t.Fatalf("Exits after the scan ended = %+v, want %+v", got, want)
+	}
+	if err := s.Delete(t.Context(), sc.ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if n := count(t, d, `SELECT count(*) FROM scan_exits`); n != 0 {
+		t.Fatalf("%d exits left after their scan was deleted", n)
+	}
+}
+
+// The worker records why a scan reads as blocked while the scan runs, and the
+// scan keeps it once it ended. A scan that has not started or has ended takes
+// none, and a missing one is ErrNotFound.
+func TestSetBlockedOnlyWhileRunning(t *testing.T) {
+	s, d := newStore(t)
+	shop := addSite(t, d, "Shop")
+	const reason = "Blocked through Tor at the start: https://a.example/."
+
+	sc := enqueueOn(t, s, shop, job.Safe, scan.RouteTor, false, "a.example")
+	if got := get(t, s, sc.ID); got.BlockedWarning || got.BlockedReason != "" || sc.BlockedWarning || sc.BlockedReason != "" {
+		t.Fatalf("a queued scan is blocked: stored %+v, queued %+v", got, sc)
+	}
+	if err := s.SetBlocked(t.Context(), sc.ID, reason); !errors.Is(err, scan.ErrConflict) {
+		t.Fatalf("SetBlocked of a queued scan = %v, want ErrConflict", err)
+	}
+	markRunning(t, s, sc.ID)
+	if err := s.SetBlocked(t.Context(), sc.ID, reason); err != nil {
+		t.Fatalf("SetBlocked of a running scan: %v", err)
+	}
+	if got := get(t, s, sc.ID); !got.BlockedWarning || got.BlockedReason != reason {
+		t.Fatalf("after SetBlocked the scan is blocked %v with %q, want %q", got.BlockedWarning, got.BlockedReason, reason)
+	}
+	const more = reason + " zap met a challenge or a wall status in 70% of its 1000 answers."
+	if err := s.SetBlocked(t.Context(), sc.ID, more); err != nil {
+		t.Fatalf("SetBlocked again: %v", err)
+	}
+	finish(t, s, sc.ID, scan.Completed, "")
+	done := get(t, s, sc.ID)
+	if !done.BlockedWarning || done.BlockedReason != more {
+		t.Fatalf("once completed the scan is blocked %v with %q, want %q", done.BlockedWarning, done.BlockedReason, more)
+	}
+	if err := s.SetBlocked(t.Context(), sc.ID, reason); !errors.Is(err, scan.ErrConflict) {
+		t.Fatalf("SetBlocked of a completed scan = %v, want ErrConflict", err)
+	}
+	if again := get(t, s, sc.ID); !reflect.DeepEqual(again, done) {
+		t.Fatalf("a refused SetBlocked changed the scan to %+v, from %+v", again, done)
+	}
+	if err := s.SetBlocked(t.Context(), sc.ID+100, reason); !errors.Is(err, scan.ErrNotFound) {
+		t.Fatalf("SetBlocked of a missing scan = %v, want ErrNotFound", err)
+	}
+	listed, err := s.ListForSite(t.Context(), shop)
+	if err != nil || len(listed) != 1 || listed[0].BlockedReason != more {
+		t.Fatalf("ListForSite = %+v, %v, want the scan with its blocked reason", listed, err)
+	}
+}
+
+// hexOf is a SHA-256 fingerprint as status.json carries one: 64 lowercase hex
+// characters, here all c.
+func hexOf(c byte) string {
+	return strings.Repeat(string(c), 64)
+}
+
+// certAt is a certificate with the fingerprint hexOf(c) on host and port.
+func certAt(host string, port int, c byte) job.Certificate {
+	return job.Certificate{Host: host, Port: port, SHA256: hexOf(c)}
+}
+
+// certified is a completed scan of the site on route that recorded certs, as
+// the worker stores a completed run's.
+func certified(t *testing.T, s *scan.Store, siteID int64, route scan.Route, certs ...job.Certificate) scan.Scan {
+	t.Helper()
+	sc := enqueueOn(t, s, siteID, job.Safe, route, false, "shop.example")
+	markRunning(t, s, sc.ID)
+	if err := s.SaveCertificates(t.Context(), sc.ID, certs); err != nil {
+		t.Fatalf("SaveCertificates(%d, %+v): %v", sc.ID, certs, err)
+	}
+	finish(t, s, sc.ID, scan.Completed, "")
+	return get(t, s, sc.ID)
+}
+
+// certChanged is CertificateChanged of sc.
+func certChanged(t *testing.T, s *scan.Store, sc scan.Scan) bool {
+	t.Helper()
+	changed, err := s.CertificateChanged(t.Context(), sc)
+	if err != nil {
+		t.Fatalf("CertificateChanged(%d): %v", sc.ID, err)
+	}
+	return changed
+}
+
+// storedCertificates are the certificates stored for the scan, ordered by
+// host, port and fingerprint.
+func storedCertificates(t *testing.T, d *sql.DB, id int64) []job.Certificate {
+	t.Helper()
+	rows, err := d.QueryContext(t.Context(), `SELECT host, port, sha256 FROM scan_certificates WHERE scan_id = ?
+		ORDER BY host, port, sha256`, id)
+	if err != nil {
+		t.Fatalf("read the certificates of scan %d: %v", id, err)
+	}
+	defer rows.Close()
+	certs := []job.Certificate{}
+	for rows.Next() {
+		var c job.Certificate
+		if err := rows.Scan(&c.Host, &c.Port, &c.SHA256); err != nil {
+			t.Fatalf("read a certificate of scan %d: %v", id, err)
+		}
+		certs = append(certs, c)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read the certificates of scan %d: %v", id, err)
+	}
+	return certs
+}
+
+// A scan keeps each certificate once, however often a retry saves it, and the
+// certificates go with their scan. No certificates is a no-op, and a scan that
+// does not exist is ErrNotFound.
+func TestSaveCertificatesKeepsEachOnceWithItsScan(t *testing.T) {
+	s, d := newStore(t)
+	shop := addSite(t, d, "Shop")
+	sc := enqueue(t, s, shop, job.Safe, false, "shop.example")
+	markRunning(t, s, sc.ID)
+	certs := []job.Certificate{certAt("shop.example", 443, 'a'), certAt("shop.example", 443, 'b')}
+	twice := []job.Certificate{certs[0], certs[1], certs[0]}
+	for range 2 {
+		if err := s.SaveCertificates(t.Context(), sc.ID, twice); err != nil {
+			t.Fatalf("SaveCertificates: %v", err)
+		}
+	}
+	if got := storedCertificates(t, d, sc.ID); !reflect.DeepEqual(got, certs) {
+		t.Fatalf("stored %+v, want %+v", got, certs)
+	}
+	for _, none := range [][]job.Certificate{nil, {}} {
+		if err := s.SaveCertificates(t.Context(), sc.ID+100, none); err != nil {
+			t.Fatalf("SaveCertificates(%#v) = %v, want nil", none, err)
+		}
+	}
+	if err := s.SaveCertificates(t.Context(), sc.ID+100, certs); !errors.Is(err, scan.ErrNotFound) {
+		t.Fatalf("SaveCertificates of a missing scan = %v, want ErrNotFound", err)
+	}
+	finish(t, s, sc.ID, scan.Completed, "")
+	if err := s.Delete(t.Context(), sc.ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if n := count(t, d, `SELECT count(*) FROM scan_certificates`); n != 0 {
+		t.Fatalf("%d certificates left after their scan was deleted", n)
+	}
+}
+
+// A scan's certificate on a host and port compares with the latest earlier
+// scan of its site that recorded one there, of either route: a Tor scan with
+// the direct scans' certificate is unchanged, a Tor scan with another is
+// changed, and a direct scan after it compares with it. The site's first scan
+// and a scan that recorded none have nothing to compare, and another site's
+// scans of the same host never count. Later scans are not earlier ones, so
+// each answer holds once every scan is stored.
+func TestCertificateChangedAgainstEarlierScansOfEitherRoute(t *testing.T) {
+	s, d := newStore(t)
+	shop, other := addSite(t, d, "Shop"), addSite(t, d, "Other")
+	at := func(c byte) []job.Certificate { return []job.Certificate{certAt("shop.example", 443, c)} }
+	steps := []struct {
+		what  string
+		site  int64
+		route scan.Route
+		certs []job.Certificate
+		want  bool
+	}{
+		{"another site's first scan", other, scan.RouteDirect, at('f'), false},
+		{"the site's first scan, direct with A", shop, scan.RouteDirect, at('a'), false},
+		{"a Tor scan with A", shop, scan.RouteTor, at('a'), false},
+		{"a Tor scan with B", shop, scan.RouteTor, at('b'), true},
+		{"another site's scan with A, against that site's", other, scan.RouteTor, at('a'), true},
+		{"a scan that recorded none", shop, scan.RouteDirect, nil, false},
+		{"a direct scan with B, against the Tor scan with B", shop, scan.RouteDirect, at('b'), false},
+	}
+	scans := make([]scan.Scan, 0, len(steps))
+	for _, st := range steps {
+		scans = append(scans, certified(t, s, st.site, st.route, st.certs...))
+	}
+	for i, st := range steps {
+		if got := certChanged(t, s, scans[i]); got != st.want {
+			t.Errorf("%s: CertificateChanged = %v, want %v", st.what, got, st.want)
+		}
+	}
+}
+
+// Each host and port compares with its own earlier record alone: a host or
+// port the scan has no certificate on, or that no earlier scan recorded one
+// on, changes nothing, while a certificate seen before on another host or
+// port, or one of a host's two certificates missing, is a change. A host's
+// latest earlier record may be older than another host's.
+func TestCertificateChangedComparesEachHostAndPort(t *testing.T) {
+	before := []job.Certificate{
+		certAt("shop.example", 443, 'a'),
+		certAt("api.example", 443, 'b'), certAt("api.example", 443, 'c'),
+		certAt("api.example", 8443, 'd'),
+	}
+	cases := []struct {
+		what  string
+		certs []job.Certificate
+		want  bool
+	}{
+		{"every certificate as before", before, false},
+		{"one host's alone", []job.Certificate{certAt("shop.example", 443, 'a')}, false},
+		{"another port of a host alone", []job.Certificate{certAt("api.example", 8443, 'd')}, false},
+		{"a new host", []job.Certificate{certAt("shop.example", 443, 'a'), certAt("new.example", 443, 'e')}, false},
+		{"a new port of a host", []job.Certificate{certAt("shop.example", 8443, 'e')}, false},
+		{"another host's certificate", []job.Certificate{certAt("shop.example", 443, 'b')}, true},
+		{"another port's certificate", []job.Certificate{certAt("api.example", 8443, 'b')}, true},
+		{"one of a host's two certificates", []job.Certificate{certAt("api.example", 443, 'b')}, true},
+		{"a third certificate on a host", append(slices.Clone(before), certAt("api.example", 443, 'e')), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.what, func(t *testing.T) {
+			s, d := newStore(t)
+			shop := addSite(t, d, "Shop")
+			certified(t, s, shop, scan.RouteDirect, before...)
+			// A scan between them that saw shop.example alone leaves the
+			// other hosts' latest earlier record the first scan's.
+			certified(t, s, shop, scan.RouteDirect, certAt("shop.example", 443, 'a'))
+			sc := certified(t, s, shop, scan.RouteTor, tc.certs...)
+			if got := certChanged(t, s, sc); got != tc.want {
+				t.Fatalf("CertificateChanged = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

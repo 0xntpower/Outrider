@@ -1,0 +1,28 @@
+# outrider-tor's configuration: a client only, whose one way in is the SOCKS
+# port the Tor egress uses. entrypoint.sh adds SocksPort and SocksPolicy, which
+# name the container's addresses on tor-link, so this file holds no address.
+
+ClientOnly 1
+# Refuse a SOCKS request that names an address instead of a host, which would
+# mean the Tor egress resolved the name itself. Tor always logs such a
+# request: WarnUnsafeSocks, which once turned that off, is obsolete.
+SafeSocks 1
+DNSPort 0
+TransPort 0
+ControlPort 0
+# The control socket and its cookie are on the tor-control volume, which only
+# outrider-tor and outrider mount. Tor runs as uid 65533 and outrider as
+# 65532, in the group 65532 they share, so the socket and the cookie must be
+# usable by the group, and the directory group-readable, which Tor refuses
+# without these flags.
+ControlSocket /run/tor-control/control.sock GroupWritable RelaxDirModeCheck
+ControlSocketsGroupWritable 1
+CookieAuthentication 1
+CookieAuthFile /run/tor-control/control.authcookie
+CookieAuthFileGroupReadable 1
+# The tor-data volume, which keeps the guards across restarts.
+DataDirectory /var/lib/tor
+# Tor sizes the default from host RAM, past its 256m limit, risking an OOM kill.
+MaxMemInQueues 128 MB
+SafeLogging 1
+Log notice stdout

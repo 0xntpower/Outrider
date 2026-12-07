@@ -17,10 +17,13 @@ const running = {
   id: 9,
   site_id: 1,
   level: "attack",
+  route: "direct",
   has_session: false,
   urls: example.urls,
   hosts: example.hosts,
   status: "running",
+  blocked_warning: false,
+  blocked_reason: "",
   queued_at: "2026-12-02T09:00:00Z",
   started_at: "2026-12-02T09:00:05Z",
   runs: [
@@ -48,7 +51,10 @@ const running = {
     },
   ],
   refusals: [],
+  third_party: [],
   coverage_warning: false,
+  certificate_changed: false,
+  exits: [],
 }
 
 const completed = {
@@ -62,7 +68,13 @@ const completed = {
   })),
 }
 
-const noFindings = { has_baseline: false, findings: [], fixed: [], dismissed_count: 0 }
+const noFindings = {
+  has_baseline: false,
+  findings: [],
+  fixed: [],
+  dismissed_count: 0,
+  coverage_warning: false,
+}
 
 const sqlInjection = {
   id: 40,
@@ -158,10 +170,49 @@ test("a scanner that failed or timed out shows why, and the scan says it may mis
   ).toBeInTheDocument()
 })
 
+// A run whose steps failed carries one error a line, as the runner joins
+// them, and the page keeps them on lines of their own.
+test("a run's errors each show on a line of their own", async () => {
+  const errors =
+    "prepare katana (crawling): create katana's home: mkdir /job/work/katana: no space left on device\nnuclei (scanning the start URLs) exited with code 1"
+  openScan({
+    "GET /api/v1/scans/9": json({
+      ...completed,
+      runs: [
+        { scanner: "nuclei", state: "failed", version: "3.11.1 with katana 1.9.0", error: errors },
+        { scanner: "testssl", state: "completed", version: "3.2.5" },
+        { scanner: "zap", state: "completed", version: "2.17.1" },
+      ],
+    }),
+  })
+  const nuclei = await screen.findByRole("row", { name: /nuclei/ })
+  const details = within(nuclei).getByText(/prepare katana/)
+  expect(details.textContent).toBe(errors)
+  expect(details).toHaveClass("whitespace-pre-line")
+})
+
 test("a scan whose scanners all completed has no missing-findings warning", async () => {
   openScan({ "GET /api/v1/scans/9": json(completed) })
   await screen.findByRole("row", { name: /zap/ })
   expect(screen.queryByText(/scanners did not complete/)).not.toBeInTheDocument()
+})
+
+// ZAP's Client Spider and katana's browser both submit forms, so only Attack
+// runs them, and katana runs at Attack alone.
+test("the scan page says which crawlers a Safe scan runs", async () => {
+  const note =
+    "Safe scans crawl with ZAP's traditional spider alone, without a browser. Attack scans also crawl with katana's and ZAP's browsers, which submit forms."
+  openScan({ "GET /api/v1/scans/9": json({ ...running, level: "safe" }) })
+  const scanners = await screen.findByRole("region", { name: "Scanners" })
+  await within(scanners).findByRole("row", { name: /zap/ })
+  expect(within(scanners).getByText(note)).toBeInTheDocument()
+})
+
+test("the scan page says nothing of the browser for an Attack scan", async () => {
+  openScan({})
+  const scanners = await screen.findByRole("region", { name: "Scanners" })
+  await within(scanners).findByRole("row", { name: /zap/ })
+  expect(within(scanners).queryByText(/crawl with/)).not.toBeInTheDocument()
 })
 
 test("the scanners table leaves the Details column out when no run has details", async () => {
@@ -469,6 +520,57 @@ test("a scan with no refused destinations shows no coverage warning", async () =
   expect(
     screen.queryByRole("heading", { name: "Destinations not reached" }),
   ).not.toBeInTheDocument()
+  expect(screen.queryByText("Not fetched from other sites")).not.toBeInTheDocument()
+})
+
+// The fonts, analytics and CDN files a page loads from other sites are not
+// the site's, so the page lists their hosts apart, once each, and they never
+// set the coverage warning on their own. A start URL that redirects to
+// another site does cut coverage, and the server lists it with the refusals,
+// which the note says.
+test("hosts of other sites are listed apart, with no coverage warning", async () => {
+  const outOfScope = "host out of scope"
+  openScan({
+    "GET /api/v1/scans/9": json({
+      ...completed,
+      third_party: [
+        { host: "fonts.example.net", port: 443, reason: outOfScope },
+        { host: "static.third-party.invalid", port: 80, reason: outOfScope },
+        { host: "static.third-party.invalid", port: 443, reason: outOfScope },
+      ],
+    }),
+  })
+  const list = await screen.findByRole("list", { name: "Not fetched from other sites" })
+  const hosts = within(list)
+    .getAllByRole("listitem")
+    .map((item) => item.textContent)
+  expect(hosts).toEqual(["fonts.example.net", "static.third-party.invalid"])
+  expect(
+    screen.getByText(
+      "These alone do not cut coverage. A start URL that redirects to another site does, and a scan without a session lists it above.",
+    ),
+  ).toBeInTheDocument()
+  expect(screen.queryByText("Coverage cut short")).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole("heading", { name: "Destinations not reached" }),
+  ).not.toBeInTheDocument()
+})
+
+test("hosts of other sites show beside a coverage warning about the site's own", async () => {
+  openScan({
+    "GET /api/v1/scans/9": json({
+      ...completed,
+      refusals: [{ host: "www.example.com", port: 8443, reason: "port not allowed" }],
+      third_party: [{ host: "fonts.example.net", port: 443, reason: "host out of scope" }],
+      coverage_warning: true,
+    }),
+  })
+  expect(await screen.findByText("Coverage cut short")).toBeInTheDocument()
+  const site = screen.getByRole("row", { name: /www\.example\.com/ })
+  expect(within(site).getByText("Port 8443, port not allowed")).toBeInTheDocument()
+  expect(screen.queryByRole("row", { name: /fonts\.example\.net/ })).not.toBeInTheDocument()
+  const list = screen.getByRole("list", { name: "Not fetched from other sites" })
+  expect(within(list).getByText("fonts.example.net")).toBeInTheDocument()
 })
 
 test("the scan page lists the scan's findings", async () => {
@@ -508,4 +610,205 @@ test("the scan page reads the findings again when a scanner ends, not on every p
   await waitFor(() => expect(reads()).toBe(2))
   await vi.advanceTimersByTimeAsync(4000)
   expect(reads()).toBe(2)
+})
+
+/** The value of the scan's fact labelled label. */
+function fact(label: string): Element | null {
+  return screen.getByText(label, { selector: "dt" }).nextElementSibling
+}
+
+/** The alert titled title. An alert takes no name from its content, so it
+ *  is found by its title. */
+async function findAlert(title: string): Promise<HTMLElement> {
+  const heading = await screen.findByText(title)
+  const alert = heading.closest<HTMLElement>("[role=alert]")
+  if (alert === null) throw new Error(`${title} is not in an alert`)
+  return alert
+}
+
+// It names no culprit: a Tor scan no start URL answered, or one whose Tor
+// stopped, reads as blocked too, and neither is the site's doing.
+const blockedTitle = "This scan was blocked or could not reach the site"
+
+const certificateSentence =
+  "The certificate this scan saw differs from the one the site's earlier scans saw. A renewal does this, and so can a Tor exit that intercepts the connection, so check when the site's certificate was issued."
+
+const exits = [
+  {
+    fingerprint: "9715C81BA8C5B0C698882035F75C67D6D643DBE3",
+    nickname: "relayon0108",
+    address: "185.220.101.4",
+  },
+  // An exit that had left Tor's consensus when Outrider asked for it.
+  { fingerprint: "F5E7B9D1C3A5E7B9D1C3A5E7B9D1C3A5E7B9D1C3", nickname: "Unnamed", address: "" },
+]
+
+test("shows the route", async () => {
+  openScan({})
+  await screen.findByRole("heading", { level: 1, name: "Attack scan" })
+  expect(fact("Route")).toHaveTextContent(/^Direct$/)
+})
+
+test("shows the route of a scan through Tor", async () => {
+  openScan({ "GET /api/v1/scans/9": json({ ...running, route: "tor" }) })
+  await screen.findByRole("heading", { level: 1, name: "Attack scan" })
+  expect(fact("Route")).toHaveTextContent(/^Through Tor$/)
+})
+
+test("shows the blocked warning with its reason", async () => {
+  const reason =
+    "Blocked through Tor at the end: https://example.com/. zap met a challenge or a wall status in 74% of its 1200 answers."
+  openScan({
+    "GET /api/v1/scans/9": json({
+      ...completed,
+      route: "tor",
+      blocked_warning: true,
+      blocked_reason: reason,
+    }),
+  })
+  const alert = await findAlert(blockedTitle)
+  expect(within(alert).getByText(reason)).toBeInTheDocument()
+  expect(
+    within(alert).getByText("Findings may be missing, so this is not a clean result."),
+  ).toBeInTheDocument()
+  // As the coverage warning is: a warn alert with a title over what happened.
+  expect(alert).toHaveClass("border-warning/40")
+  // Its status reads Completed, so a mark beside it says it was blocked.
+  const header = screen.getByRole("heading", { level: 1, name: "Attack scan" }).parentElement
+  if (header === null) throw new Error("the title has no parent")
+  // Completed is muted beside it, so the header never reads plainly done.
+  expect(within(header).getByText("Completed")).toHaveAttribute("data-variant", "muted")
+  expect(within(header).getByText("Blocked")).toHaveAttribute("data-slot", "badge")
+  expect(within(header).getByText("Blocked")).toHaveAttribute("data-variant", "neutral")
+})
+
+// A scanner opens its share reason, and the page keeps its name as the
+// server wrote it, as every other line of the page does.
+test("keeps a scanner's name in the blocked reason as the server wrote it", async () => {
+  const reason = "zap met a challenge or a wall status in 74% of its 1200 answers."
+  openScan({
+    "GET /api/v1/scans/9": json({ ...completed, blocked_warning: true, blocked_reason: reason }),
+  })
+  const alert = await findAlert(blockedTitle)
+  expect(within(alert).getByText(reason)).not.toHaveClass("first-letter:uppercase")
+})
+
+const blockedAtStart = "Blocked through Tor: the site challenged or refused Tor"
+
+const failedBlocked = {
+  ...running,
+  route: "tor",
+  status: "failed",
+  error: blockedAtStart,
+  blocked_warning: true,
+  blocked_reason: blockedAtStart,
+  runs: running.runs.map((run) => ({ ...run, state: "cancelled" })),
+}
+
+// A Tor scan blocked at its start fails with the blocked reason as its
+// error, which Scan failed already gives.
+test("a scan that failed blocked at its start gives the reason once", async () => {
+  openScan({ "GET /api/v1/scans/9": json(failedBlocked) })
+  const alert = await findAlert(blockedTitle)
+  expect(within(alert).queryByText(blockedAtStart)).not.toBeInTheDocument()
+  expect(
+    within(alert).getByText("Findings may be missing, so this is not a clean result."),
+  ).toBeInTheDocument()
+  expect(within(await findAlert("Scan failed")).getByText(blockedAtStart)).toBeInTheDocument()
+  expect(screen.getAllByText(blockedAtStart)).toHaveLength(1)
+})
+
+test("a scan that failed for another reason still gives the blocked reason", async () => {
+  const reason = "Blocked through Tor at the start: https://example.com/."
+  openScan({
+    "GET /api/v1/scans/9": json({
+      ...failedBlocked,
+      error: "Outrider restarted mid-scan",
+      blocked_reason: reason,
+    }),
+  })
+  const alert = await findAlert(blockedTitle)
+  expect(within(alert).getByText(reason)).toBeInTheDocument()
+})
+
+test("a scan the site did not block has no blocked warning", async () => {
+  openScan({ "GET /api/v1/scans/9": json(completed) })
+  await screen.findByRole("row", { name: /zap/ })
+  expect(screen.queryByText(blockedTitle)).not.toBeInTheDocument()
+})
+
+test("shows a changed certificate", async () => {
+  openScan({ "GET /api/v1/scans/9": json({ ...completed, certificate_changed: true }) })
+  const alert = await findAlert("Certificate changed")
+  expect(within(alert).getByText(certificateSentence)).toBeInTheDocument()
+  expect(alert).toHaveClass("border-warning/40")
+})
+
+test("a scan that saw the site's usual certificate says nothing of it", async () => {
+  openScan({ "GET /api/v1/scans/9": json(completed) })
+  await screen.findByRole("row", { name: /zap/ })
+  expect(screen.queryByText("Certificate changed")).not.toBeInTheDocument()
+})
+
+test("lists the exits of a Tor scan", async () => {
+  openScan({ "GET /api/v1/scans/9": json({ ...running, route: "tor", exits }) })
+  const section = await screen.findByRole("region", { name: "Tor exits" })
+  expect(within(section).getByRole("columnheader", { name: "Nickname" })).toBeInTheDocument()
+  expect(within(section).getByRole("columnheader", { name: "Fingerprint" })).toBeInTheDocument()
+  expect(within(section).getByRole("columnheader", { name: "Address" })).toBeInTheDocument()
+  const relay = within(section).getByRole("row", { name: /relayon0108/ })
+  expect(within(relay).getByText("9715C81BA8C5B0C698882035F75C67D6D643DBE3")).toBeInTheDocument()
+  expect(within(relay).getByText("185.220.101.4")).toBeInTheDocument()
+  const gone = within(section).getByRole("row", { name: /Unnamed/ })
+  expect(within(gone).getByText("F5E7B9D1C3A5E7B9D1C3A5E7B9D1C3A5E7B9D1C3")).toBeInTheDocument()
+  expect(within(gone).getByText("Not known")).toBeInTheDocument()
+})
+
+test("a Tor scan with no exits yet says none are recorded yet", async () => {
+  openScan({ "GET /api/v1/scans/9": json({ ...running, route: "tor" }) })
+  const section = await screen.findByRole("region", { name: "Tor exits" })
+  expect(within(section).getByText("None recorded yet.")).toBeInTheDocument()
+  expect(within(section).queryByRole("table")).not.toBeInTheDocument()
+})
+
+// An ended scan records no more, so the list does not say yet.
+test("a Tor scan that ended with no exits says none were recorded", async () => {
+  openScan({ "GET /api/v1/scans/9": json({ ...completed, route: "tor" }) })
+  const section = await screen.findByRole("region", { name: "Tor exits" })
+  expect(within(section).getByText("None recorded.")).toBeInTheDocument()
+})
+
+test("has no exits section for a direct scan", async () => {
+  openScan({ "GET /api/v1/scans/9": json(completed) })
+  await screen.findByRole("row", { name: /zap/ })
+  expect(screen.queryByRole("region", { name: "Tor exits" })).not.toBeInTheDocument()
+  expect(screen.queryByText(/None recorded/)).not.toBeInTheDocument()
+})
+
+// A start URL that redirects to another site cuts coverage, and the server
+// lists its host with the refusals, the reason naming the start URL.
+test("the coverage warning covers a start URL that redirects to another site", async () => {
+  openScan({
+    "GET /api/v1/scans/9": json({
+      ...completed,
+      refusals: [
+        {
+          host: "login.example.net",
+          port: 443,
+          reason: "the start URL https://www.example.com/login redirects to this host",
+        },
+      ],
+      coverage_warning: true,
+    }),
+  })
+  const alert = await findAlert("Coverage cut short")
+  expect(alert).toHaveTextContent(
+    "Outrider refused these destinations, so what they serve was not scanned. To scan another host, add a start URL on it.",
+  )
+  const row = screen.getByRole("row", { name: /login\.example\.net/ })
+  expect(
+    within(row).getByText(
+      "Port 443, the start URL https://www.example.com/login redirects to this host",
+    ),
+  ).toBeInTheDocument()
 })

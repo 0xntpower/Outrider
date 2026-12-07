@@ -5,20 +5,22 @@
 // Every store that writes the tables follows these conventions:
 //
 //   - A timestamp (created_at, queued_at, started_at, finished_at,
-//     applied_at) is INTEGER Unix milliseconds, UTC, and NULL until the moment
-//     it names is reached. Bind the int64 of time.Time.UnixMilli, never a
-//     time.Time, which the driver would bind as text.
+//     first_seen, applied_at, expires_at) is INTEGER Unix milliseconds, UTC.
+//     Bind the int64 of time.Time.UnixMilli, never a time.Time, which the
+//     driver would bind as text. started_at and finished_at are NULL until
+//     the moment they name is reached, and the others are NOT NULL.
 //   - Every table is STRICT, so a value of the wrong type is refused instead
 //     of stored as it came.
 //   - scans.status holds queued, running, completed, failed or cancelled,
 //     scanner_runs.state holds pending, running, completed, failed, cancelled
-//     or timed_out, scans.level holds job.Level's text form and
-//     findings.severity holds finding.Severity's. CHECK constraints refuse
-//     any other text.
+//     or timed_out, scans.level holds job.Level's text form, scans.route
+//     direct or tor, and findings.severity holds finding.Severity's. CHECK
+//     constraints refuse any other text.
 //   - A boolean (scans.has_session, findings.partial) is INTEGER 0 or 1.
 //   - Text that can be absent (an error, a phase, a version, a reason, a
-//     finding's confidence, description and solution) is NOT NULL and empty
-//     when absent, and findings.cwe is 0 when the finding names no CWE.
+//     finding's confidence, description and solution, an exit's nickname and
+//     address) is NOT NULL and empty when absent, and findings.cwe is 0 when
+//     the finding names no CWE.
 //   - scans.urls is a JSON array of the scan's start URLs and scans.hosts its
 //     hosts, sorted and comma-joined, both as they were when the scan was
 //     queued. findings.refs (Finding.References, renamed because REFERENCES
@@ -26,9 +28,13 @@
 //   - site_urls.position is the URL's index in its site's list, from 0.
 //   - No column holds a session's header values. scans.has_session records
 //     only that the scan had a session.
+//   - secret_keys.value holds a secret the server makes for itself, never
+//     logged and never in an answer.
+//   - spent_confirmations holds the MAC of each confirmation a call has used,
+//     at least until it expires (see SpentConfirmations).
 //   - A child row goes with its parent: deleting a site deletes its URLs,
-//     scans and dismissals, and deleting a scan deletes its runs, findings and
-//     refusals.
+//     scans and dismissals, and deleting a scan deletes its runs, findings,
+//     refusals, exits and certificates.
 //   - Ids are AUTOINCREMENT and never reused, so a deleted scan's id never
 //     comes to name a later scan in a link, a log line or egress's refusal
 //     log.
@@ -52,6 +58,7 @@ package db
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"database/sql/driver"
 	"embed"
@@ -90,7 +97,14 @@ const (
 	// It runs on a context of its own, so a migration cut off by its deadline
 	// or a signal still leaves them on.
 	restoreTimeout = 5 * time.Second
+	// keyTimeout bounds a Key call. Its write can wait the 5 s busy timeout
+	// for another process's lock, so it leaves room past that.
+	keyTimeout = 10 * time.Second
 )
+
+// keyLen is the size of a key Key makes, the full strength of an
+// HMAC-SHA256 key.
+const keyLen = 32
 
 //go:embed migrations/*.sql
 var embedded embed.FS
@@ -158,6 +172,37 @@ func InTx(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) (err error) {
 		return fmt.Errorf("commit: %w", err)
 	}
 	return nil
+}
+
+// Key returns the 32 random bytes kept under name, made from crypto/rand on
+// the first call for that name and returned unchanged by every later one.
+// They are a secret: the caller never logs them or puts them in an answer.
+func Key(ctx context.Context, db *sql.DB, name string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, keyTimeout)
+	defer cancel()
+	fresh := make([]byte, keyLen)
+	// crypto/rand.Read never fails: it fills the slice or crashes the
+	// program.
+	rand.Read(fresh)
+	var key []byte
+	err := InTx(ctx, db, func(tx *sql.Tx) error {
+		// A name that has a key keeps it, so every call after the first
+		// reads the bytes the first one kept.
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO secret_keys (name, value, created_at) VALUES (?, ?, ?) ON CONFLICT (name) DO NOTHING`,
+			name, fresh, time.Now().UnixMilli(),
+		); err != nil {
+			return fmt.Errorf("keep a new key: %w", err)
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT value FROM secret_keys WHERE name = ?`, name).Scan(&key); err != nil {
+			return fmt.Errorf("read the key: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("key %s: %w", name, err)
+	}
+	return key, nil
 }
 
 // migration is one file of the set: its version, the number before the

@@ -131,7 +131,11 @@ export function Findings(props: ParentProps<{ scan: Scan; source?: boolean }>) {
         </Switch>
       </Section>
       <Show when={loaded() && findings.data.has_baseline}>
-        <Fixed findings={findings.data.fixed} />
+        <Fixed
+          findings={findings.data.fixed}
+          blocked={props.scan.blocked_warning}
+          cut={findings.data.coverage_warning}
+        />
       </Show>
     </>
   )
@@ -187,9 +191,7 @@ function FindingsList(props: { view: FindingsView; scan: Scan; source: boolean }
       </Show>
       <Show
         when={shown().length > 0}
-        fallback={
-          <EmptyState>{emptyText(filter(), props.view, scanEnded(props.scan.status))}</EmptyState>
-        }
+        fallback={<EmptyState>{emptyText(filter(), props.view, props.scan)}</EmptyState>}
       >
         {/* A sheet under the heading: a rule above the rows and rules
             between them, with no box to clip a focus outline (HRW 8.1). */}
@@ -205,18 +207,43 @@ function FindingsList(props: { view: FindingsView; scan: Scan; source: boolean }
   )
 }
 
+/** The clause an empty list of a blocked scan ends with, so it never reads
+ *  clean. It names no culprit: Tor that stopped, or a start URL no exit
+ *  reached, reads as blocked too. */
+const notClean = "this scan was blocked or could not reach the site, so this is not a clean result."
+
+/** The clause an empty list of a scan whose coverage was cut, and that was
+ *  not blocked, ends with: egress refused or could not reach part of the
+ *  site, as when an http:// site went down. */
+const notAllReached = "this scan could not reach all of the site, so this is not a clean result."
+
+/** The clause that keeps an empty list of scan, whose findings are view, from
+ *  reading clean, or undefined when the scan was neither blocked nor cut
+ *  short. A blocked scan keeps the blocked wording when both hold. */
+function caveat(view: FindingsView, scan: Scan): string | undefined {
+  if (scan.blocked_warning) return notClean
+  return view.coverage_warning ? notAllReached : undefined
+}
+
 /** What an empty list says: why the scan has no findings, or why the filter
- *  holds none, and where to look instead. */
-function emptyText(filter: Filter, view: FindingsView, ended: boolean): string {
+ *  holds none, and where to look instead. A blocked or cut-short scan's list
+ *  never reads clean, while it runs either, since the server warns as soon as
+ *  it sees a block or a cut. */
+function emptyText(filter: Filter, view: FindingsView, scan: Scan): string {
+  const unclean = caveat(view, scan)
   if (view.findings.length === 0) {
-    return ended
+    if (unclean) return `No findings, but ${unclean}`
+    return scanEnded(scan.status)
       ? "No findings in this scan."
       : "No findings yet. Each scanner's findings show here when it ends."
   }
   if (filter === "new") {
-    return view.has_baseline
-      ? "No new findings since the earlier scan."
-      : "No finding is marked new without an earlier scan to compare with."
+    if (!view.has_baseline) {
+      return "No finding is marked new without an earlier scan to compare with."
+    }
+    return unclean
+      ? `No new findings since the earlier scan, but ${unclean}`
+      : "No new findings since the earlier scan."
   }
   if (filter === "dismissed") return "No dismissed findings. Open a finding to dismiss it."
   return "Every finding is dismissed. Choose Dismissed to list them."
@@ -666,14 +693,37 @@ function Dismissal(props: {
  *  as what the list covers.
  *  It names no scanner: the view holds only this scan's runs, and a scanner
  *  that failed in the baseline but completed now with nothing found leaves
- *  no trace in it, so a list would read as complete when it may not be. */
-function Fixed(props: { findings: Finding[] }) {
+ *  no trace in it, so a list would read as complete when it may not be.
+ *  A blocked scan's scanner may have met the block where the finding was, and
+ *  a scan whose coverage was cut, blocked or not, may not have reached it, as
+ *  when an http:// site went down and egress answered every request itself.
+ *  So for either the section claims no fixes: its heading says the findings
+ *  were not found this time, and when it lists any the caveat stands in the
+ *  foreground under it. Its empty list claims no more than the server
+ *  compares, those scanners alone. */
+function Fixed(props: { findings: Finding[]; blocked: boolean; cut: boolean }) {
+  const unsure = () => props.blocked || props.cut
   return (
-    <Section title="Fixed since the earlier scan">
-      <p class="text-muted-foreground">Covers scanners that completed in both scans.</p>
+    <Section title={unsure() ? "Not found this time" : "Fixed since the earlier scan"}>
+      <div class="flex flex-col gap-1">
+        <Show when={unsure() && props.findings.length > 0}>
+          <p class="font-medium text-foreground">
+            {props.blocked
+              ? "This scan was blocked or could not reach the site, so these may still be there."
+              : "This scan could not reach all of the site, so these may still be there."}
+          </p>
+        </Show>
+        <p class="text-muted-foreground">Covers scanners that completed in both scans.</p>
+      </div>
       <Show
         when={props.findings.length > 0}
-        fallback={<EmptyState>Nothing fixed since the earlier scan.</EmptyState>}
+        fallback={
+          <EmptyState>
+            {unsure()
+              ? "Those scanners found again everything they found in the earlier scan."
+              : "Nothing fixed since the earlier scan."}
+          </EmptyState>
+        }
       >
         {/* A sheet under the heading, as the findings list is. */}
         <ul class="border-t">

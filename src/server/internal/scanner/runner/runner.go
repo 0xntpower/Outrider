@@ -1,7 +1,7 @@
 // Package runner runs the jobs the server drops into a scanner container's job
-// directory, one at a time. It starts the scanner's tool through an Adapter,
-// reports the job's status while the tool runs, and writes the tool's
-// findings when it ends.
+// directory, one at a time. It runs a job's steps, each one tool run, one
+// after another through an Adapter, reports the job's status while they run,
+// and writes the findings when the last ends.
 package runner
 
 import (
@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
@@ -34,7 +35,7 @@ const (
 	maxLine = 64 << 10
 	// versionTimeout bounds the tool's version query at start-up.
 	versionTimeout = time.Minute
-	// findingsTimeout bounds reading the findings once the tool has exited.
+	// findingsTimeout bounds reading the findings once the last step ended.
 	findingsTimeout = 2 * time.Minute
 	// outputDrain bounds the wait for the tool's output to close once the
 	// tool and its process group are gone. Only a process that left the group
@@ -52,25 +53,59 @@ const (
 // errStopped is the error of a job that ran when the runner stopped.
 var errStopped = errors.New("runner stopped")
 
-// Adapter is one scanner's tool behind the runner: the variation points of the
-// one pipeline every scanner runs through (HRA 3.3). The runner calls one
-// method at a time, so an adapter needs no locking of its own.
+// Step is one tool run of a job. A job runs its adapter's steps one after
+// another in one work directory.
+//
+// The runner owns the process Command returns: it starts it in a process
+// group of its own, reads its output and stops it. Command's ctx bounds only
+// the preparation.
+type Step struct {
+	// Name names the step's tool in the job's errors and the log, such as "katana".
+	Name string
+	// Phase is the job's phase from the step's start until a line of its
+	// output shows another. Empty shows none. The job's errors name it
+	// after Name, so two steps of one tool are told apart.
+	Phase string
+	// Share is the part of the time left before the job's deadline, at the
+	// step's start, that the step may run: above 0 and at most 1. The last
+	// step's is 1. A step stopped at its share may leave findings unreached,
+	// a crawl's included, since a later step finds nothing on a page the
+	// crawl never reached: the later steps still run, and the job then ends
+	// timed out with every finding partial, as at the deadline.
+	Share float64
+	// Command prepares the step's run once every step before it ended, and
+	// returns it unstarted, built with exec.Command, Stdout and Stderr unset.
+	// deadline is when the step must end, and ctx ends then at the latest.
+	// A nil command with a nil error skips the step.
+	Command func(ctx context.Context, work string, deadline time.Time) (*exec.Cmd, error)
+	// Progress returns the phase one line of the step's output shows, or "".
+	Progress func(line string) string
+	// ExitOK reports whether the step's exit code means its tool finished.
+	ExitOK func(code int) bool
+	// Short reads work once the step's tool finished, and returns why what
+	// it left there covers less than the step was to cover, or nil when it
+	// covers it all: a limit of the tool's own cut its run short, such as
+	// ZAP's on its active scan, or the tool wrote more than the adapter
+	// reads. A finding the step never reached may then be missing, so the
+	// job ends timed out with every finding partial, as when a step runs out
+	// of its share, and the error names the step. A limit that only bounds
+	// a crawl, such as katana's crawl duration, is no cut. An error that
+	// leaves it unknown is a cut too. nil for a step with no such limit.
+	Short func(work string) error
+}
+
+// Adapter is one scanner's tools behind the runner: the variation points of
+// the one pipeline every scanner runs through (HRA 3.3). The runner calls one
+// method, or one function of a Step, at a time, so an adapter needs no
+// locking of its own.
 type Adapter interface {
-	// Command prepares the tool's run of j in work, the job's working
-	// directory, and returns the command unstarted, built with exec.Command
-	// and with Stdout and Stderr unset. The runner owns the process from then
-	// on: it starts it in a process group of its own, reads its output and
-	// stops it. ctx, which ends at the job's deadline at the latest, bounds
-	// only the preparation.
-	Command(ctx context.Context, j job.Job, work string) (*exec.Cmd, error)
-	// Progress returns the phase text that one line of the tool's output
-	// shows, such as "spidering", or "" for a line that shows none.
-	Progress(line string) string
-	// ExitOK reports whether the tool's exit code means it finished its run.
-	ExitOK(code int) bool
-	// Findings reads the normalized findings from what the tool left in work.
-	// The runner calls it once after the tool exits, for any reason, with a
-	// deadline of its own on ctx, since the job's may have passed.
+	// Steps returns j's steps in the order they run. The runner calls it
+	// once a job, before the first step.
+	Steps(j job.Job) ([]Step, error)
+	// Findings reads the normalized findings from what the steps left in
+	// work. The runner calls it once after the last step ends, for any
+	// reason, with a deadline of its own on ctx, since the job's may have
+	// passed.
 	Findings(ctx context.Context, j job.Job, work string) ([]finding.Finding, error)
 	// Version returns the tool's own version.
 	Version(ctx context.Context) (string, error)
@@ -79,20 +114,46 @@ type Adapter interface {
 	Check(ctx context.Context) error
 }
 
+// Observer is an adapter that reports Observations. The runner calls Observe
+// once a job's tool is gone, after Findings, within the findings read's
+// deadline, and puts the result on the final status. A failure is logged at
+// warn and leaves the status without observations. It never fails the run.
+// Observe runs after a failed step or a failed Findings too, and Findings and
+// Observe share the one deadline. It does not run for a job refused before
+// any step ran, or for one the server abandoned while its steps ran, and a
+// job abandoned after them writes no status at all.
+//
+// Unlike a step's Short, which decides how much of the run the findings
+// cover, what Observe returns changes no state, error or finding, and a job
+// the runner stopped reports it too. The runner passes it on as it stands,
+// so an Observer reports nothing a tool could echo the session into: counts,
+// and the certificates of the job's own hosts.
+type Observer interface {
+	Observe(ctx context.Context, j job.Job, work string) (job.Observations, error)
+}
+
 // Runner runs one job at a time from Dir.
 //
 // The server owns the job's clock: it sets the deadline in job.json, and the
-// runner holds the tool to it. The runner never retries a job. A job ends
-// once, in a fixed order: findings.json, then the final status, then job.json
-// and work/ are removed. A job.json whose status.json is already its own ran
-// before, so the runner settles it and never runs it again. At start-up every
-// job found is one an earlier runner left, and it fails with "runner
-// restarted" unless its own status was already final. A cancel that arrives
-// after the tool exited changes nothing.
+// runner holds the steps to it, each to its share of the time left. A step
+// that fails or outlives its share does not stop the job, and the next step
+// runs. A step that outlives its share, or whose tool ended its run short
+// (Step.Short), may have left findings unreached, so the job then ends timed
+// out with every finding partial, as at the deadline, and a comparison never
+// takes a finding the run did not reach as fixed. A cancel, the deadline, the
+// runner's shutdown or the job's abandonment stops the running step and runs
+// no further one.
+// The runner never retries a job. A job ends once, in a fixed order:
+// findings.json, then the final status, then job.json and work/ are removed.
+// A job.json whose status.json is already its own ran before, so the runner
+// settles it and never runs it again. At start-up every job found is one an
+// earlier runner left, and it fails with "runner restarted" unless its own
+// status was already final. A cancel that arrives after the last step's tool
+// exited changes nothing.
 //
 // The server abandons a job by clearing the directory, as it does when it
-// restarts. A job whose job.json disappears or names another job while the
-// tool runs is abandoned: the runner stops the tool as for a cancel, writes
+// restarts. A job whose job.json disappears or names another job while its
+// steps run is abandoned: the runner stops the tool as for a cancel, writes
 // nothing for the job, since the directory now belongs to the server or to
 // the next job, removes its work/ and goes back to polling.
 //
@@ -116,8 +177,9 @@ type Runner struct {
 	version string
 }
 
-// stopReason is why the runner stopped the tool. Zero means it did not: the
-// tool exited by itself.
+// stopReason is why the runner stopped a step's tool. Zero means it did not:
+// the tool exited by itself. stopStep stops the step alone, and every other
+// reason the whole job.
 type stopReason int
 
 const (
@@ -125,6 +187,7 @@ const (
 	stopDeadline
 	stopShutdown
 	stopAbandoned
+	stopStep
 )
 
 var stopNames = [...]string{
@@ -132,15 +195,23 @@ var stopNames = [...]string{
 	stopDeadline:  "deadline passed",
 	stopShutdown:  "runner stopping",
 	stopAbandoned: "abandoned by the server",
+	stopStep:      "the step's share of the time passed",
 }
 
 func (s stopReason) String() string {
 	return stopNames[s]
 }
 
+// endsJob reports whether s stops the whole job, and not only its step.
+func (s stopReason) endsJob() bool {
+	return s != 0 && s != stopStep
+}
+
 // result is how a job ended. An abandoned job has nothing else to report.
-// partial is set when the runner stopped the tool, so its findings may be
-// incomplete.
+// partial is set when the runner stopped the job or a step at its share, or a
+// step's tool ended its run short, so its findings may be incomplete.
+// observed is what an Observer saw, nil when the adapter is none or its
+// Observe failed.
 type result struct {
 	abandoned bool
 	partial   bool
@@ -148,6 +219,7 @@ type result struct {
 	err       error
 	phase     string
 	findings  []finding.Finding
+	observed  *job.Observations
 }
 
 // Run settles any job an earlier runner left, asks the tool for its version,
@@ -245,9 +317,9 @@ func (r *Runner) discard(ctx context.Context, err error) {
 func (r *Runner) runJob(ctx context.Context, j job.Job) {
 	logger := r.Logger.With("job_id", j.ID)
 	logger.InfoContext(ctx, "job started", "job", j)
-	redact := redactor(j.Headers)
+	redact := Redactor(j.Headers)
 	res := r.execute(ctx, logger, j, redact)
-	// The server may abandon the job after the tool exited, while its
+	// The server may abandon the job after the last tool exited, while its
 	// output drains and its findings are read. finish would then write into
 	// the next job's directory and remove the next job's job.json, so the
 	// check runs again here, just before the first write.
@@ -268,37 +340,188 @@ func (r *Runner) abandon(ctx context.Context, logger *slog.Logger) {
 	logger.WarnContext(ctx, "job abandoned by the server")
 }
 
-// execute runs the tool for j and collects its findings. A session that
-// job.ValidateHeaders refuses fails the job before the tool starts, since
-// every adapter passes the session to its tool as it stands. The server writes
-// job.json without that check.
+// execute runs j's steps and collects their findings. A session that
+// job.ValidateHeaders refuses fails the job before any step starts, since
+// every adapter passes the session to its tools as it stands. The server
+// writes job.json without that check. Steps that validate refuses fail it
+// there too.
 func (r *Runner) execute(ctx context.Context, logger *slog.Logger, j job.Job, redact *strings.Replacer) result {
 	if err := job.ValidateHeaders(j.Headers); err != nil {
 		return result{state: job.Failed, err: fmt.Errorf("the session: %w", err)}
+	}
+	steps, err := r.Adapter.Steps(j)
+	if err == nil {
+		err = validate(steps)
+	}
+	if err != nil {
+		return result{state: job.Failed, err: fmt.Errorf("the job's steps: %w", err)}
 	}
 	r.writeRunning(ctx, logger, j, "")
 	work, err := r.Dir.Work()
 	if err != nil {
 		return result{state: job.Failed, err: fmt.Errorf("create the work directory: %w", err)}
 	}
-	t, err := r.start(ctx, logger, j, work, redact)
-	if err != nil {
-		return result{state: job.Failed, err: err}
-	}
-	stop, waitErr := r.supervise(ctx, logger, j, t)
-	t.end(ctx, logger)
-	// The exit was received from t.exited, so Wait has set ProcessState.
-	res := r.outcome(stop, t.cmd.ProcessState, waitErr)
+	res := r.runSteps(ctx, logger, j, steps, work, redact)
 	if res.abandoned {
 		return res
 	}
-	res.phase = t.phase()
-	r.collect(ctx, j, work, &res)
+	r.collect(ctx, logger, j, work, redact, &res)
 	return res
 }
 
-// tool is one run of the scanner's tool: its process, the goroutines that wait
-// for it and read its output, and the last phase that output showed.
+// validate refuses steps a job cannot run: none, a share outside (0, 1], or
+// a last share below 1, which would leave the end of the job's time unused.
+func validate(steps []Step) error {
+	if len(steps) == 0 {
+		return errors.New("the adapter gave no step")
+	}
+	for _, s := range steps {
+		// NaN fails both comparisons, so it is refused too.
+		if inRange := s.Share > 0 && s.Share <= 1; !inRange {
+			return fmt.Errorf("step %s has a share of %v, outside (0, 1]", s.Name, s.Share)
+		}
+	}
+	if last := steps[len(steps)-1]; last.Share < 1 {
+		return fmt.Errorf("the last step, %s, has a share of %v, below 1", last.Name, last.Share)
+	}
+	return nil
+}
+
+// runSteps runs steps in turn in work, each to its share of the job's time.
+// A step that fails adds its error and the next one still runs, since a later
+// step may still find something, and the job then fails with every step's
+// error. A step that runs out of its share, or ends short (Step.Short), adds
+// an error that names it, the next one still runs, and the job then times out
+// with its findings partial. A stop of the whole job stops the running step
+// and runs no further one.
+func (r *Runner) runSteps(ctx context.Context, logger *slog.Logger, j job.Job, steps []Step, work string, redact *strings.Replacer) result {
+	res := result{state: job.Completed}
+	for _, s := range steps {
+		stop := r.interrupted(ctx, logger, j)
+		if stop == 0 {
+			stop = r.runStep(ctx, logger.With("step", s.label()), j, s, work, redact, &res)
+		}
+		if stop.endsJob() {
+			return stopped(stop, res)
+		}
+		if stop == stopStep {
+			res.err = errors.Join(res.err, outOfShare(s))
+			res.partial = true
+		}
+	}
+	switch {
+	case res.partial:
+		res.state = job.TimedOut
+	case res.err != nil:
+		res.state = job.Failed
+	}
+	return res
+}
+
+// outOfShare is the error of s, a step that ran out of its share.
+func outOfShare(s Step) error {
+	return fmt.Errorf("%s ran out of its share of the job's time", s.label())
+}
+
+// label names s in the job's errors: its tool, and its phase where it has
+// one, since several steps can run one tool.
+func (s Step) label() string {
+	if s.Phase == "" {
+		return s.Name
+	}
+	return s.Name + " (" + s.Phase + ")"
+}
+
+// interrupted returns why the job must stop before its next step starts, or
+// zero. supervise watches for the same while a step runs.
+func (r *Runner) interrupted(ctx context.Context, logger *slog.Logger, j job.Job) stopReason {
+	switch {
+	case r.abandoned(ctx, logger, j):
+		return stopAbandoned
+	case r.Dir.CancelRequested():
+		return stopCancel
+	case !time.Now().Before(j.Deadline):
+		return stopDeadline
+	case ctx.Err() != nil:
+		return stopShutdown
+	}
+	return 0
+}
+
+// runStep runs s, one step of j, in work until its tool exits or the runner
+// stops it, and returns why the runner stopped it, zero when it exited by
+// itself. The step's error joins res.err, a step that ended short sets
+// res.partial, and the last phase its tool showed becomes res.phase. A step
+// skipped leaves res as it was.
+func (r *Runner) runStep(ctx context.Context, logger *slog.Logger, j job.Job, s Step, work string, redact *strings.Replacer, res *result) stopReason {
+	deadline := stepDeadline(time.Now(), j.Deadline, s.Share)
+	cmd, err := prepare(ctx, s, work, deadline)
+	if err != nil {
+		res.err = errors.Join(res.err, fmt.Errorf("prepare %s: %w", s.label(), err))
+		return 0
+	}
+	if cmd == nil {
+		logger.InfoContext(ctx, "the step has nothing to run, skipping it")
+		return 0
+	}
+	t, err := start(ctx, logger, s, cmd, redact)
+	if err != nil {
+		res.err = errors.Join(res.err, err)
+		return 0
+	}
+	// As at a heartbeat, the job.json check keeps the write out of a
+	// directory the server cleared, and supervise's first poll then stops
+	// the tool.
+	if !r.abandoned(ctx, logger, j) {
+		r.writeRunning(ctx, logger, j, t.phase())
+	}
+	stop, waitErr := r.supervise(ctx, logger, j, t, deadline)
+	t.end(ctx, logger)
+	res.phase = t.phase()
+	if stop == 0 {
+		// The exit was received from t.exited, so Wait has set ProcessState.
+		endStep(s, t.cmd.ProcessState, waitErr, work, res)
+	}
+	return stop
+}
+
+// endStep adds to res how s ended, whose tool exited by itself as ps and
+// waitErr show: the exit's error, or once the tool finished, why it ended
+// short, which leaves the job's findings partial.
+func endStep(s Step, ps *os.ProcessState, waitErr error, work string, res *result) {
+	if err := exitErr(s, ps, waitErr); err != nil {
+		res.err = errors.Join(res.err, err)
+		return
+	}
+	if s.Short == nil {
+		return
+	}
+	if err := s.Short(work); err != nil {
+		res.err = errors.Join(res.err, fmt.Errorf("%s ended short: %w", s.label(), err))
+		res.partial = true
+	}
+}
+
+// stepDeadline returns when a step that starts at now with share must end:
+// share of the time left to end, the job's deadline, and end itself at
+// share 1.
+func stepDeadline(now, end time.Time, share float64) time.Time {
+	if share >= 1 {
+		return end
+	}
+	return now.Add(time.Duration(share * float64(end.Sub(now))))
+}
+
+// prepare asks s for its command, with the preparation bounded by the step's
+// deadline.
+func prepare(ctx context.Context, s Step, work string, deadline time.Time) (*exec.Cmd, error) {
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	return s.Command(ctx, work, deadline)
+}
+
+// tool is one run of a step's tool: its process, the goroutines that wait for
+// it and read its output, and the last phase that output showed.
 type tool struct {
 	cmd *exec.Cmd
 	// out is the read end of the pipe that carries the tool's stdout and
@@ -309,17 +532,14 @@ type tool struct {
 	last   atomic.Pointer[string]
 }
 
-// start starts the tool for j in a process group of its own, with stdout and
-// stderr on one pipe whose lines go to the debug log and through Progress.
-// Each line's session values are redacted first.
-func (r *Runner) start(ctx context.Context, logger *slog.Logger, j job.Job, work string, redact *strings.Replacer) (*tool, error) {
-	cmd, err := r.command(ctx, j, work)
-	if err != nil {
-		return nil, fmt.Errorf("prepare the tool: %w", err)
-	}
+// start starts cmd, s's tool, in a process group of its own, with stdout and
+// stderr on one pipe whose lines go to the debug log and through s.Progress.
+// Each line's session values are redacted first. The tool's phase starts as
+// s.Phase.
+func start(ctx context.Context, logger *slog.Logger, s Step, cmd *exec.Cmd, redact *strings.Replacer) (*tool, error) {
 	pr, pw, err := os.Pipe()
 	if err != nil {
-		return nil, fmt.Errorf("open the tool's output pipe: %w", err)
+		return nil, fmt.Errorf("open the output pipe of %s: %w", s.label(), err)
 	}
 	cmd.Stdout, cmd.Stderr = pw, pw
 	ownGroup(cmd)
@@ -330,13 +550,15 @@ func (r *Runner) start(ctx context.Context, logger *slog.Logger, j job.Job, work
 		logger.WarnContext(ctx, "cannot close the runner's copy of the tool's output", "error", err)
 	}
 	if startErr != nil {
-		return nil, errors.Join(fmt.Errorf("start the tool: %w", startErr), pr.Close())
+		return nil, errors.Join(fmt.Errorf("start %s: %w", s.label(), startErr), pr.Close())
 	}
 	t := &tool{cmd: cmd, out: pr}
+	first := s.Phase
+	t.last.Store(&first)
 	t.output = safego.Go(func() error {
 		return readLines(pr, func(line string) {
 			logger.DebugContext(ctx, "tool output", "line", redact.Replace(line))
-			if phase := r.Adapter.Progress(line); phase != "" {
+			if phase := s.Progress(line); phase != "" {
 				phase = redact.Replace(phase)
 				t.last.Store(&phase)
 			}
@@ -349,40 +571,39 @@ func (r *Runner) start(ctx context.Context, logger *slog.Logger, j job.Job, work
 	return t, nil
 }
 
-// command asks the adapter for the tool's command, with the preparation
-// bounded by the job's deadline.
-func (r *Runner) command(ctx context.Context, j job.Job, work string) (*exec.Cmd, error) {
-	ctx, cancel := context.WithDeadline(ctx, j.Deadline)
-	defer cancel()
-	return r.Adapter.Command(ctx, j, work)
-}
-
-// redactor replaces the session with [redacted] in all the runner passes on
+// Redactor replaces the session with [redacted] in all the runner passes on
 // from a tool: the lines of its output, the error its run ends with and every
 // string of its findings, which quote what the site sent back and so can echo
-// the session. A tool may echo a header whole or in part, so the redactor
-// replaces each header's whole value and its secret pieces: the value of each
+// the session. An adapter uses it to tell the session in what a tool found.
+// A tool may echo a header whole or in part, so the redactor replaces each
+// header's whole value and its secret pieces: the value of each
 // name=value pair of a Cookie, and the credentials after the scheme of an
-// Authorization or Proxy-Authorization header. Each goes as it stands, and URL-
-// and HTML-escaped. Names and schemes stay in clear, and so does a value or a
+// Authorization or Proxy-Authorization header. Each goes as it stands, URL-
+// and HTML-escaped, and as JSON writes it inside a string, with and without
+// the escapes of <, > and & that encoding/json adds by default, since a tool
+// that prints JSON, as katana does, escapes a ", a \ and a control character
+// in it. Names and schemes stay in clear, and so does a value or a
 // piece under minSecret bytes, which would match all over what it is applied
 // to: X-Tenant: 1 would rewrite every 1. Longer strings go first: at one
 // position the Replacer takes the first that matches, so a string that starts
 // another would leave the other's tail in clear.
 //
-// ponytail: exact strings of 4 bytes or more in those three forms only. A
-// shorter value or piece, a value a tool prints in another encoding (JSON's
-// \u escapes, Basic credentials decoded from base64), cut short or split
-// across lines gets through. That is why tool output is logged at debug level
-// alone.
-func redactor(h job.Headers) *strings.Replacer {
+// ponytail: exact strings of 4 bytes or more in those five forms only. A
+// shorter value or piece, a value a tool prints in another encoding (Basic
+// credentials decoded from base64, a JSON encoder that escapes more than
+// encoding/json does), cut short or split across lines gets through. That is
+// why tool output is logged at debug level alone.
+func Redactor(h job.Headers) *strings.Replacer {
 	seen := make(map[string]bool)
 	var secrets []string
 	add := func(s string) {
 		if len(s) < minSecret {
 			return
 		}
-		for _, form := range []string{s, url.QueryEscape(s), url.PathEscape(s), html.EscapeString(s)} {
+		for _, form := range []string{
+			s, url.QueryEscape(s), url.PathEscape(s), html.EscapeString(s),
+			jsonString(s, true), jsonString(s, false),
+		} {
 			if form != "" && !seen[form] {
 				seen[form] = true
 				secrets = append(secrets, form)
@@ -401,6 +622,21 @@ func redactor(h job.Headers) *strings.Replacer {
 		pairs = append(pairs, s, redacted)
 	}
 	return strings.NewReplacer(pairs...)
+}
+
+// jsonString returns s as encoding/json writes it inside a string, without
+// the quotes, with <, > and & escaped when escapeHTML.
+func jsonString(s string, escapeHTML bool) string {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(escapeHTML)
+	if err := enc.Encode(s); err != nil {
+		// encoding/json fails only on a type or value it cannot encode, and
+		// every string encodes, whatever its bytes.
+		panic("runner: encode a string as JSON: " + err.Error())
+	}
+	quoted := strings.TrimSuffix(b.String(), "\n")
+	return quoted[1 : len(quoted)-1]
 }
 
 // secretPieces returns the parts of hd's value that a tool may echo on their
@@ -453,16 +689,24 @@ func redactFindings(found []finding.Finding, redact *strings.Replacer) {
 	}
 }
 
-// supervise waits for the tool to exit. Meanwhile it rewrites status.json
-// every Heartbeat, and stops the tool when the server cancels or abandons the
-// job, the deadline passes or ctx ends: SIGTERM to the tool's process group,
-// then SIGKILL once StopGrace runs out. It returns why it stopped the tool,
-// zero when the tool exited by itself, and the tool's exit error. An
-// abandonment overrides a stop already under way, and no status is written
-// after it.
-func (r *Runner) supervise(ctx context.Context, logger *slog.Logger, j job.Job, t *tool) (stopReason, error) {
-	deadline := time.NewTimer(time.Until(j.Deadline))
-	defer deadline.Stop()
+// supervise waits for a step's tool to exit. Meanwhile it rewrites
+// status.json every Heartbeat, and stops the tool when the server cancels or
+// abandons the job, the job's deadline or the step's own passes, or ctx
+// ends: SIGTERM to the tool's process group, then SIGKILL once
+// StopGrace runs out. It returns why it stopped the tool, zero when the tool
+// exited by itself, and the tool's exit error. A stop of the whole job
+// overrides the step's own stop under way, and an abandonment any stop. No
+// status is written after an abandonment.
+func (r *Runner) supervise(ctx context.Context, logger *slog.Logger, j job.Job, t *tool, deadline time.Time) (stopReason, error) {
+	end := time.NewTimer(time.Until(j.Deadline))
+	defer end.Stop()
+	// The step's own deadline matters only before the job's.
+	var share <-chan time.Time
+	if deadline.Before(j.Deadline) {
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		share = timer.C
+	}
 	poll := time.NewTicker(r.Poll)
 	defer poll.Stop()
 	beat := time.NewTicker(r.Heartbeat)
@@ -495,11 +739,13 @@ func (r *Runner) supervise(ctx context.Context, logger *slog.Logger, j job.Job, 
 			switch {
 			case stop != stopAbandoned && r.abandoned(ctx, logger, j):
 				reason = stopAbandoned
-			case stop == 0 && r.Dir.CancelRequested():
+			case !stop.endsJob() && r.Dir.CancelRequested():
 				reason = stopCancel
 			}
-		case <-deadline.C:
+		case <-end.C:
 			reason = stopDeadline
+		case <-share:
+			reason = stopStep
 		case <-done:
 			// A closed channel stays ready, so it is read once.
 			done = nil
@@ -509,12 +755,17 @@ func (r *Runner) supervise(ctx context.Context, logger *slog.Logger, j job.Job, 
 		case reason == 0:
 		case stop == 0:
 			stop = reason
-			logger.InfoContext(ctx, "stopping the tool", "reason", stop.String())
+			if stop == stopStep {
+				logger.WarnContext(ctx, "the step ran out of its share of the job's time, stopping it", "deadline", deadline)
+			} else {
+				logger.InfoContext(ctx, "stopping the tool", "reason", stop.String())
+			}
 			t.signal(ctx, logger, syscall.SIGTERM)
 			grace = time.After(r.StopGrace)
-		case reason == stopAbandoned:
+		case reason == stopAbandoned || !stop.endsJob():
+			// The tool is stopping already, now for the whole job.
 			stop = reason
-			logger.InfoContext(ctx, "the job was abandoned while the tool stops")
+			logger.InfoContext(ctx, "the job stops while its step stops", "reason", stop.String())
 		}
 	}
 }
@@ -582,35 +833,46 @@ func (t *tool) closeOutput(ctx context.Context, logger *slog.Logger) {
 	}
 }
 
-// outcome is how the tool's run ended, before its findings are read.
-func (r *Runner) outcome(stop stopReason, ps *os.ProcessState, waitErr error) result {
-	switch stop {
-	case stopCancel:
-		return result{state: job.Cancelled, partial: true}
-	case stopDeadline:
-		return result{state: job.TimedOut, partial: true}
-	case stopShutdown:
-		return result{state: job.Failed, err: errStopped, partial: true}
-	case stopAbandoned:
-		return result{abandoned: true}
-	}
+// exitErr is the error of s, whose tool exited by itself as ps and waitErr
+// show, or nil when its exit code means the tool finished.
+func exitErr(s Step, ps *os.ProcessState, waitErr error) error {
 	switch {
 	case ps == nil:
-		return result{state: job.Failed, err: fmt.Errorf("wait for the tool: %w", waitErr)}
+		return fmt.Errorf("wait for %s: %w", s.label(), waitErr)
 	case !ps.Exited():
-		return result{state: job.Failed, err: fmt.Errorf("the tool was killed: %s", ps)}
-	case !r.Adapter.ExitOK(ps.ExitCode()):
-		return result{state: job.Failed, err: fmt.Errorf("the tool exited with code %d", ps.ExitCode())}
+		return fmt.Errorf("%s was killed: %s", s.label(), ps)
+	case !s.ExitOK(ps.ExitCode()):
+		return fmt.Errorf("%s exited with code %d", s.label(), ps.ExitCode())
 	}
-	return result{state: job.Completed}
+	return nil
 }
 
-// collect reads the findings once the tool is gone. A failure to read them
-// fails the run, unless the runner stopped the tool, whose state stands with
-// the failure noted. Every finding of a run the runner stopped (cancelled,
-// timed out, or cut off by the runner's own shutdown) is partial.
-func (r *Runner) collect(ctx context.Context, j job.Job, work string, res *result) {
-	// A runner that is stopping still collects what the tool found, and a
+// stopped is how a job ends that the runner stopped for stop, before its
+// findings are read, given res, what its steps showed until then. stop is a
+// reason that ends the job, never zero or stopStep.
+func stopped(stop stopReason, res result) result {
+	switch stop {
+	case stopAbandoned:
+		return result{abandoned: true}
+	case stopCancel:
+		res.state = job.Cancelled
+	case stopDeadline:
+		res.state = job.TimedOut
+	default:
+		// stopShutdown, the one reason left that ends a job.
+		res.state, res.err = job.Failed, errors.Join(res.err, errStopped)
+	}
+	res.partial = true
+	return res
+}
+
+// collect reads the findings once the last step is gone, then what an
+// Observer saw. A failure to read the findings fails the run, unless the
+// runner stopped the job, whose state stands with the failure noted. Every
+// finding of a run the runner stopped (cancelled, timed out, or cut off by
+// the runner's own shutdown) is partial.
+func (r *Runner) collect(ctx context.Context, logger *slog.Logger, j job.Job, work string, redact *strings.Replacer, res *result) {
+	// A runner that is stopping still collects what the steps found, and a
 	// run that timed out is past the job's deadline, so the read gets a
 	// deadline of its own.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), findingsTimeout)
@@ -628,12 +890,30 @@ func (r *Runner) collect(ctx context.Context, j job.Job, work string, res *resul
 		}
 	}
 	res.findings = found
+	res.observed = r.observe(ctx, logger, j, work, redact)
+}
+
+// observe returns what the adapter saw of the site, or nil when it is no
+// Observer or its Observe failed, which is logged at warn with the session
+// taken out, since an adapter's error can quote the tool's output.
+func (r *Runner) observe(ctx context.Context, logger *slog.Logger, j job.Job, work string, redact *strings.Replacer) *job.Observations {
+	o, ok := r.Adapter.(Observer)
+	if !ok {
+		return nil
+	}
+	seen, err := o.Observe(ctx, j, work)
+	if err != nil {
+		logger.WarnContext(ctx, "cannot read what the tool saw, leaving the status without it", "error", redact.Replace(err.Error()))
+		return nil
+	}
+	return &seen
 }
 
 // finish ends j in its fixed order: findings.json, then the final status,
 // then job.json and work/ go, and the session with them. The findings and the
 // status reach the server's database, so redact takes the session out of
-// both.
+// both. The status's observations go as the Observer gave them, since they
+// can hold no session (see Observer).
 func (r *Runner) finish(ctx context.Context, logger *slog.Logger, j job.Job, res result, redact *strings.Replacer) {
 	findings := res.findings
 	if findings == nil {
@@ -644,7 +924,7 @@ func (r *Runner) finish(ctx context.Context, logger *slog.Logger, j job.Job, res
 		res.state = job.Failed
 		res.err = errors.Join(res.err, fmt.Errorf("write findings.json: %w", err))
 	}
-	s := job.Status{JobID: j.ID, State: res.state, Phase: res.phase}
+	s := job.Status{JobID: j.ID, State: res.state, Phase: res.phase, Observed: res.observed}
 	if res.err != nil {
 		// An adapter's error can quote the tool's output.
 		s.Error = redact.Replace(res.err.Error())

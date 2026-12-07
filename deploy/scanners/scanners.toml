@@ -6,14 +6,27 @@
 #   name      The scanner's short name. Its image is
 #             ghcr.io/0xntpower/outrider-<name> and its container
 #             outrider-<name>.
-#   image     The upstream image its Dockerfile builds FROM, as repo:tag.
 #   releases  Where its new releases are looked up: "github:<owner>/<repo>"
 #             for GitHub releases, or "registry" for the image's tags.
 #   channel   "lts" when the project publishes an LTS line. Otherwise
 #             "stable", the newest stable release, never a pre-release,
 #             nightly or weekly build.
 #   version   The pinned upstream version.
+#
+# And the upstream build it ships, in exactly one of two forms. An upstream
+# image, which its Dockerfile builds FROM:
+#
+#   image     The upstream image, as repo:tag.
 #   digest    The pinned image's index digest, sha256:<hex>.
+#
+# Or a file of the GitHub release `version` names, for a scanner whose
+# upstream image lags its releases. Its Dockerfile fetches the file and builds
+# on a base image tools/make/tool-versions.env pins:
+#
+#   release_file         The release asset's name, such as
+#                        x86_64-linux-<tool>.tar.gz.
+#   release_file_sha256  Its SHA-256, which GitHub records for the asset and
+#                        the image build checks before it unpacks anything.
 #
 # And optionally, for nuclei alone, which bakes its templates into the image:
 #
@@ -22,16 +35,91 @@
 #   templates_sha256   The SHA-256 of that release's archive, which the image
 #                      build checks before it unpacks it.
 #
-# deploy/scanners/<name>/Dockerfile takes the image as
-# ARG SCANNER_IMAGE=<image>@<digest>, and nuclei's the templates as
-# ARG TEMPLATES_VERSION and ARG TEMPLATES_SHA256. `make.py pins` holds each to
-# its entry here. `make.py scanners test <name>` runs the scanner's contract
-# tests, against deploy/scanners/<name>/expect.toml.
+# And for feroxbuster alone, which bakes its wordlists into the image:
+#
+#   wordlists_version       The SecLists release the wordlists come from. It
+#                           moves with feroxbuster.
+#   wordlist_safe_sha256    The SHA-256 of Discovery/Web-Content/common.txt at
+#                           that release, the Safe wordlist.
+#   wordlist_attack_sha256  The SHA-256 of
+#                           Discovery/Web-Content/raft-small-words.txt at that
+#                           release, the Attack wordlist.
+#
+# A scanner whose image also carries another tool, as nuclei's carries katana,
+# names it in a [[scanner.tool]] table after its own fields, one per tool. The
+# tool moves with its scanner. Its image builds it from the source archive
+# GitHub serves of its release tag, with the Go builder image
+# tools/make/tool-versions.env pins as GO_IMAGE, and applies
+# deploy/scanners/<scanner>/<tool>.patch when there is one. Each table holds,
+# all as strings:
+#
+#   name           The tool's short name, lowercase letters and digits.
+#   releases       As a scanner's.
+#   channel        As a scanner's.
+#   version        The pinned upstream version.
+#   source_tag     The release's tag, which names its source archive: version,
+#                  or v and version.
+#   source_sha256  The SHA-256 of that archive, which the image build checks
+#                  before it unpacks anything.
+#
+# deploy/scanners/<name>/Dockerfile takes an image as
+# ARG SCANNER_IMAGE=<image>@<digest>, or a release file as ARG SCANNER_VERSION,
+# ARG RELEASE_FILE and ARG RELEASE_FILE_SHA256. nuclei's takes the templates
+# as ARG TEMPLATES_VERSION and ARG TEMPLATES_SHA256, and feroxbuster's the
+# wordlists as ARG WORDLISTS_VERSION, ARG WORDLIST_SAFE_SHA256 and
+# ARG WORDLIST_ATTACK_SHA256. A scanner's Dockerfile takes each of its tools'
+# source as ARG <NAME>_SOURCE_TAG and ARG <NAME>_SOURCE_SHA256, katana's as
+# ARG KATANA_SOURCE_TAG and ARG KATANA_SOURCE_SHA256.
+# `make.py pins` holds each to its entry here.
+# `make.py scanners test <name>` runs the scanner's contract tests, against
+# deploy/scanners/<name>/expect.toml.
+#
+# The [tor] table at the end pins the Tor client in the outrider-tor image,
+# which the Tor scans leave through. Tor is no scanner, so it has no contract
+# tests and the scanner list never includes it, but /scanner-upgrade moves it
+# as it moves the scanners. It holds, all as strings:
+#
+#   releases        "deb:<repository>", the Tor Project's Debian repository.
+#   channel         "stable": the newest tor in the repository's suite named
+#                   for the codename of DEBIAN_IMAGE in
+#                   tools/make/tool-versions.env, as its
+#                   dists/<codename>/main/binary-amd64/Packages lists it,
+#                   never its tor-experimental or tor-nightly suites.
+#   version         Tor's version.
+#   package         The Debian package version apt installs, which starts
+#                   with version and a hyphen.
+#   keyring_sha256  The SHA-256 of the repository's archive signing key,
+#                   A3C4F0F979CAA22CDBA8F512EE8CBC9E886DDD89.asc, which the
+#                   image build checks before apt trusts it.
+#
+# deploy/tor/Dockerfile takes package as ARG TOR_PACKAGE and keyring_sha256 as
+# ARG TOR_KEYRING_SHA256, and `make.py pins` holds both to this table. A Tor
+# client below the protocol versions the network requires stops working, so a
+# Tor security release ships as a patch release of its own.
+#
+# The pin breaks every image build, all seven images and not only
+# outrider-tor's, at each Tor release, since the repository then drops the
+# pinned package, and whenever the Tor Project republishes the key file to
+# extend a subkey's expiry, since its SHA-256 then changes. A Tor release
+# shows as apt's
+#
+#   E: Version '<package>' for 'tor' was not found
+#
+# and a republished key as the key's ADD failing its --checksum with
+#
+#   digest mismatch sha256:<new hash>: sha256:<keyring_sha256>
+#
+# Either way, run /scanner-upgrade, which moves the pin.
 
 # nuclei's images are on Docker Hub, tagged by release. The templates are the
 # newest nuclei-templates release when nuclei moves, and templates_sha256 is
 # the SHA-256 of GitHub's source archive of that tag, which matches the
-# checksums file the release publishes.
+# checksums file the release publishes. katana, which crawls the site in the
+# image's Chromium before nuclei runs in an Attack scan, is built from its
+# release's source with katana.patch beside nuclei's Dockerfile, which bounds
+# four waits that 1.9.0 leaves without a deadline, each of which held a crawl
+# until its crawl duration ended. source_sha256 is the SHA-256 of GitHub's
+# source archive of source_tag.
 [[scanner]]
 name = "nuclei"
 image = "projectdiscovery/nuclei:v3.11.1"
@@ -41,6 +129,14 @@ version = "3.11.1"
 digest = "sha256:582d5546902e67052097cb2d07296c642d50a1afc5e44623cb038845df9a32eb"
 templates_version = "v10.5.3"
 templates_sha256 = "6a4b0670b52c5186391ed41bbe26de5f14a682aa7dc37aa9bec6e896accf2be5"
+
+[[scanner.tool]]
+name = "katana"
+releases = "github:projectdiscovery/katana"
+channel = "stable"
+version = "1.9.0"
+source_tag = "v1.9.0"
+source_sha256 = "d5b3d4f6facb1f6c0e888f031d46ac0d383d42906e1bcdbeb3305fca1695a405"
 
 # testssl.sh tags its images by release line alone. 3.2, the stable line, is
 # rebuilt from its branch, which takes bug fixes between releases, so the
@@ -66,3 +162,30 @@ releases = "github:zaproxy/zaproxy"
 channel = "stable"
 version = "2.17.1"
 digest = "sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c"
+
+# feroxbuster's own image, epi052/feroxbuster on Docker Hub, tags no release
+# but an old one. Its latest is rebuilt from whichever release was newest when
+# main last moved, so it lags the releases. The image is built instead from
+# the release's static x86_64 Linux binary. The wordlists are the newest
+# SecLists release when feroxbuster moves, and each SHA-256 is of the file as
+# raw.githubusercontent.com serves it at that tag.
+[[scanner]]
+name = "feroxbuster"
+releases = "github:epi052/feroxbuster"
+channel = "stable"
+version = "2.14.0"
+release_file = "x86_64-linux-feroxbuster.tar.gz"
+release_file_sha256 = "3ab2cefdb03af090bcf11c4b82bd85a7e8a2b4439237ac06993568eade28ee96"
+wordlists_version = "2026.2"
+wordlist_safe_sha256 = "47fb86ca6fb3f97e5491161581900d6d99851fb16764eacddf16aa85617c956a"
+wordlist_attack_sha256 = "1aadf7dafde5ca68f5e5160c9206f7be6f6fc701775cdea30ba01bbb6d8db8ad"
+
+# Tor's Debian package for trixie, from the repository's trixie suite. The
+# key's signing subkey expires on 2027-11-01, so expect the key file to be
+# republished before then.
+[tor]
+releases = "deb:http://deb.torproject.org/torproject.org"
+channel = "stable"
+version = "0.4.9.18"
+package = "0.4.9.18-1~d13.trixie+1"
+keyring_sha256 = "3a17ae045c544aecc065cf401a4ed96dfc99b6081c8b8989716772773c4f2d1d"

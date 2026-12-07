@@ -5,6 +5,7 @@ import {
   isScanList,
   isScanView,
   type Level,
+  type Route,
   type Scan,
   type ScanStatus,
   type ScanView,
@@ -14,6 +15,9 @@ export const scanKey = (id: number) => ["scans", id] as const
 
 /** Each level's name as the pages show it. */
 export const levelNames: Record<Level, string> = { safe: "Safe", attack: "Attack" }
+
+/** Each route's name as the pages show it. */
+export const routeNames: Record<Route, string> = { direct: "Direct", tor: "Through Tor" }
 
 /** Whether a scan in status has ended, so it changes no more and a page
  *  stops polling it. */
@@ -29,9 +33,10 @@ export interface SessionHeader {
 
 /** What starting a scan sends. confirm_attack is the owner's word that the
  *  site's owner agreed to an attack scan, and headers is the session, empty
- *  for none. */
+ *  for none. A scan through Tor takes none, and the server refuses one. */
 export interface ScanStart {
   level: Level
+  route: Route
   confirm_attack: boolean
   headers: SessionHeader[]
 }
