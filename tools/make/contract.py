@@ -1,11 +1,12 @@
 """make.py scanners test: prove each bundled scanner works end to end, through
 egress, against the vulnerable test target.
 
-For each scanner it starts a test stack (teststack) of egress, the test target
-and the scanner, and plays the server's part: it writes the scan's scope into
-the scope volume, submits one Safe job and then one Attack job through the
-runner, each with a session of its own, waits for each to end, and checks it
-against deploy/scanners/<name>/expect.toml, which reads
+For each scanner, every scanner at once, it starts a test stack (teststack) of
+egress, the test target and the scanner, and plays the server's part: it
+writes the scan's scope into the scope volume, submits one Safe job and then
+one Attack job through the runner, each with a session of its own, waits for
+each to end, and checks it against deploy/scanners/<name>/expect.toml, which
+reads
 
     takes_session = false   # optional, default true
 
@@ -57,6 +58,7 @@ import re
 import secrets
 import time
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -213,9 +215,10 @@ class JobStatus:
 
 def run_contract(root: Path, version: str, names: Sequence[str]) -> bool:
     """Build the test target, then run the contract tests of each scanner in
-    names against the local images tagged version. Reports whether every one
-    met its expectations at both levels. A failing scanner does not stop the
-    next, so one run shows every failure."""
+    names against the local images tagged version, all at once, each in a
+    test stack of its own. Reports whether every one met its expectations at
+    both levels. A failing scanner does not stop the others, so one run shows
+    every failure."""
     helper = toolversions.load_tool_versions(root).get("NGINX_IMAGE")
     if not helper:
         output.error(
@@ -225,25 +228,30 @@ def run_contract(root: Path, version: str, names: Sequence[str]) -> bool:
         return False
     if not teststack.build_testtarget(root):
         return False
-    ok = True
-    for name in names:
-        output.detail(f"scanner {name}")
-        try:
-            expected = load_expectations(root, name)
-        except (OSError, ValueError) as exc:
-            output.error(f"cannot read the expectations of {name}", str(exc))
-            ok = False
-            continue
-        passed = teststack.run_stack(
-            root,
-            PROJECT_PREFIX,
-            {"OUTRIDER_VERSION": version},
-            partial(_run_levels, name=name, expected=expected, helper=helper),
-            start=(teststack.EGRESS, teststack.TESTTARGET, f"outrider-{name}"),
-            wait_s=_UP_TIMEOUT_S,
-        )
-        ok = passed and ok
-    return ok
+    # Each stack has its own test target, whose request log holds its own
+    # scanner's requests alone, so no scanner's checks see another's. The
+    # scanners spend most of their time waiting on their tools, so all of them
+    # take little longer than the slowest, testssl.
+    with ThreadPoolExecutor(max_workers=max(1, len(names))) as pool:
+        return all(list(pool.map(partial(_run_scanner, root, version, helper), names)))
+
+
+def _run_scanner(root: Path, version: str, helper: str, name: str) -> bool:
+    """Run name's contract tests in a test stack of its own, whose project
+    name carries the scanner's, as each line about it does."""
+    try:
+        expected = load_expectations(root, name)
+    except (OSError, ValueError) as exc:
+        output.error(f"cannot read the expectations of {name}", str(exc))
+        return False
+    return teststack.run_stack(
+        root,
+        f"{PROJECT_PREFIX}{name}-",
+        {"OUTRIDER_VERSION": version},
+        partial(_run_levels, name=name, expected=expected, helper=helper),
+        start=(teststack.EGRESS, teststack.TESTTARGET, f"outrider-{name}"),
+        wait_s=_UP_TIMEOUT_S,
+    )
 
 
 def load_expectations(root: Path, name: str) -> Expectations:
@@ -708,8 +716,9 @@ def _run_level(
     refused = _refused_hosts(stack, level, helper)
     if rules is None or requests is None or refused is None:
         return False
-    output.detail(f"{level.name}: {status.state}, rules {', '.join(sorted(rules)) or 'none'}")
-    output.detail(request_summary(level, expect, requests, refused))
+    found = ", ".join(sorted(rules)) or "none"
+    output.detail(f"{name} {level.name}: {status.state}, rules {found}")
+    output.detail(f"{name} {request_summary(level, expect, requests, refused)}")
     problems = [
         *compare(expect.rules, status, rules),
         *observation_problems(expected.observed, status),
@@ -835,7 +844,7 @@ def _wait(stack: teststack.Stack, service: str, job_id: str, limit_s: float) -> 
                     return status
                 if status.phase and status.phase != phase:
                     phase = status.phase
-                    output.detail(phase)
+                    output.detail(f"{service}: {phase}")
         elif _NO_STATUS not in shown.stderr:
             output.error(f"cannot read the status of {service}", shown.combined)
             return None
