@@ -124,6 +124,28 @@ func TestStatusViewAnswersTheStatusRoute(t *testing.T) {
 	}
 }
 
+// Claude Code saves a result over 50,000 characters to a file and hands the
+// model only its path, unless the tool's tools/list entry declares a higher
+// limit, up to 500,000, so every tool declares one that covers the budget.
+func TestEveryToolDeclaresAResultSizeThatCoversTheBudget(t *testing.T) {
+	const key, ceiling = "anthropic/maxResultSizeChars", 500_000
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	list, err := connect(t, newFakeAPI(t)).ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("list the tools: %v", err)
+	}
+	if len(list.Tools) == 0 {
+		t.Fatal("the server lists no tools")
+	}
+	for _, tool := range list.Tools {
+		limit, ok := tool.Meta[key].(float64)
+		if !ok || limit < mcptransport.ResultBudget || limit > ceiling {
+			t.Errorf("%s declares %s = %v, want %d to %d", tool.Name, key, tool.Meta[key], mcptransport.ResultBudget, ceiling)
+		}
+	}
+}
+
 func TestAToolRefusesAnArgumentItDoesNotTake(t *testing.T) {
 	api := statusAPI(t)
 	res := callTool(t, connect(t, api), "status_view", map[string]any{"headers": map[string]string{}})

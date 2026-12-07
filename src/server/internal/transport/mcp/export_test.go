@@ -9,6 +9,9 @@ import (
 // Answer is answer, for the budget test.
 var Answer = answer
 
+// ResultBudget is resultBudget, the most one call answers.
+const ResultBudget = resultBudget
+
 // Instructions is what the server tells a model that has just connected.
 var Instructions = instructions
 

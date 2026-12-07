@@ -100,8 +100,10 @@ ENV OUTRIDER_SCANNER=zap \
     SE_AVOID_STATS=true \
     SE_OFFLINE=true \
     TZ=UTC
-# Upstream's check asks ZAP's API, which a run from the command line never
-# opens.
+# Upstream's check fetches port 8080, where ZAP's main proxy listens on
+# loopback in a command-line run too and serves its API, which takes only the
+# job's key. ZAP runs only while a job does, so that check would fail an idle
+# container.
 HEALTHCHECK CMD ["/outrider-runner", "healthcheck"]
 # Outrider's user, not the image's own zap (1000). ZAP and its add-ons are
 # world-readable, and ZAP writes only to the job's work directory and to /tmp.
