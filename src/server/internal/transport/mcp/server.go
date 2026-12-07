@@ -43,8 +43,9 @@ const (
 	// off.
 	callDeadline = 25 * time.Second
 
-	// resultBudget is the most one call answers, in bytes of its JSON, sized
-	// under Claude Code's default limit of 25,000 tokens of tool output.
+	// resultBudget is the most one call answers, in bytes of its answer's
+	// text, the JSON of a value or scan_export's HTML, sized under Claude
+	// Code's default limit of 25,000 tokens of tool output.
 	// Claude Code also saves a result over 50,000 characters to a file and
 	// hands the model only its path, which every tool's maxResultChars lifts
 	// past the budget.
@@ -52,10 +53,11 @@ const (
 
 	// maxResultChars is the result size every tool declares to Claude Code,
 	// as _meta["anthropic/maxResultSizeChars"] in its tools/list entry, up to
-	// Claude Code's ceiling of 500,000. A result carries its answer twice, as
-	// text and as structured content, and Claude Code's documentation does
+	// Claude Code's ceiling of 500,000. A result whose answer is a JSON object
+	// carries it twice, as text and as structured content, while an array and
+	// scan_export's HTML go as text alone. Claude Code's documentation does
 	// not say which it counts, so twice the budget covers either or both. The
-	// JSON's characters never outnumber its bytes.
+	// text's characters never outnumber its bytes.
 	maxResultChars = 2 * resultBudget
 )
 

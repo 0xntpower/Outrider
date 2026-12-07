@@ -219,7 +219,7 @@ As a Tor scan starts, and again when its scanners finish unless you cancelled it
 - Some blocked at the start, or any blocked at the end: the scan gets the warning, which names them.
 - If `outrider-egress-tor` cannot probe the start URLs within 10 minutes at the start, the scan fails with "Outrider could not probe the site through Tor" before any scanner runs. A probe that cannot run at the end gives the warning.
 
-When Tor stops in the middle of a scan, nothing falls back to your host's address. The scanners' requests fail, and the end probe reads the start URLs as blocked, or cannot run, and either way the scan gets the warning.
+When Tor stops in the middle of a scan, nothing falls back to your host's address. The scanners' requests fail. Outrider asks Tor every 15 seconds whether it is ready, and once every answer for 2 minutes has been no, the scan fails with "Tor stopped answering for 2 minutes, so the scan stopped." One answer of yes starts the 2 minutes again.
 
 On both routes, ZAP and feroxbuster count how many of their answers were walls: a 403, 429 or 503, and for feroxbuster also each answer in a run of 50 or more that are all the same page, as a wall served with a 200 gives. When walls make half or more of at least 50 answers, or of fewer than 50 when every answer was a wall and a probe found a start URL answering with a 403, 429 or 503, the scan gets the warning too.
 
@@ -229,6 +229,7 @@ What this cannot catch, on either route unless it says otherwise:
 - A block that starts late in the scan and answers with a bare 403, 429 or 503 shows only in the counts, once its walls reach half of the answers. A Tor scan's end probe misses it, since a bare 403, 429 or 503 is no block there.
 - A direct scan probes its start URLs once, at the start, to find redirects to other sites. Its probe judges no block: the statuses it saw count only toward the rule for fewer than 50 answers above. So a direct scan reads as blocked from the counts alone, and a block that starts mid-scan shows only once its walls reach half of the answers.
 - A firewall that blocks only scanners' user agents lets the probes through, since they send Tor Browser's, so only the counts can show it.
+- Tor that stops for less than 2 minutes in the middle of a scan fails the requests sent meanwhile, and the scan reads as its counts and its end probe say.
 - A start URL that redirects through a cookie check is judged by the redirect it ends on, and reads as not blocked, since the probes keep no cookies.
 - A start URL that redirects to another site cuts the scan's coverage on either route, as [Scope and refused destinations](#scope-and-refused-destinations) describes.
 

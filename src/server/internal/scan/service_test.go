@@ -2432,6 +2432,145 @@ func TestDirectScanNeverTouchesTor(t *testing.T) {
 	})
 }
 
+// torDownLimit is how long Tor may stay not ready, at every ask, before a
+// running Tor scan fails, and msgTorDown that failure's reason, word for word.
+const (
+	torDownLimit = 2 * time.Minute
+	msgTorDown   = "Tor stopped answering for 2 minutes, so the scan stopped."
+)
+
+// T12, live: Tor stopped mid-scan and the scan never ended, its scanners
+// failing at their rate until the job's 6-hour limit. The worker now asks Tor
+// at each exit sample, and a Tor that stays not ready for torDownLimit, from
+// the first ask that found it so, fails the scan as a failure the worker
+// cannot recover from: its end clears the job directories, which stops every
+// open job, and runs no end probe. A run that ended before keeps its state. A
+// failed scan never reads clean: the view says failed, with the reason.
+func TestTorScanFailsWhenTorStaysDown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		a := f.api()
+		sc := f.startOn(scan.RouteTor, f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+		f.dir(testssl.Name).end(t, job.Completed, "", fnd(testssl.Name, "BREACH", "shop.example", "https://shop.example/"))
+		f.advance(poll)
+		wantRun(t, f.get(sc.ID), testssl.Name, scan.RunCompleted)
+
+		f.tor.setReady(false, errors.New("dial tor's control socket: connection refused"))
+		// The ask at this sample is the first to find Tor not ready.
+		f.advance(exitSample - poll)
+		f.advance(torDownLimit - exitSample)
+		wantStatus(t, f.get(sc.ID), scan.Running)
+		if c := f.dir(zap.Name).cleared(); c != 1 {
+			t.Fatalf("zap's directory was cleared %d times before the limit, want only before its job", c)
+		}
+		f.advance(exitSample)
+
+		got := f.get(sc.ID)
+		if got.Status != scan.Failed || got.Error != msgTorDown {
+			t.Fatalf("scan = %v %q, want failed with %q", got.Status, got.Error, msgTorDown)
+		}
+		for _, n := range []string{zap.Name, nuclei.Name} {
+			if r := wantRun(t, got, n, scan.RunFailed); r.Error != msgTorDown {
+				t.Errorf("%s run error = %q, want %q", n, r.Error, msgTorDown)
+			}
+			if c := f.dir(n).cleared(); c != 2 {
+				t.Errorf("%s's directory was cleared %d times, want before its job and at the scan's end", n, c)
+			}
+		}
+		wantRun(t, got, testssl.Name, scan.RunCompleted)
+		if v := a.view(sc.ID); v.Status != "failed" || v.Error != msgTorDown {
+			t.Errorf("the view = %+v, want failed with %q", v, msgTorDown)
+		}
+		if f.torScope.live() {
+			t.Error("the Tor scope is still published after the scan failed")
+		}
+		if r := rounds(f.torProber, sc.ID); !reflect.DeepEqual(r, []egress.ProbeRound{egress.ProbeStart}) {
+			t.Errorf("the scan was probed %v, want the start alone", r)
+		}
+		if got := f.rec.matching("tor newnym"); len(got) != 1 {
+			t.Errorf("Tor got %v, want one NEWNYM at the scan's end", got)
+		}
+	})
+}
+
+// A Tor that comes back within torDownLimit leaves the scan running, and one
+// ready answer starts the count again, so two short outages never add up to
+// the limit. The scan then ends as its runs say.
+func TestTorDownForLessThanTheLimitLeavesTheScanRunning(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		sc := f.startOn(scan.RouteTor, f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+
+		f.tor.setReady(false, nil)
+		f.advance(time.Minute)
+		f.tor.setReady(true, nil)
+		f.advance(exitSample)
+		f.tor.setReady(false, errors.New("dial tor's control socket: connection refused"))
+		// From the first ask of the first outage this is past the limit, but
+		// the ready answer between the two started the count again.
+		f.advance(torDownLimit - exitSample)
+		wantStatus(t, f.get(sc.ID), scan.Running)
+		for _, n := range names {
+			if c := f.dir(n).cleared(); c != 1 {
+				t.Fatalf("%s's directory was cleared %d times, want only before its job", n, c)
+			}
+		}
+
+		f.tor.setReady(true, nil)
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+		got := f.get(sc.ID)
+		wantStatus(t, got, scan.Completed)
+		wantNotBlocked(t, got)
+	})
+}
+
+// A direct scan never asks Tor whether it is ready, however long it runs,
+// and Tor that is down never fails it.
+func TestDirectScanIgnoresTorDown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.tor.setReady(false, errors.New("dial tor's control socket: connection refused"))
+		f.runWorker()
+		sc := f.start(f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+		f.advance(torDownLimit + 2*exitSample)
+		wantStatus(t, f.get(sc.ID), scan.Running)
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+		wantStatus(t, f.get(sc.ID), scan.Completed)
+		if n := f.tor.callCount(); n != 0 {
+			t.Fatalf("a direct scan made %d calls to Tor, want none", n)
+		}
+	})
+}
+
+// The owner's cancel during an outage ends the scan cancelled, never failed,
+// even when the scanners take past torDownLimit to hand back what they found.
+func TestCancelWhileTorIsDownEndsCancelled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		sc := f.startOn(scan.RouteTor, f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+		f.tor.setReady(false, errors.New("dial tor's control socket: connection refused"))
+		f.advance(time.Minute)
+
+		f.cancel(sc.ID)
+		f.advance(torDownLimit)
+		wantStatus(t, f.get(sc.ID), scan.Running)
+		f.endAll(job.Cancelled, "")
+		f.advance(poll)
+		got := f.get(sc.ID)
+		if got.Status != scan.Cancelled || got.Error != "" {
+			t.Fatalf("scan = %v %q, want cancelled with no error", got.Status, got.Error)
+		}
+		for _, n := range names {
+			wantRun(t, got, n, scan.RunCancelled)
+		}
+	})
+}
+
 func TestNewServiceRefusesANonPositiveExitSample(t *testing.T) {
 	for _, d := range []time.Duration{0, -exitSample} {
 		cfg := testConfig
