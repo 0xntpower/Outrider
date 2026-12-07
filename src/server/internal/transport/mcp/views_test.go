@@ -104,7 +104,8 @@ func TestTheViewToolsAreReadOnly(t *testing.T) {
 			"the refused destinations, the certificate check and, for a Tor scan, its exits.",
 		"findings_view": "A scan's findings compared with the site's earlier scan, one row each without locations. " +
 			"filter is open (not dismissed, the default), new, dismissed or fixed, and min_severity narrows by severity. " +
-			"With fingerprint, one finding whole with its description, solution, references and locations.",
+			"With fingerprint, one finding whole with its description, solution, references and locations. " +
+			"With blocked_warning, the fixed ones may just not have been reached.",
 		"scan_export": "The scan's self-contained HTML report, as the dashboard's Export report downloads it.",
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -327,6 +328,9 @@ type listedFindings struct {
 	DismissedCount int         `json:"dismissed_count"`
 	Filter         string      `json:"filter"`
 	Findings       []listedRow `json:"findings"`
+	// BlockedWarning is a pointer so a list that leaves it out shows as nil,
+	// not as an unblocked scan.
+	BlockedWarning *bool `json:"blocked_warning"`
 }
 
 // listFindings calls findings_view with args and reads its list, which must
@@ -390,6 +394,25 @@ func TestFindingsViewMinSeverity(t *testing.T) {
 	fixed := listFindings(t, session, map[string]any{"scan": 7, "filter": "fixed", "min_severity": "low"})
 	if len(fixed.Findings) != 0 {
 		t.Errorf("findings_view of the fixed ones at low and above lists %+v, want none", fixed.Findings)
+	}
+}
+
+// A blocked scan's fixed findings may be ones it never reached, so the list
+// carries the API's blocked warning, and an agent never reports them as fixes.
+func TestFindingsViewCarriesTheBlockedWarning(t *testing.T) {
+	for _, blocked := range []bool{true, false} {
+		v := scan7Findings()
+		v.BlockedWarning = blocked
+		session := connect(t, findingsAPI(t, v))
+		for _, filter := range []string{"open", "fixed"} {
+			got := listFindings(t, session, map[string]any{"scan": 7, "filter": filter})
+			switch {
+			case got.BlockedWarning == nil:
+				t.Errorf("findings_view with filter %s leaves out blocked_warning, want %t", filter, blocked)
+			case *got.BlockedWarning != blocked:
+				t.Errorf("findings_view with filter %s carries blocked_warning %t, want the API's %t", filter, *got.BlockedWarning, blocked)
+			}
+		}
 	}
 }
 
