@@ -308,7 +308,8 @@ func TestMigrateRebuildingATableKeepsItsChildren(t *testing.T) {
 }
 
 // A scan an earlier build stored, before scans had a route, went out from the
-// host's own address, and reads as direct once the database is migrated.
+// host's own address, and reads as direct once the database is migrated. No
+// build before then judged blocks, so it reads as not blocked.
 func TestScanFromBeforeRoutesReadsAsDirect(t *testing.T) {
 	d := open(t)
 	initSQL, err := os.ReadFile("migrations/0001_init.sql")
@@ -326,6 +327,9 @@ func TestScanFromBeforeRoutesReadsAsDirect(t *testing.T) {
 	}
 	if got := strs(t, d, `SELECT route FROM scans WHERE id = 1`); !slices.Equal(got, []string{"direct"}) {
 		t.Fatalf("the earlier scan's route = %v, want direct", got)
+	}
+	if got := strs(t, d, `SELECT blocked FROM scans WHERE id = 1`); !slices.Equal(got, []string{""}) {
+		t.Fatalf("the earlier scan's blocked reason = %q, want none", got)
 	}
 }
 
@@ -383,7 +387,7 @@ func TestSchemaHasEveryTable(t *testing.T) {
 		"site_urls": {"site_id", "position", "url"},
 		"scans": {
 			"id", "site_id", "level", "has_session", "urls", "hosts", "status", "error",
-			"queued_at", "started_at", "finished_at", "route",
+			"queued_at", "started_at", "finished_at", "route", "blocked",
 		},
 		"scanner_runs": {"scan_id", "scanner", "state", "phase", "version", "error", "started_at", "finished_at"},
 		"findings": {
@@ -420,6 +424,7 @@ func TestSchemaRefusesTextOutsideItsForms(t *testing.T) {
 		`INSERT INTO scans (site_id, level, has_session, urls, hosts, status, queued_at) VALUES (1, 'safe', 2, '[]', '', 'queued', 1)`,
 		`INSERT INTO scans (site_id, level, has_session, urls, hosts, status, queued_at, route) VALUES (1, 'safe', 0, '[]', '', 'queued', 1, 'onion')`,
 		`INSERT INTO scans (site_id, level, has_session, urls, hosts, status, queued_at, route) VALUES (1, 'safe', 0, '[]', '', 'queued', 1, NULL)`,
+		`INSERT INTO scans (site_id, level, has_session, urls, hosts, status, queued_at, blocked) VALUES (1, 'safe', 0, '[]', '', 'queued', 1, NULL)`,
 		// STRICT: a timestamp bound as text, as the driver binds a time.Time.
 		`INSERT INTO scans (site_id, level, has_session, urls, hosts, status, queued_at) VALUES (1, 'safe', 0, '[]', '', 'queued', '2026-12-03 10:00:00')`,
 		// A site that does not exist.

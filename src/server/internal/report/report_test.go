@@ -198,10 +198,44 @@ func TestRenderShowsCoverageWarning(t *testing.T) {
 	}
 }
 
+// A scan that reads as blocked says so ahead of its findings, at the coverage
+// warning's weight, with the reason in full. One that does not, says nothing
+// of blocks.
+func TestRenderShowsTheBlockedWarning(t *testing.T) {
+	const heading = "<h2>Blocked</h2>"
+	if out := render(t, sample()); strings.Contains(out, heading) || strings.Contains(out, "blocked") {
+		t.Errorf("a scan that was not blocked speaks of a block:\n%s", out)
+	}
+	r := sample()
+	r.Route = "tor"
+	r.BlockedWarning = true
+	r.BlockedReason = "Blocked through Tor at the start: https://shop.example/account. " +
+		"zap met a challenge, 403 or 429 in 70% of its 1000 answers."
+	r.Refusals = []report.Refusal{{Host: "www.shop.example", Port: 443, Reason: "host out of scope"}}
+	head := top(t, render(t, r))
+	for _, want := range []string{
+		heading,
+		`<p class="notice">The site may have blocked or challenged this scan, so its findings may not be all the site has.</p>`,
+		`<p class="text">Blocked through Tor at the start: https://shop.example/account. ` +
+			`zap met a challenge, 403 or 429 in 70% of its 1000 answers.</p>`,
+	} {
+		if !strings.Contains(head, want) {
+			t.Errorf("the top of the report lacks %s:\n%s", want, head)
+		}
+	}
+	if blocked, coverage := strings.Index(head, heading), strings.Index(head, "<h2>Coverage cut short</h2>"); coverage < blocked {
+		t.Errorf("the report warns of coverage ahead of the block:\n%s", head)
+	}
+	r.BlockedReason = `<script>alert("x")</script>`
+	if out := render(t, r); strings.Contains(out, "<script>") {
+		t.Errorf("the blocked reason is not escaped:\n%s", out)
+	}
+}
+
 // Another site's hosts, the fonts, analytics and CDN files a page asks for,
 // are listed under their own heading, and refusing them alone sets no
 // coverage warning. A start URL that redirects to one of them leaves that
-// site unscanned, which the section says.
+// site unscanned, which the coverage warning lists, as the section says.
 func TestRenderListsOtherSitesApart(t *testing.T) {
 	const heading = "<h2>Not fetched from other sites</h2>"
 	if out := render(t, sample()); strings.Contains(out, heading) {
@@ -217,8 +251,9 @@ func TestRenderListsOtherSitesApart(t *testing.T) {
 		t.Errorf("the top of the report has no %s section:\n%s", heading, head)
 	}
 	for _, row := range []string{
-		"Outrider does not count them as cutting the scan's coverage.",
-		"If a start URL redirects to one of these sites, that site's pages were not scanned.",
+		"These alone do not cut the scan's coverage.",
+		"A start URL that redirects to another site does, and is listed under Coverage cut short when Outrider saw " +
+			"the redirect as the scan started.",
 		`<td class="url">fonts.example.net</td><td>443</td>`,
 		`<td class="url">static.third-party.invalid</td><td>80</td>`,
 	} {
@@ -226,7 +261,7 @@ func TestRenderListsOtherSitesApart(t *testing.T) {
 			t.Errorf("the other sites' section does not list %s:\n%s", row, head)
 		}
 	}
-	if strings.Contains(head, "Coverage cut short") || strings.Contains(head, `class="notice"`) {
+	if strings.Contains(head, "<h2>Coverage cut short</h2>") || strings.Contains(head, `class="notice"`) {
 		t.Errorf("a scan that refused other sites' hosts alone warns of coverage:\n%s", head)
 	}
 

@@ -32,7 +32,7 @@ const (
 // grows with each insert, and ordering by it gives a scan's runs in the order
 // Enqueue inserted them.
 const selectScans = `SELECT s.id, s.site_id, s.level, s.route, s.has_session, s.urls, s.hosts, s.status, s.error,
-	s.queued_at, s.started_at, s.finished_at,
+	s.blocked, s.queued_at, s.started_at, s.finished_at,
 	r.scanner, r.state, r.phase, r.version, r.error, r.started_at, r.finished_at
 	FROM scans AS s LEFT JOIN scanner_runs AS r ON r.scan_id = s.id `
 
@@ -241,7 +241,23 @@ func (s *Store) Finish(ctx context.Context, id int64, st Status, errText string)
 	return nil
 }
 
-// SaveRefusals stores the destinations egress refused during the scan, in
+// SetBlocked records reason as why the running scan reads as blocked, in
+// place of any reason it had, and the scan keeps it once it ended. A scan
+// that is not running is ErrConflict, and a missing one ErrNotFound.
+func (s *Store) SetBlocked(ctx context.Context, id int64, reason string) error {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+	err := db.InTx(ctx, s.db, func(tx *sql.Tx) error {
+		return guarded(ctx, tx, id, `UPDATE scans SET blocked = ? WHERE id = ? AND status = ?`, reason, id, Running.String())
+	})
+	if err != nil {
+		return fmt.Errorf("record why scan %d reads as blocked: %w", id, err)
+	}
+	return nil
+}
+
+// SaveRefusals stores the destinations egress refused or could not reach
+// during the scan, and the hosts its start URLs redirect to off the site, in
 // one transaction. A refusal the scan has already is skipped, so a retry
 // after a crash succeeds. No refusals is a no-op, and a missing scan is
 // ErrNotFound. The scan may be in any state.
@@ -481,10 +497,11 @@ func scanRow(rows *sql.Rows) (Scan, error) {
 		scanner, state, phase, version, runErr sql.NullString
 	)
 	err := rows.Scan(&sc.ID, &sc.SiteID, &level, &route, &sc.HasSession, &urls, &hosts, &status, &sc.Error,
-		&queued, &started, &finished, &scanner, &state, &phase, &version, &runErr, &runStart, &runFinish)
+		&sc.BlockedReason, &queued, &started, &finished, &scanner, &state, &phase, &version, &runErr, &runStart, &runFinish)
 	if err != nil {
 		return Scan{}, fmt.Errorf("read a row: %w", err)
 	}
+	sc.BlockedWarning = sc.BlockedReason != ""
 	if sc.Level, err = job.ParseLevel(level); err != nil {
 		return Scan{}, fmt.Errorf("scan %d: %w", sc.ID, err)
 	}

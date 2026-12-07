@@ -112,6 +112,10 @@ const (
 	workerGrace = 4 * time.Minute
 	// workerExitSample is how often the worker reads a Tor scan's exits.
 	workerExitSample = 15 * time.Second
+	// workerProbeWait is how long the worker waits for egress to probe a
+	// scan's start URLs, and probePoll how often it looks for the results.
+	workerProbeWait = 10 * time.Minute
+	probePoll       = time.Second
 
 	readHeaderTimeout = 10 * time.Second
 	readTimeout       = 30 * time.Second
@@ -423,7 +427,7 @@ func newServer(logger *slog.Logger, cfg config, database *sql.DB) (*http.Server,
 		dirs[name] = job.NewDir(filepath.Join(cfg.jobsDir, name))
 	}
 	scans, err := scan.NewService(scanStore, sites, findings, dirs, lanes(cfg), torClient(cfg), scan.Config{
-		Poll: workerPoll, Stall: workerStall, Grace: workerGrace, ExitSample: workerExitSample,
+		Poll: workerPoll, Stall: workerStall, Grace: workerGrace, ExitSample: workerExitSample, ProbeWait: workerProbeWait,
 		TestRequestsPerSecond: cfg.testRate,
 	})
 	if err != nil {
@@ -449,15 +453,19 @@ func newServer(logger *slog.Logger, cfg config, database *sql.DB) (*http.Server,
 }
 
 // lanes are the scan service's two egresses: each route's scope file and
-// refusal log, with the proxy its jobs name.
+// refusal log, its probes, whose requests go beside the scope file and whose
+// results come back in the egress's log directory, and the proxy its jobs
+// name.
 func lanes(cfg config) map[scan.Route]scan.Lane {
 	return map[scan.Route]scan.Lane{
 		scan.RouteDirect: {
 			Scope: egress.ScopeFile{Path: cfg.scopeFile, LogDir: cfg.egressLogDir},
+			Probe: egress.ProbeFile{Dir: filepath.Dir(cfg.scopeFile), LogDir: cfg.egressLogDir, Poll: probePoll},
 			Proxy: cfg.egressProxy,
 		},
 		scan.RouteTor: {
 			Scope: egress.ScopeFile{Path: cfg.torScopeFile, LogDir: cfg.egressTorLogDir},
+			Probe: egress.ProbeFile{Dir: filepath.Dir(cfg.torScopeFile), LogDir: cfg.egressTorLogDir, Poll: probePoll},
 			Proxy: cfg.egressTorProxy,
 		},
 	}

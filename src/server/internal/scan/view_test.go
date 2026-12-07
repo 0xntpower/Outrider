@@ -37,6 +37,9 @@ type (
 	viewJSON struct {
 		ID              int64         `json:"id"`
 		Status          string        `json:"status"`
+		Error           string        `json:"error"`
+		BlockedWarning  bool          `json:"blocked_warning"`
+		BlockedReason   string        `json:"blocked_reason"`
 		Refusals        []refusedJSON `json:"refusals"`
 		ThirdParty      []refusedJSON `json:"third_party"`
 		CoverageWarning bool          `json:"coverage_warning"`
@@ -64,7 +67,9 @@ type (
 func (a api) view(id int64) viewJSON {
 	a.t.Helper()
 	rec := a.do(http.MethodGet, scanPath(id), "")
-	for _, key := range []string{`"refusals":`, `"third_party":`, `"coverage_warning":`, `"exits":`} {
+	for _, key := range []string{
+		`"refusals":`, `"third_party":`, `"coverage_warning":`, `"exits":`, `"blocked_warning":`, `"blocked_reason":`,
+	} {
 		if !strings.Contains(rec.Body.String(), key) {
 			a.t.Fatalf("scan view %s has no %s", rec.Body.String(), key)
 		}

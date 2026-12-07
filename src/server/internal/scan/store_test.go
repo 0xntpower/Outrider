@@ -1062,3 +1062,49 @@ func TestExitsRoundTrip(t *testing.T) {
 		t.Fatalf("%d exits left after their scan was deleted", n)
 	}
 }
+
+// The worker records why a scan reads as blocked while the scan runs, and the
+// scan keeps it once it ended. A scan that has not started or has ended takes
+// none, and a missing one is ErrNotFound.
+func TestSetBlockedOnlyWhileRunning(t *testing.T) {
+	s, d := newStore(t)
+	shop := addSite(t, d, "Shop")
+	const reason = "Blocked through Tor at the start: https://a.example/."
+
+	sc := enqueueOn(t, s, shop, job.Safe, scan.RouteTor, false, "a.example")
+	if got := get(t, s, sc.ID); got.BlockedWarning || got.BlockedReason != "" || sc.BlockedWarning || sc.BlockedReason != "" {
+		t.Fatalf("a queued scan is blocked: stored %+v, queued %+v", got, sc)
+	}
+	if err := s.SetBlocked(t.Context(), sc.ID, reason); !errors.Is(err, scan.ErrConflict) {
+		t.Fatalf("SetBlocked of a queued scan = %v, want ErrConflict", err)
+	}
+	markRunning(t, s, sc.ID)
+	if err := s.SetBlocked(t.Context(), sc.ID, reason); err != nil {
+		t.Fatalf("SetBlocked of a running scan: %v", err)
+	}
+	if got := get(t, s, sc.ID); !got.BlockedWarning || got.BlockedReason != reason {
+		t.Fatalf("after SetBlocked the scan is blocked %v with %q, want %q", got.BlockedWarning, got.BlockedReason, reason)
+	}
+	const more = reason + " zap met a challenge, 403 or 429 in 70% of its 1000 answers."
+	if err := s.SetBlocked(t.Context(), sc.ID, more); err != nil {
+		t.Fatalf("SetBlocked again: %v", err)
+	}
+	finish(t, s, sc.ID, scan.Completed, "")
+	done := get(t, s, sc.ID)
+	if !done.BlockedWarning || done.BlockedReason != more {
+		t.Fatalf("once completed the scan is blocked %v with %q, want %q", done.BlockedWarning, done.BlockedReason, more)
+	}
+	if err := s.SetBlocked(t.Context(), sc.ID, reason); !errors.Is(err, scan.ErrConflict) {
+		t.Fatalf("SetBlocked of a completed scan = %v, want ErrConflict", err)
+	}
+	if again := get(t, s, sc.ID); !reflect.DeepEqual(again, done) {
+		t.Fatalf("a refused SetBlocked changed the scan to %+v, from %+v", again, done)
+	}
+	if err := s.SetBlocked(t.Context(), sc.ID+100, reason); !errors.Is(err, scan.ErrNotFound) {
+		t.Fatalf("SetBlocked of a missing scan = %v, want ErrNotFound", err)
+	}
+	listed, err := s.ListForSite(t.Context(), shop)
+	if err != nil || len(listed) != 1 || listed[0].BlockedReason != more {
+		t.Fatalf("ListForSite = %+v, %v, want the scan with its blocked reason", listed, err)
+	}
+}

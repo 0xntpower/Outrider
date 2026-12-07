@@ -94,7 +94,12 @@ tbody th { font-weight: 600 }
 {{end}}</tbody>
 </table>
 </section>
-{{if .Refusals}}<section>
+{{if .BlockedWarning}}<section>
+<h2>Blocked</h2>
+<p class="notice">The site may have blocked or challenged this scan, so its findings may not be all the site has.</p>
+<p class="text">{{.BlockedReason}}</p>
+</section>
+{{end}}{{if .Refusals}}<section>
 <h2>Coverage cut short</h2>
 <p class="notice">Outrider kept the scan to the site's own hosts, and refused or could not reach the destinations below, so what they serve was not scanned.</p>
 <table>
@@ -106,7 +111,7 @@ tbody th { font-weight: 600 }
 </section>
 {{end}}{{with .ThirdParty}}<section>
 <h2>Not fetched from other sites</h2>
-<p>Outrider scans only the site's own hosts, so it did not fetch what the site's pages load from these other sites, such as fonts and analytics. Outrider does not count them as cutting the scan's coverage. If a start URL redirects to one of these sites, that site's pages were not scanned.</p>
+<p>Outrider scans only the site's own hosts, so it did not fetch what the site's pages load from these other sites, such as fonts and analytics. These alone do not cut the scan's coverage. A start URL that redirects to another site does, and is listed under Coverage cut short when Outrider saw the redirect as the scan started.</p>
 <table>
 <thead><tr><th scope="col">Host</th><th scope="col">Port</th></tr></thead>
 <tbody>
