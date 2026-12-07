@@ -15,6 +15,7 @@ import (
 
 	"outrider/internal/egress"
 	"outrider/internal/finding"
+	"outrider/internal/platform/torcontrol"
 	"outrider/internal/scan"
 	"outrider/internal/scanner/job"
 	"outrider/internal/site"
@@ -201,36 +202,29 @@ func TestScansViewPagesASitesScans(t *testing.T) {
 	}
 }
 
-// torExit is a Tor exit as Plan B's scan view lists it.
-type torExit struct {
-	Fingerprint string `json:"fingerprint"`
-	Nickname    string `json:"nickname"`
-	Address     string `json:"address"`
-}
-
-// torView is a scan's View with the fields Plan B's Tor route adds, which
-// this branch's API does not have yet. scans_view passes a scan through
-// unread, so they reach the agent all the same.
+// torView is a Tor scan's View, its route and exits among the API's own
+// fields, with a blocked warning, its reason and a changed certificate
+// beside them, which the API does not have yet. scans_view passes a scan
+// through unread, so a field the API gains reaches the agent all the same.
 type torView struct {
 	scan.View
-	Route              string    `json:"route"`
-	BlockedWarning     bool      `json:"blocked_warning"`
-	BlockedReason      string    `json:"blocked_reason"`
-	CertificateChanged bool      `json:"certificate_changed"`
-	Exits              []torExit `json:"exits"`
+	BlockedWarning     bool   `json:"blocked_warning"`
+	BlockedReason      string `json:"blocked_reason"`
+	CertificateChanged bool   `json:"certificate_changed"`
 }
 
 func TestScansViewPassesTheScanThrough(t *testing.T) {
+	torScan := scansOf(7)[0]
+	torScan.Route = scan.RouteTor
 	view := apiJSON(t, torView{
-		Scan:               scansOf(7)[0],
+		Scan:               torScan,
 		Refusals:           []scan.Refused{{Host: "shop.example", Port: 8443, Reason: egress.ReasonPort}},
 		ThirdParty:         []scan.Refused{{Host: "fonts.example.net", Port: 443, Reason: egress.ReasonOutOfScope}},
 		CoverageWarning:    true,
-		Route:              "tor",
+		Exits:              []torcontrol.Exit{{Fingerprint: "9695DFC35FFEB861329B9F1AB04C46397020CE31", Nickname: "relay7", Address: "192.0.2.7"}},
 		BlockedWarning:     true,
 		BlockedReason:      "the site challenged Tor",
 		CertificateChanged: true,
-		Exits:              []torExit{{Fingerprint: "9695DFC35FFEB861329B9F1AB04C46397020CE31", Nickname: "relay7", Address: "192.0.2.7"}},
 	})
 	api := newFakeAPI(t)
 	api.answer("GET /api/v1/scans/7", http.StatusOK, view)

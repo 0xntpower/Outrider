@@ -5,9 +5,10 @@
 // Every store that writes the tables follows these conventions:
 //
 //   - A timestamp (created_at, queued_at, started_at, finished_at,
-//     first_seen, applied_at, expires_at) is INTEGER Unix milliseconds, UTC, and NULL
-//     until the moment it names is reached. Bind the int64 of time.Time.UnixMilli, never a
-//     time.Time, which the driver would bind as text.
+//     first_seen, applied_at, expires_at) is INTEGER Unix milliseconds, UTC.
+//     Bind the int64 of time.Time.UnixMilli, never a time.Time, which the
+//     driver would bind as text. started_at and finished_at are NULL until
+//     the moment they name is reached, and the others are NOT NULL.
 //   - Every table is STRICT, so a value of the wrong type is refused instead
 //     of stored as it came.
 //   - scans.status holds queued, running, completed, failed or cancelled,
@@ -30,7 +31,7 @@
 //   - secret_keys.value holds a secret the server makes for itself, never
 //     logged and never in an answer.
 //   - spent_confirmations holds the MAC of each confirmation a call has used,
-//     until it expires (see SpentConfirmations).
+//     at least until it expires (see SpentConfirmations).
 //   - A child row goes with its parent: deleting a site deletes its URLs,
 //     scans and dismissals, and deleting a scan deletes its runs, findings,
 //     refusals and exits.

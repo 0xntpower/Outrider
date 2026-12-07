@@ -139,6 +139,28 @@ A scan is compared with the site's latest earlier completed scan that matches it
 
 **Export report** on a scan's page downloads the scan as one HTML file. It states which scanners ran, at which level, and which did not complete, ahead of the findings. It leaves out the dismissed findings and says how many there were, and it says whether the scan had a session without holding it. The file loads nothing and runs no script, so it reads the same opened from disk. To make a PDF, print it from the browser.
 
+### Use Outrider from an agent (MCP)
+
+Outrider serves an MCP server at `/mcp` on its own port. It sits behind the same Host and cross-site rules as the dashboard, so an MCP client reaches it where a browser reaches the dashboard. Add it to Claude Code through the SSH tunnel from [Keep it private](#keep-it-private):
+
+```sh
+claude mcp add --transport http outrider http://127.0.0.1:8730/mcp
+```
+
+Or through a private proxy whose name is in `OUTRIDER_HOSTS`:
+
+```sh
+claude mcp add --transport http outrider https://<host>:8730/mcp
+```
+
+The tools do what the dashboard does: `status_view` gives the version and whether Tor is ready, `sites_view` and `site_change` read and change sites, `scans_view`, `scan_start` and `scan_act` read, start, cancel and delete scans, `findings_view` and `finding_act` read findings and dismiss or restore them, and `scan_export` gives a scan's HTML report.
+
+Sessions stay in the dashboard. No tool takes or returns one, so an agent starts only scans without a session.
+
+An Attack start asks you first. `scan_start` at the Attack level starts nothing and answers with a question, which the agent asks you in its own question dialog. Only your yes starts the scan, and one yes starts one scan.
+
+The confirmation binds agents that use MCP. Any program that can reach the dashboard can start an Attack scan through the JSON API, as the dashboard does, so an agent with a shell on a machine that reaches Outrider is not held by it. Closing that needs a login, which Outrider does not have.
+
 ## Updating
 
 Pulling brings new images, never a new `compose.yaml`, so update in this order, from the directory that holds `compose.yaml`:

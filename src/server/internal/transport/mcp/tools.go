@@ -124,6 +124,12 @@ func decodeArgs[T any](raw json.RawMessage, props map[string]*jsonschema.Schema)
 // "route" decodes to whichever comes last, while a confirmation's digest
 // keeps both keys and so names the pair in either order. A key given twice
 // is as ambiguous. Arguments that are not an object are left to the decoder.
+//
+// It checks the top-level keys alone, which is all any tool takes now. An
+// argument whose value is an object would reach the decoder unchecked, which
+// refuses an unknown key in it but matches its keys without regard to case
+// and lets the last of two win, so a tool that takes one must check those
+// keys too.
 func checkKeys(raw json.RawMessage, props map[string]*jsonschema.Schema) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	first, err := dec.Token()

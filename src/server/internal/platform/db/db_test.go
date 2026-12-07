@@ -518,9 +518,9 @@ func TestKeysDifferByName(t *testing.T) {
 }
 
 // spend is Spend on d, failing the test on an error.
-func spend(t *testing.T, d *sql.DB, mac string, expires, now time.Time) bool {
+func spend(t *testing.T, d *sql.DB, mac string, expires, prune time.Time) bool {
 	t.Helper()
-	fresh, err := db.NewSpentConfirmations(d).Spend(t.Context(), mac, expires, now)
+	fresh, err := db.NewSpentConfirmations(d).Spend(t.Context(), mac, expires, prune)
 	if err != nil {
 		t.Fatalf("Spend(%s): %v", mac, err)
 	}
