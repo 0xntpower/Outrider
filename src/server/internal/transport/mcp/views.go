@@ -67,12 +67,20 @@ type findingList struct {
 	BlockedWarning bool         `json:"blocked_warning"`
 }
 
+// markedFinding is one of the scan's findings read whole, with its marks and
+// the scan's blocked warning.
+type markedFinding struct {
+	scan.MarkedFinding
+	BlockedWarning bool `json:"blocked_warning"`
+}
+
 // fixedFinding is a finding the baseline had and the scan no longer has,
-// read whole. The scan's own findings carry their marks, and this one says
-// it is fixed.
+// read whole. It says it is fixed, and carries the scan's blocked warning,
+// since a blocked scan may just not have reached it.
 type fixedFinding struct {
 	finding.Stored
-	Fixed bool `json:"fixed"`
+	Fixed          bool `json:"fixed"`
+	BlockedWarning bool `json:"blocked_warning"`
 }
 
 // scanPage is a page of a site's scans, newest first: up to scansPage of
@@ -216,12 +224,12 @@ func oneFinding(scanID int64, fingerprint string, v *scan.FindingsView) (*mcp.Ca
 	const advice = "Read it on the scan's page in the dashboard."
 	for i := range v.Findings {
 		if v.Findings[i].Fingerprint == fingerprint {
-			return answerWithin("findings_view", v.Findings[i], advice)
+			return answerWithin("findings_view", markedFinding{MarkedFinding: v.Findings[i], BlockedWarning: v.BlockedWarning}, advice)
 		}
 	}
 	for i := range v.Fixed {
 		if v.Fixed[i].Fingerprint == fingerprint {
-			return answerWithin("findings_view", fixedFinding{Stored: v.Fixed[i], Fixed: true}, advice)
+			return answerWithin("findings_view", fixedFinding{Stored: v.Fixed[i], Fixed: true, BlockedWarning: v.BlockedWarning}, advice)
 		}
 	}
 	return failure(fmt.Sprintf("findings_view found no finding with fingerprint %q in scan %d, among its findings or the ones it fixed.",
