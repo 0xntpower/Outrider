@@ -29,7 +29,7 @@
 //     only that the scan had a session.
 //   - A child row goes with its parent: deleting a site deletes its URLs,
 //     scans and dismissals, and deleting a scan deletes its runs, findings,
-//     refusals and exits.
+//     refusals, exits and certificates.
 //   - Ids are AUTOINCREMENT and never reused, so a deleted scan's id never
 //     comes to name a later scan in a link, a log line or egress's refusal
 //     log.

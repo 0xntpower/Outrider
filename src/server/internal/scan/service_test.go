@@ -213,6 +213,16 @@ func (f *fakeScanner) endObserved(t *testing.T, st job.State, answers job.Answer
 	f.write(t, job.Status{State: st, Observed: &job.Observations{Answers: &answers}})
 }
 
+// endCertified ends the job in st, with no findings, and a final status that
+// reports certs as the certificates the site served.
+func (f *fakeScanner) endCertified(t *testing.T, st job.State, certs ...job.Certificate) {
+	t.Helper()
+	f.mu.Lock()
+	f.found, f.hasFound = nil, true
+	f.mu.Unlock()
+	f.write(t, job.Status{State: st, Observed: &job.Observations{Certificates: certs}})
+}
+
 // restarted writes the final status a runner gives a job it found unfinished
 // at its start: failed, with no version and no findings.
 func (f *fakeScanner) restarted(t *testing.T) {
@@ -2516,4 +2526,129 @@ func TestStopOnAnExitSampleLogsNoExitFailure(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A run's certificates are stored when the worker settles the run, while the
+// scan still runs, each on its host and port.
+func TestSettleStoresTheRunsCertificates(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		sc := f.start(f.site("Shop", "https://shop.example/", "https://api.example:8443/v1").ID, job.Safe, false, nil)
+		certs := []job.Certificate{
+			certAt("api.example", 8443, 'b'), certAt("shop.example", 443, 'a'), certAt("shop.example", 443, 'c'),
+		}
+		f.dir(testssl.Name).endCertified(t, job.Completed, certs...)
+		f.advance(poll)
+		wantStatus(t, f.get(sc.ID), scan.Running)
+		if got := storedCertificates(t, f.db, sc.ID); !reflect.DeepEqual(got, certs) {
+			t.Fatalf("once testssl's run settled, stored %+v, want %+v", got, certs)
+		}
+		f.dir(zap.Name).end(t, job.Completed, "")
+		f.dir(nuclei.Name).end(t, job.Completed, "")
+		f.advance(poll)
+		wantStatus(t, f.get(sc.ID), scan.Completed)
+		if got := storedCertificates(t, f.db, sc.ID); !reflect.DeepEqual(got, certs) {
+			t.Fatalf("once the scan ended, stored %+v, want %+v", got, certs)
+		}
+	})
+}
+
+// A run that did not complete may have reached only some of a host's
+// certificates, which would read as a change, so none of its certificates is
+// stored and the scan compares nothing.
+func TestCertificatesOfARunThatDidNotCompleteAreNotStored(t *testing.T) {
+	for _, st := range []job.State{job.Cancelled, job.TimedOut, job.Failed} {
+		t.Run(st.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(t)
+				f.runWorker()
+				shop := f.site("Shop", "https://shop.example/")
+				first := f.start(shop.ID, job.Safe, false, nil)
+				f.dir(testssl.Name).endCertified(t, job.Completed, certAt("shop.example", 443, 'a'), certAt("shop.example", 443, 'b'))
+				f.dir(zap.Name).end(t, job.Completed, "")
+				f.dir(nuclei.Name).end(t, job.Completed, "")
+				f.advance(poll)
+				wantStatus(t, f.get(first.ID), scan.Completed)
+
+				short := f.start(shop.ID, job.Safe, false, nil)
+				f.dir(testssl.Name).endCertified(t, st, certAt("shop.example", 443, 'a'))
+				f.dir(zap.Name).end(t, job.Completed, "")
+				f.dir(nuclei.Name).end(t, job.Completed, "")
+				f.advance(poll)
+				done := f.get(short.ID)
+				wantStatus(t, done, scan.Completed)
+				if got := storedCertificates(t, f.db, short.ID); len(got) != 0 {
+					t.Fatalf("a run that ended %v stored %+v, want none", st, got)
+				}
+				if certChanged(t, f.store, done) {
+					t.Fatal("the scan whose testssl run did not complete reads as a changed certificate")
+				}
+			})
+		})
+	}
+}
+
+// status.json is written by the scanner's container, so the worker keeps only
+// certificates whose fingerprint is 64 lowercase hex characters on a host and
+// port of the scan's targets, the host compared as onHosts compares a
+// finding's. It logs how many it dropped at warn, naming the job and none of
+// the values.
+func TestCertificatesOnOtherHostsAreDropped(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logs := captureLogs(t)
+		f := newFixture(t)
+		f.runWorker()
+		sc := f.start(f.site("Shop", "https://shop.example/", "https://[2001:db8::1]/").ID, job.Safe, false, nil)
+		var (
+			otherHost = "cdn.example"
+			upper     = strings.Repeat("E", 64)
+			notHex    = strings.Repeat("g", 64)
+		)
+		f.dir(testssl.Name).endCertified(t, job.Completed,
+			certAt("shop.example", 443, 'a'),
+			certAt("SHOP.example.", 443, 'b'),
+			certAt("2001:db8::1", 443, 'c'),
+			certAt(otherHost, 443, 'd'),
+			certAt("shop.example", 8443, 'd'),
+			certAt("", 443, 'd'),
+			certAt("[2001:db8::1]", 443, 'd'),
+			job.Certificate{Host: "shop.example", Port: 443, SHA256: upper},
+			job.Certificate{Host: "shop.example", Port: 443, SHA256: notHex},
+			job.Certificate{Host: "shop.example", Port: 443, SHA256: hexOf('d')[1:]},
+			job.Certificate{Host: "shop.example", Port: 443, SHA256: hexOf('d') + "\n"},
+			job.Certificate{Host: "shop.example", Port: 443},
+		)
+		f.dir(zap.Name).end(t, job.Completed, "")
+		f.dir(nuclei.Name).end(t, job.Completed, "")
+		f.advance(poll)
+
+		wantStatus(t, f.get(sc.ID), scan.Completed)
+		want := []job.Certificate{
+			certAt("2001:db8::1", 443, 'c'), certAt("shop.example", 443, 'a'), certAt("shop.example", 443, 'b'),
+		}
+		if got := storedCertificates(t, f.db, sc.ID); !reflect.DeepEqual(got, want) {
+			t.Fatalf("stored %+v, want %+v", got, want)
+		}
+		var warned int
+		for _, rec := range logs.records(t) {
+			if rec["msg"] != "dropped certificates that are not SHA-256 fingerprints on the scan's targets" {
+				continue
+			}
+			warned++
+			wantJob := strconv.FormatInt(sc.ID, 10) + "-" + testssl.Name
+			if rec["level"] != "WARN" || rec["scan_id"] != float64(sc.ID) || rec["scanner"] != testssl.Name ||
+				rec["job_id"] != wantJob || rec["dropped"] != float64(9) {
+				t.Errorf("the drop is logged as %v, want a warning naming job %s with 9 dropped", rec, wantJob)
+			}
+		}
+		if warned != 1 {
+			t.Fatalf("the drop was logged %d times, want once", warned)
+		}
+		for _, v := range []string{otherHost, hexOf('d')[1:], upper, notHex} {
+			if strings.Contains(logs.String(), v) {
+				t.Errorf("the log holds %q, a dropped certificate's value", v)
+			}
+		}
+	})
 }
