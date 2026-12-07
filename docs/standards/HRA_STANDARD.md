@@ -175,7 +175,8 @@ internal/
     zap/ nuclei/ testssl/ feroxbuster/   # one adapter per scanner
   egress/            # scope file, address policy, refusal log, proxy
   report/            # the HTML export
-  platform/          # buildinfo, db, httpguard, httpjson, httpserve, logging, safego
+  platform/          # buildinfo, db, httpguard, httpjson, httpserve, logging, safego, torcontrol
+    torcontrol/      #   the Unix-socket client of Tor's control port
   webui/ health/     # thin HTTP packages, unchanged
 ```
 
