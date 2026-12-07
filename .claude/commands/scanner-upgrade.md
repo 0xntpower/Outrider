@@ -314,13 +314,14 @@ For each scanner that moves:
    and `ARG WORDLIST_ATTACK_SHA256` to the same three values.
 
    When ZAP moves, check what its step reads to tell a run that ended short
-   (`short` in `src/server/internal/scanner/zap/zap.go`): the `zap.log` lines
-   ZAP's core `Scanner` and `HostProcess` write, as `scanEnded`,
-   `scanStopped` and `hostEnded` match them, and the pscan add-on's
-   `ExtensionPassiveScan2.getRecordsToScan()`, which the plan's script calls.
-   Read both in the new release's source. A scan whose end no longer matches
-   fails the contract test as timed out, but a host line in a new shape only
-   hides an active scan cut at its limit, which no contract job reaches.
+   (`short` in `src/server/internal/scanner/zap/short.go`): the `zap.log`
+   lines ZAP's core `Scanner` and `HostProcess` write, as `scanEnded`,
+   `scanStopped`, `hostEnded` and `ruleStopped` (in `zap.go`) match them,
+   and the pscan add-on's `ExtensionPassiveScan2.getRecordsToScan()`, which
+   the plan's script calls. Read both in the new release's source. A scan
+   whose end no longer matches fails the contract test as timed out, but a
+   host or rule line in a new shape only hides an active scan cut at its
+   limit or a rule it stopped, which no contract job reaches.
 
    A tool moves as a scanner does, whenever it has a newer release, whether
    or not its scanner moves. Take its newest release by its own channel rule,
@@ -347,9 +348,10 @@ For each scanner that moves:
      new release's source. When upstream bounds a call the patch bounds,
      with a deadline of its own or the same one, drop that hunk's deadline,
      but keep its `browser.OutriderDeadline` report where upstream's
-     deadline fires: the katana step's `Short` reads those reports from the
-     job's work directory, and a crawl that gives up on a page without one
-     reads as whole. Delete the patch, its `COPY` and its `git apply` only
+     deadline fires, behind the same `browser.OwnDeadline` check, so the
+     crawl's own duration ending reports nothing: the katana step's `Short`
+     reads those reports from the job's work directory, and a crawl that
+     gives up on a page without one reads as whole. Delete the patch, its `COPY` and its `git apply` only
      once upstream reports each of them in a way the adapter reads. The
      contract test below must then still pass five times in a row at Attack,
      since the stall the patch fixed showed in about one run of three.
