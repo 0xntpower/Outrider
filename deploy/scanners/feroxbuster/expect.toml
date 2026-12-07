@@ -20,14 +20,21 @@
 # holds as many, so one second can see up to twice the rate, and the requests
 # it sends first in each directory, to the directory itself and its wildcard
 # probes, are not limited at all. At the test rate of 500 the busiest second
-# held 632 at Safe and 563 to 691 at Attack, and at 20 it held 25 and 30. A
-# run with no limit sent 4,185 in one second, which either level's check
-# fails.
+# of Safe held 642 to 837. A run with no limit sent 4,330 in one second at
+# Safe and 4,703 at Attack, which either level's check fails.
 #
 # An Attack job requests 43,897 words, raft-small-words.txt with common.txt,
-# in the start URL's directory and again in each directory it finds there:
-# 175,621 requests to the test target, which took 6 minutes at the test rate
-# and would take over two hours at the 20 a second a real site gets.
+# in the start URL's directory and again in each directory it finds there,
+# /.git/, /app/ and /static/: 175,529 requests to the test target in every
+# contract run of 2026-12-07, which take over two hours at the 20 a second a
+# real site gets. At the test rate of 500 its Attack job took 5 min 58 s, in
+# the run before Attack moved to 1,000. At 1,000 a second it took 3 min 6 s
+# and 3 min 5 s in the two runs that measured it, no longer than testssl's
+# two jobs, beside which the contract tests run it. The limiter still binds
+# there: in four runs the busiest second held 1,536 to 1,751 of the 2,000
+# allowed. Attack keeps its own rate check, since only its
+# recursion shows that the rate holds across the directories feroxbuster
+# scans one at a time (--scan-limit 1).
 #
 # Each job's final status must carry feroxbuster's count of its answers,
 # above zero, from which a Tor scan's share of blocked answers is judged.
@@ -42,5 +49,6 @@ rate_burst = 2
 
 [attack]
 rules = ["discovered-path", "sensitive-file"]
+rate = 1000
 rate_check = true
 rate_burst = 2

@@ -324,3 +324,47 @@ def test_run_stack_gives_work_the_subnets_the_stack_came_up_on(
     first, retry = overrides
     assert f'- subnet: "{subnets.tor_out}"' in retry
     assert f'- subnet: "{subnets.tor_out}"' not in first
+
+
+@pytest.mark.parametrize(("overlaps", "came_up", "draws"), [(2, True, 3), (5, False, 5)])
+def test_run_stack_draws_new_subnets_until_its_tries_run_out(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, overlaps: int, came_up: bool, draws: int
+) -> None:
+    # The contract tests start every scanner's stack at once, so a draw can
+    # meet another stack's subnets more than once. Each retry draws subnets
+    # not tried yet, and the stack gives up after five draws.
+    drawn: list[str] = []
+
+    def compose(cmd: Sequence[str], **_kwargs: object) -> runner.RunResult:
+        args = list(cmd)
+        if "config" in args:
+            return runner.RunResult(ok=True, stdout="outrider\n" if "--services" in args else "")
+        if "up" in args:
+            last_file = len(args) - 1 - args[::-1].index("-f")
+            drawn.append(Path(args[last_file + 1]).read_text(encoding="utf-8"))
+            if len(drawn) <= overlaps:
+                return runner.RunResult(ok=False, stderr="Pool overlaps with other one")
+        return runner.RunResult(ok=True)
+
+    monkeypatch.setattr(runner, "run", compose)
+    assert teststack.run_stack(tmp_path, "outrider-test-", {}, lambda _stack: True) == came_up
+    assert len(drawn) == draws
+    assert len(set(drawn)) == len(drawn)
+
+
+def test_request_log_errors_name_the_stack(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Every scanner's stack runs at once, so an error names its stack.
+    def gone(_cmd: Sequence[str], **_kwargs: object) -> runner.RunResult:
+        return runner.RunResult(ok=False, stderr="gone")
+
+    monkeypatch.setattr(runner, "run", gone)
+    stack = teststack.Stack(
+        root=tmp_path, project="outrider-contract-zap-ab12", argv=(), env={}, subnets=SUBNETS
+    )
+    assert teststack.read_requests(stack) is None
+    assert not teststack.clear_requests(stack)
+    err = capsys.readouterr().err
+    assert "cannot read the request log of testtarget in outrider-contract-zap-ab12" in err
+    assert "cannot clear the request log of testtarget in outrider-contract-zap-ab12" in err

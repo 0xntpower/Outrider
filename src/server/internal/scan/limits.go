@@ -115,20 +115,21 @@ var limits = map[limitKey]Limits{
 	{scanner: "feroxbuster", level: job.Safe, route: RouteDirect}: {Deadline: 20 * time.Minute, Rate: gentle, PerStartURL: true},
 	// At Attack it requests raft-small-words.txt's 43,007 words with
 	// common.txt's, 43,897 once each, about 37 minutes at 20 a second, and
-	// then again in each directory it finds there (depth 2). A run in the
-	// contract's test stack scanned four directories of the test target,
-	// 175,621 requests in 356 s at 500 a second, which take 2 hours 26
-	// minutes at 20. Four hours cover those four with 94 minutes to spare,
-	// and up to six directories at 20 a second, or two at 8 (91 minutes
-	// each). A site with more ends timed out with the paths found so far,
-	// since the recursion's time grows with every directory it finds. The 4
-	// hours are the whole job's, whatever the number of start URLs, as the
-	// owner was told (R18): at 4 hours a start URL a scan of five would hold
-	// the queue, which runs one scan at a time, for 20 hours (R30). A job of
-	// several start URLs, which it scans one after another, ends timed out
-	// with the paths found so far. A scan lasts as long as its longest job,
-	// so at Attack, which the owner opts into, feroxbuster can run up to two
-	// hours past ZAP's deadline for one start URL.
+	// then again in each directory it finds there (depth 2). A contract run
+	// of 2026-12-07, before its Attack moved to 1,000 a second, scanned four
+	// directories of the test target, 175,529 requests in a 358 s Attack job
+	// at 500 a second, which take 2 hours 26 minutes at 20. Four hours cover
+	// those four with 94 minutes to spare, and up to six directories at 20 a
+	// second, or two at 8 (91 minutes each). A site with more ends timed out
+	// with the paths found so far, since the recursion's time grows with
+	// every directory it finds. The 4 hours are the whole job's, whatever the
+	// number of start URLs, as the owner was told (R18): at 4 hours a start
+	// URL a scan of five would hold the queue, which runs one scan at a
+	// time, for 20 hours (R30). A job of several start URLs, which it scans
+	// one after another, ends timed out with the paths found so far. A scan
+	// lasts as long as its longest job, so at Attack, which the owner opts
+	// into, feroxbuster can run up to two hours past ZAP's deadline for one
+	// start URL.
 	{scanner: "feroxbuster", level: job.Attack, route: RouteDirect}: {Deadline: 4 * time.Hour, Rate: gentle},
 
 	// Through Tor every job runs at torRate, and its deadline is the whole
@@ -144,9 +145,9 @@ var limits = map[limitKey]Limits{
 	// nuclei's Safe run, about 18,300 requests a start URL, takes about an
 	// hour a start URL at 5 a second, so 6 hours cover five. An Attack job
 	// keeps katana's crawl, which the key check and the fuzzing take their
-	// URLs from (R22), though katana's browser loads a page's resources at
-	// once and can burst to about 13 requests a second, above the Tor rate,
-	// whatever the job's rate says.
+	// URLs from (R22), though katana's browser loads each page's resources
+	// at once, as many as the page asks for, above the Tor rate, whatever
+	// the job's rate says.
 	{scanner: "nuclei", level: job.Safe, route: RouteTor}:   {Deadline: 6 * time.Hour, Rate: torRate},
 	{scanner: "nuclei", level: job.Attack, route: RouteTor}: {Deadline: 6 * time.Hour, Rate: torRate},
 	// testssl.sh sends few requests but opens a connection for each of its

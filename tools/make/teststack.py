@@ -128,6 +128,11 @@ _NETWORKS = 5
 _SLOTS = 51
 # What the daemon says when a pinned subnet overlaps a network it already has.
 _POOL_OVERLAP = "Pool overlaps"
+# How many draws of subnets a stack tries before it gives up. The contract
+# tests start every scanner's stack at once, so a draw can meet another
+# stack's as well as a network the daemon had. With four stacks a draw meets
+# one of the others about one time in seventeen.
+_SUBNET_TRIES = 5
 _PROJECT_HEX_BYTES = 4
 # A cold build pulls the Go and nginx images. A build still running after
 # half an hour is hung.
@@ -447,24 +452,35 @@ def _up(
 ) -> Stack | None:
     """Write the override, render's text for the stack's subnets, to path and
     start the stack. When the daemon says the subnets overlap a network it
-    already has, take down what started and try once more on others. The
-    stack on the subnets it came up on, or None, having reported the failure
-    with what compose and the containers said."""
+    already has, take down what started and try again on others it has not
+    tried, up to _SUBNET_TRIES draws in all. The stack on the subnets it came
+    up on, or None, having reported the failure with what compose and the
+    containers said."""
     path.write_text(render(stack.subnets), encoding="utf-8")
     output.detail(f"project {stack.project} on {stack.subnets}")
     up = _up_once(stack, start, wait_s)
-    if not up.ok and _POOL_OVERLAP in up.combined and _down(stack):
-        rng = random.SystemRandom()
+    tried = {stack.subnets}
+    rng = random.SystemRandom()
+    while (
+        not up.ok and _POOL_OVERLAP in up.combined and len(tried) < _SUBNET_TRIES and _down(stack)
+    ):
         retry = pick_subnets(rng)
-        while retry == stack.subnets:
+        while retry in tried:
             retry = pick_subnets(rng)
-        output.detail(f"{stack.subnets} overlap a network the daemon has, retrying on {retry}")
+        tried.add(retry)
+        output.detail(
+            f"{stack.project}: {stack.subnets} overlap a network the daemon has, "
+            f"retrying on {retry}"
+        )
         stack = replace(stack, subnets=retry)
         path.write_text(render(retry), encoding="utf-8")
         up = _up_once(stack, start, wait_s)
     if not up.ok:
         logs = stack.compose(["logs", "--no-color"])
-        output.error("the stack did not come up healthy", f"{up.combined}\n{logs.combined}")
+        output.error(
+            f"the stack {stack.project} did not come up healthy",
+            f"{up.combined}\n{logs.combined}",
+        )
         return None
     return stack
 
@@ -565,13 +581,14 @@ def read_requests(stack: Stack) -> list[Request] | None:
     """The requests the stack's test target logged since its request log was
     last cleared, or None having said why they cannot be read."""
     read = stack.compose(["exec", "-T", TESTTARGET, "cat", REQUEST_LOG])
+    unread = f"cannot read the request log of {TESTTARGET} in {stack.project}"
     if not read.ok:
-        output.error(f"cannot read the request log of {TESTTARGET}", read.combined)
+        output.error(unread, read.combined)
         return None
     try:
         requests = parse_requests(read.stdout)
     except ValueError as exc:
-        output.error(f"cannot read the request log of {TESTTARGET}", str(exc))
+        output.error(unread, str(exc))
         return None
     return requests
 
@@ -582,7 +599,9 @@ def clear_requests(stack: Stack) -> bool:
     open, so its next line starts the emptied log."""
     cleared = stack.compose(["exec", "-T", TESTTARGET, "sh", "-c", f": > {REQUEST_LOG}"])
     if not cleared.ok:
-        output.error(f"cannot clear the request log of {TESTTARGET}", cleared.combined)
+        output.error(
+            f"cannot clear the request log of {TESTTARGET} in {stack.project}", cleared.combined
+        )
     return cleared.ok
 
 
