@@ -22,5 +22,7 @@ CookieAuthFile /run/tor-control/control.authcookie
 CookieAuthFileGroupReadable 1
 # The tor-data volume, which keeps the guards across restarts.
 DataDirectory /var/lib/tor
+# Tor sizes the default from host RAM, past its 256m limit, risking an OOM kill.
+MaxMemInQueues 128 MB
 SafeLogging 1
 Log notice stdout

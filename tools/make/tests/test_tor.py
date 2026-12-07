@@ -190,6 +190,7 @@ def test_torrc_holds_exactly_these_lines() -> None:
         "CookieAuthFile /run/tor-control/control.authcookie",
         "CookieAuthFileGroupReadable 1",
         "DataDirectory /var/lib/tor",
+        "MaxMemInQueues 128 MB",
         "SafeLogging 1",
         "Log notice stdout",
     ]

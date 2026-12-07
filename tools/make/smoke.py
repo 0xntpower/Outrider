@@ -14,10 +14,11 @@ runner and tool, and each egress with the scan's scope. It also keeps the
 coverage and blocked warnings meaningful: a scanner that always probes outside
 the scope, or a site that blocks nothing read as blocked, would put a warning
 on every real scan. The test target's request log must hold no submission of
-its two POST forms, since a Safe scan posts no form. Its GET /search form is
-left out on purpose, since ZAP's spider submits GET forms at Safe. The API
-client is busybox wget in a throwaway container of NGINX_IMAGE on the stack's
-default network, the one network the server is on.
+the contact form or the account page's delete form, since a Safe scan posts
+no form. Its GET /search form is left out on purpose, since ZAP's spider
+submits GET forms at Safe. The API client is busybox wget in a throwaway
+container of NGINX_IMAGE on the stack's default network, the one network the
+server is on.
 
 The Tor scan must also show that nothing of it left outside Tor, from the fake
 Tor's record of each SOCKS request and the logs since the scan started (the

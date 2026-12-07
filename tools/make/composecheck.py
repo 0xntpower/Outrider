@@ -20,10 +20,14 @@ only way out to Tor:
   no volume the layout does not list. No service takes another container's
   volumes through volumes_from. The mounts are the access control between
   the server and the containers it shares no network with.
-- No service mounts anything but named volumes, except outrider's binds of
-  its state directory at /data and of the host's time zone, so no container
-  reaches a host path such as the Docker socket. compose renders a service's
-  tmpfs apart from its mounts.
+- No service mounts anything but named volumes, except outrider's bind of
+  its state directory at /data, from wherever the install keeps it but the
+  host's root, and its binds of the host's /etc/localtime and /etc/timezone,
+  each at its own path. No named volume sets driver_opts, and the file
+  declares no secrets or configs, since each can bind a host path past the
+  mounts. So no container reaches a host path such as the Docker socket but
+  through the state directory the install chooses. compose renders a
+  service's tmpfs apart from its mounts.
 - No service but outrider sets a time zone, locale or proxy variable or mounts
   the host's time zone, so the scanners' browsers look the same on both
   routes and no tool goes around egress.
@@ -34,6 +38,7 @@ Runs only inside the build container, as a gate step.
 from __future__ import annotations
 
 import ipaddress
+import posixpath
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeGuard
 
@@ -86,7 +91,10 @@ _SERVER_ONLY_MOUNTS = frozenset({"/etc/localtime", "/etc/timezone"})
 # The one mount kind the layout takes, and the targets outrider alone may bind
 # from the host: its state directory and the host's time zone.
 _VOLUME = "volume"
-_SERVER_BINDS = frozenset({"/data"}) | _SERVER_ONLY_MOUNTS
+_DATA = "/data"
+_SERVER_BINDS = frozenset({_DATA}) | _SERVER_ONLY_MOUNTS
+# The top-level keys whose entries a host file can back, past every mount.
+_HOST_FILE_KEYS = ("configs", "secrets")
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,9 +131,12 @@ def problems(config: Mapping[str, object]) -> list[str]:
     try:
         services = [_service(name, doc) for name, doc in _field(config, "services").items()]
         networks = {name: _network(name, doc) for name, doc in _field(config, "networks").items()}
-        declared = set(_field(config, "volumes"))
+        volumes = {
+            name: _object(doc, f"volume {name}") for name, doc in _field(config, "volumes").items()
+        }
     except ValueError as exc:
         return [str(exc)]
+    declared = set(volumes)
     by_name = {service.name: service for service in services}
     found = [f"service {name} is missing" for name in _NETWORKS if name not in by_name]
     found += _network_problems(services, networks)
@@ -133,6 +144,7 @@ def problems(config: Mapping[str, object]) -> list[str]:
     found += _mode_problems(by_name)
     found += _volume_problems(services, declared)
     found += _mount_kind_problems(services)
+    found += _host_path_problems(config, volumes)
     found += _server_only_problems(services)
     return found
 
@@ -238,14 +250,53 @@ def _volume_problems(services: Iterable[_Service], declared: set[str]) -> list[s
 
 
 def _mount_kind_problems(services: Iterable[_Service]) -> list[str]:
-    return [
-        f"service {service.name} mounts {mount.source or 'nothing'} at {mount.target} as a "
-        f"{mount.kind} mount, and the layout mounts only named volumes"
-        for service in services
-        for mount in service.mounts
-        if mount.kind != _VOLUME
-        and not (service.name == SERVER and mount.kind == "bind" and mount.target in _SERVER_BINDS)
+    found: list[str] = []
+    for service in services:
+        for mount in service.mounts:
+            if mount.kind == _VOLUME:
+                continue
+            if service.name == SERVER and mount.kind == "bind" and mount.target in _SERVER_BINDS:
+                found += _server_bind_problems(mount)
+            else:
+                found.append(
+                    f"service {service.name} mounts {mount.source or 'nothing'} at "
+                    f"{mount.target} as a {mount.kind} mount, and the layout mounts only "
+                    "named volumes"
+                )
+    return found
+
+
+def _server_bind_problems(mount: _Mount) -> list[str]:
+    """What is wrong with one of outrider's binds at _SERVER_BINDS. /data
+    takes the install's state directory, wherever that is but the host's root,
+    and a time zone file only the host's own at the same path."""
+    if mount.target == _DATA:
+        if posixpath.normpath(mount.source).strip("/"):
+            return []
+        return [f"service {SERVER} binds the host's root, {mount.source}, at {_DATA}"]
+    if mount.source == mount.target:
+        return []
+    bound = f"service {SERVER} binds {mount.source} at {mount.target}"
+    return [f"{bound}, which takes only the host's own {mount.target}"]
+
+
+def _host_path_problems(
+    config: Mapping[str, object], volumes: Mapping[str, Mapping[str, object]]
+) -> list[str]:
+    """The declarations that can bind a host path without a service's mount:
+    a named volume's driver_opts, such as the local driver's bind of a
+    device, and any secret or config, each of which a file can back."""
+    found = [
+        f"volume {name} sets driver_opts, which can bind a host path past the layout"
+        for name, doc in sorted(volumes.items())
+        if doc.get("driver_opts")
     ]
+    found += [
+        f"the file declares {key}, which can bind a host path past the layout"
+        for key in _HOST_FILE_KEYS
+        if config.get(key)
+    ]
+    return found
 
 
 def _server_only_problems(services: Iterable[_Service]) -> list[str]:
