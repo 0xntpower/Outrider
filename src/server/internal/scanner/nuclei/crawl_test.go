@@ -84,6 +84,21 @@ func TestStepsSafe(t *testing.T) {
 		t.Fatalf("steps = %+v, want nuclei alone, scanning the start URLs with a share of 1", steps)
 	}
 	wantCommandsRun(t, j, steps[0])
+	wantPhaseKept(t, steps[0])
+}
+
+// wantPhaseKept fails t unless the progress s, a step of nuclei's own run,
+// reads from nuclei's statistics keeps its phase in front, so the job's
+// phase still says which run it is once the first statistics line shows.
+func wantPhaseKept(t *testing.T, s runner.Step) {
+	t.Helper()
+	stats := `{"percent":"34","total":"18287"}`
+	if got, want := s.Progress(stats), s.Phase+": 34% of 18287 requests"; got != want {
+		t.Errorf("Progress(%q) = %q, want %q", stats, got, want)
+	}
+	if got := s.Progress("[INF] Templates loaded"); got != "" {
+		t.Errorf("Progress of a log line = %q, want none", got)
+	}
 }
 
 // An Attack job crawls the site with katana on a fifth of its time, checks
@@ -91,9 +106,9 @@ func TestStepsSafe(t *testing.T) {
 // parameters on a quarter of what is left then, and runs nuclei's templates
 // over the start URLs to the deadline, last, so they get the fuzzing's time
 // when the crawl found nothing to fuzz. Each step of nuclei has a phase of
-// its own, which its errors name. The crawl alone only gathers input, so a
-// crawl stopped at its share leaves the job's findings whole, and any other
-// step stopped at its share times the job out.
+// its own, which its errors name. None is a crawl to the runner: katana's own
+// crawl duration ends its crawl before its share, and a crawl the runner
+// stops there times the job out, as any other step does.
 func TestStepsAttack(t *testing.T) {
 	j := testJob(job.Attack, "https://site.example/")
 	j.Headers = fixtureSession
@@ -104,22 +119,22 @@ func TestStepsAttack(t *testing.T) {
 	type step struct {
 		name, phase string
 		share       float64
-		crawl       bool
 	}
 	want := []step{
-		{"katana", "crawling", 0.2, true},
-		{"nuclei", "checking crawled pages for keys", 0.1, false},
-		{"nuclei", "fuzzing crawled parameters", 0.25, false},
-		{"nuclei", "scanning the start URLs", 1, false},
+		{"katana", "crawling", 0.2},
+		{"nuclei", "checking crawled pages for keys", 0.1},
+		{"nuclei", "fuzzing crawled parameters", 0.25},
+		{"nuclei", "scanning the start URLs", 1},
 	}
 	got := make([]step, 0, len(steps))
 	for _, s := range steps {
-		got = append(got, step{s.Name, s.Phase, s.Share, s.Crawl})
+		got = append(got, step{s.Name, s.Phase, s.Share})
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("steps %+v, want %+v", got, want)
 	}
 	wantCommandsRun(t, j, steps[3])
+	wantPhaseKept(t, steps[3])
 }
 
 // wantCommandsRun fails t unless s, a step of j, runs the nuclei run Command
@@ -184,6 +199,11 @@ func TestCrawlCommand(t *testing.T) {
 	}
 	if info, err := os.Stat(home); err != nil || !info.IsDir() {
 		t.Errorf("the crawl's home %s is not a directory: %v", home, err)
+	}
+	// The image's patched katana appends each of its added deadlines that
+	// fires to a file in the work directory, which the step's Short reads.
+	if got, want := lastEnv(cmd.Env, "OUTRIDER_DEADLINE_LOG"), filepath.Join(work, "katana-deadlines.txt"); got != want {
+		t.Errorf("OUTRIDER_DEADLINE_LOG = %q, want %q", got, want)
 	}
 }
 
@@ -305,13 +325,20 @@ func TestCrawlCommandWithASessionKeepsOffLogout(t *testing.T) {
 // katana writes each link it finds whether its crawl may follow it or not, so
 // the key check and the fuzzing of a session job leave out every crawled URL
 // whose path and query job.LogoutPath matches, its percent-encoded spelling
-// included. A job without a session takes them.
+// included. The path and the query are decoded apart, so a query that does
+// not decode leaves a decoded logout path a match, and the query one
+// &-separated piece at a time, so a bad escape in one parameter leaves a
+// logout value in another a match. A job without a session takes them but
+// the last, whose path and parameter names, of which url.Query reads action
+// alone, are the earlier index.php's.
 func TestCrawledLogoutLeftOutWithASession(t *testing.T) {
 	crawled := crawlLine(t, "GET", "https://site.example/a?x=1") +
 		crawlLine(t, "GET", "https://site.example/logout?next=/") +
 		crawlLine(t, "GET", "https://site.example/%6Cogout") +
 		crawlLine(t, "GET", "https://site.example/Account/LogOff.aspx") +
-		crawlLine(t, "GET", "https://site.example/index.php?action=log%6Fut")
+		crawlLine(t, "GET", "https://site.example/index.php?action=log%6Fut") +
+		crawlLine(t, "GET", "https://site.example/sign%2Dout?q=%zz") +
+		crawlLine(t, "GET", "https://site.example/index.php?action=log%6Fut&x=%zz")
 	lists := map[int]string{keysStep: "keys.txt", dastStep: "dast.txt"}
 	for _, c := range []struct {
 		session bool
@@ -323,13 +350,13 @@ func TestCrawledLogoutLeftOutWithASession(t *testing.T) {
 		}},
 		{false, map[int][]string{
 			keysStep: {
-				"https://site.example/a?x=1", "https://site.example/logout?next=/",
-				"https://site.example/%6Cogout", "https://site.example/Account/LogOff.aspx",
-				"https://site.example/index.php?action=log%6Fut",
+				"https://site.example/%6Cogout", "https://site.example/a?x=1",
+				"https://site.example/index.php?action=log%6Fut", "https://site.example/logout?next=/",
+				"https://site.example/sign%2Dout?q=%zz", "https://site.example/Account/LogOff.aspx",
 			},
 			dastStep: {
-				"https://site.example/a?x=1", "https://site.example/logout?next=/",
-				"https://site.example/index.php?action=log%6Fut",
+				"https://site.example/a?x=1", "https://site.example/index.php?action=log%6Fut",
+				"https://site.example/logout?next=/", "https://site.example/sign%2Dout?q=%zz",
 			},
 		}},
 	} {
@@ -464,13 +491,16 @@ func TestKeysStepFetchesTheCrawledPages(t *testing.T) {
 	}
 	// The target's pages and its bundle, once a path, on the start URL's own
 	// origin: not the third-party stylesheet, the forms' posts or the
-	// relative URL katana wrote for the filled-in search.
+	// relative URL katana wrote for the filled-in search. The bundle comes
+	// first, then the shallowest paths, then the URL's text. The search
+	// form's own request, whose empty q comes first by text, stands for its
+	// path.
 	want := []string{
-		"https://testtarget/search?q=test",
-		"https://testtarget/contact",
-		"https://testtarget/account",
 		"https://testtarget/static/app.js",
 		"https://testtarget/",
+		"https://testtarget/account",
+		"https://testtarget/contact",
+		"https://testtarget/search?q=",
 		"https://testtarget/api/js-only?n=0",
 	}
 	if got := listed(t, work, "keys.txt"); !slices.Equal(got, want) {
@@ -479,8 +509,10 @@ func TestKeysStepFetchesTheCrawledPages(t *testing.T) {
 }
 
 // The pinned key templates send about 34 requests a URL, so the key check
-// takes at most 100 URLs, each the first on its path, all GETs on a start
-// URL's own scheme, host and port, without their fragments.
+// takes at most 100 URLs, one on each path, all GETs on a start URL's own
+// scheme, host and port, without their fragments. None is a script and
+// every path is as shallow, so the first 100 paths by their text, each with
+// its first URL by its text.
 func TestKeysTargetsDedupedAndCapped(t *testing.T) {
 	var crawl strings.Builder
 	for i := range 300 {
@@ -496,14 +528,13 @@ func TestKeysTargetsDedupedAndCapped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the key check's Command: %v", err)
 	}
-	got := listed(t, work, "keys.txt")
-	if len(got) != 100 {
-		t.Fatalf("keys.txt lists %d URLs, want 100", len(got))
+	want := make([]string, 0, 300)
+	for i := range 300 {
+		want = append(want, "https://site.example/p"+strconv.Itoa(i)+"?v=1")
 	}
-	for i, u := range got {
-		if want := "https://site.example/p" + strconv.Itoa(i) + "?v=1"; u != want {
-			t.Fatalf("keys.txt line %d is %q, want %q", i+1, u, want)
-		}
+	slices.Sort(want)
+	if got := listed(t, work, "keys.txt"); !slices.Equal(got, want[:100]) {
+		t.Fatalf("keys.txt = %q, want %q", got, want[:100])
 	}
 }
 
@@ -548,9 +579,9 @@ func TestDASTStepFuzzesTheCrawledParameters(t *testing.T) {
 	if got := steps[dastStep].Progress("[INF] Templates loaded"); got != "" {
 		t.Errorf("Progress of a log line = %q, want none", got)
 	}
-	// The search link, and one of the bundle's ten requests to the same path
-	// with the same parameter. The search form's own request repeats the
-	// link's path and parameter.
+	// The search link, kept over the search form's own request to the same
+	// path with the same parameter, whose q is empty, and one of the
+	// bundle's ten requests to a deeper path with one parameter.
 	want := []string{"https://testtarget/search?q=test", "https://testtarget/api/js-only?n=0"}
 	if got := listed(t, work, "dast.txt"); !slices.Equal(got, want) {
 		t.Errorf("dast.txt = %q, want %q", got, want)
@@ -576,18 +607,102 @@ func TestDASTTargetsDedupedAndCapped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the fuzzing's Command: %v", err)
 	}
-	got := listed(t, work, "dast.txt")
-	if len(got) != 100 {
-		t.Fatalf("dast.txt lists %d URLs, want 100", len(got))
+	// Every path is as shallow, so the URLs with two parameters come first,
+	// in the order of their text.
+	want := make([]string, 0, 150)
+	for i := range 150 {
+		want = append(want, "https://site.example/p"+strconv.Itoa(i)+"?b=1&a=2")
 	}
-	for i, u := range got {
-		path := "https://site.example/p" + strconv.Itoa(i/2)
-		want := path + "?a=1"
-		if i%2 == 1 {
-			want = path + "?b=1&a=2"
+	slices.Sort(want)
+	if got := listed(t, work, "dast.txt"); !slices.Equal(got, want[:100]) {
+		t.Fatalf("dast.txt = %q, want %q", got, want[:100])
+	}
+}
+
+// The key check and the fuzzing rank their URLs by what each URL is, never
+// by where the crawl wrote it, so a crawl that finds the same URLs in
+// another order, as a browser's crawl of an unchanged site may, gives them
+// the same ones, past the cap included.
+func TestCrawledTargetsDoNotDependOnTheCrawlsOrder(t *testing.T) {
+	lines := make([]string, 0, 600)
+	for i := range 200 {
+		n := strconv.Itoa(i)
+		lines = append(lines,
+			crawlLine(t, "GET", "https://site.example/k"+n+"?v=2"),
+			crawlLine(t, "GET", "https://site.example/k"+n+"?v=1"),
+			crawlLine(t, "GET", "https://site.example/f"+n+"?a="+n),
+		)
+	}
+	reversed := slices.Clone(lines)
+	slices.Reverse(reversed)
+	for index, list := range map[int]string{keysStep: "keys.txt", dastStep: "dast.txt"} {
+		got := make([][]string, 0, 2)
+		for _, order := range [][]string{lines, reversed} {
+			_, work, err := stepCommand(t, testJob(job.Attack, "https://site.example/"), index, strings.Join(order, ""))
+			if err != nil {
+				t.Fatalf("%s: Command: %v", list, err)
+			}
+			got = append(got, listed(t, work, list))
 		}
-		if u != want {
-			t.Fatalf("dast.txt line %d is %q, want %q", i+1, u, want)
+		if len(got[0]) != 100 || !slices.Equal(got[0], got[1]) {
+			t.Errorf("%s = %q in crawl order and %q reversed, want the same 100", list, got[0], got[1])
+		}
+	}
+}
+
+// The key check is there for the bundles pages load, so a script deep in a
+// large site's crawl comes ahead of a hundred shallow pages, which an order
+// by the URL's text alone would keep instead. Of the URLs that fill the cap
+// after it, the shallowest come first.
+func TestKeyCheckTakesScriptsFirst(t *testing.T) {
+	var crawl strings.Builder
+	for i := range 150 {
+		crawl.WriteString(crawlLine(t, "GET", "https://site.example/2023/"+strconv.Itoa(i)))
+		crawl.WriteString(crawlLine(t, "GET", "https://site.example/tag/t"+strconv.Itoa(i)+"/"))
+	}
+	crawl.WriteString(crawlLine(t, "GET", "https://site.example/wp-content/themes/a/js/app.min.js?ver=6"))
+	crawl.WriteString(crawlLine(t, "GET", "https://site.example/about"))
+	_, work, err := stepCommand(t, testJob(job.Attack, "https://site.example/"), keysStep, crawl.String())
+	if err != nil {
+		t.Fatalf("the key check's Command: %v", err)
+	}
+	got := listed(t, work, "keys.txt")
+	if len(got) != 100 || got[0] != "https://site.example/wp-content/themes/a/js/app.min.js?ver=6" || got[1] != "https://site.example/about" {
+		t.Fatalf("keys.txt = %q, want the script, then the one-segment /about, of 100", got)
+	}
+	for _, u := range got[2:] {
+		if !strings.HasPrefix(u, "https://site.example/2023/") {
+			t.Fatalf("keys.txt holds %q among the two-segment paths, want the /2023/ ones by their text", u)
+		}
+	}
+}
+
+// The fuzzing keeps, of the URLs of one path and set of parameter names, one
+// whose values are not empty, whatever order the crawl wrote them in, so the
+// search link's search?q=test goes in, not the empty search form's
+// search?q=. Shallow paths come first, then more parameters.
+func TestDASTPrefersFilledInValues(t *testing.T) {
+	lines := []string{
+		crawlLine(t, "GET", "https://site.example/search?q="),
+		crawlLine(t, "GET", "https://site.example/search?q=test"),
+		crawlLine(t, "GET", "https://site.example/a/b?x=1"),
+		crawlLine(t, "GET", "https://site.example/list?page=2&sort="),
+		crawlLine(t, "GET", "https://site.example/list?page=&sort="),
+	}
+	want := []string{
+		"https://site.example/list?page=2&sort=",
+		"https://site.example/search?q=test",
+		"https://site.example/a/b?x=1",
+	}
+	reversed := slices.Clone(lines)
+	slices.Reverse(reversed)
+	for _, order := range [][]string{lines, reversed} {
+		_, work, err := stepCommand(t, testJob(job.Attack, "https://site.example/"), dastStep, strings.Join(order, ""))
+		if err != nil {
+			t.Fatalf("the fuzzing's Command: %v", err)
+		}
+		if got := listed(t, work, "dast.txt"); !slices.Equal(got, want) {
+			t.Errorf("dast.txt = %q, want %q", got, want)
 		}
 	}
 }
@@ -654,6 +769,63 @@ func TestCheckFailsWithoutKatana(t *testing.T) {
 			fakeTools(t, tools)
 			if err := nuclei.New().Check(t.Context()); err == nil {
 				t.Fatal("Check passed")
+			}
+		})
+	}
+}
+
+// The image's patched katana appends a line to katana-deadlines.txt for each
+// wait it added a deadline to that ran past it: a page's load, a step back in
+// history or a page's state, and a response's body. The crawl went on
+// without the page, so it may have missed pages, and the step says it ended
+// short, which times the job out with every finding partial, and so does a
+// document's body, whose links katana never read. Another body's
+// deadline alone leaves the crawl whole: the response is continued and its
+// page goes on, and the one a contract run gave up on was an XHR of a
+// document already replaced. A crawl that wrote none, such as one its own
+// crawl duration ended, is whole too.
+func TestCrawlEndsShortOnADeadlineKatanaReported(t *testing.T) {
+	step := crawlStep(t, testJob(job.Attack, "https://site.example/"))
+	for name, c := range map[string]struct {
+		lines *string
+		want  string
+	}{
+		"no file":    {nil, ""},
+		"empty file": {new(""), ""},
+		"one deadline": {
+			new("[outrider] deadline page-state https://site.example/never-loads\n"),
+			"the crawl stopped waiting, at a deadline, for the state of https://site.example/never-loads",
+		},
+		"several": {
+			new("[outrider] deadline body:Image https://site.example/logo.png\n" +
+				"[outrider] deadline page-state unknown\n" +
+				"[outrider] deadline history-back https://site.example/account\n" +
+				"[outrider] deadline page-load https://site.example/b\n"),
+			"the crawl stopped waiting, at a deadline, for the state of a page and 2 more",
+		},
+		// A document's body katana never read holds links it never saw.
+		"a document's body": {
+			new("[outrider] deadline body:Document https://site.example/slow-page\n"),
+			"the crawl stopped waiting, at a deadline, for the body of https://site.example/slow-page",
+		},
+		// The kind of line a contract run wrote, for an XHR of a document
+		// a run of history steps had replaced, the crawl's only one.
+		"an XHR's body alone": {new("[outrider] deadline body:XHR https://testtarget/api/js-only?n=0\n"), ""},
+		"a script's body":     {new("[outrider] deadline body:Script https://site.example/app.js\n"), ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			work := t.TempDir()
+			if c.lines != nil {
+				if err := os.WriteFile(filepath.Join(work, "katana-deadlines.txt"), []byte(*c.lines), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := step.Short(work)
+			switch {
+			case c.want == "" && err != nil:
+				t.Fatalf("Short = %v, want the crawl whole", err)
+			case c.want != "" && (err == nil || err.Error() != c.want):
+				t.Fatalf("Short = %v, want %q", err, c.want)
 			}
 		})
 	}

@@ -47,22 +47,29 @@
 #
 # A scanner whose image also carries another tool, as nuclei's carries katana,
 # names it in a [[scanner.tool]] table after its own fields, one per tool. The
-# tool moves with its scanner, and each table holds, all as strings:
+# tool moves with its scanner. Its image builds it from the source archive
+# GitHub serves of its release tag, with the Go builder image
+# tools/make/tool-versions.env pins as GO_IMAGE, and applies
+# deploy/scanners/<scanner>/<tool>.patch when there is one. Each table holds,
+# all as strings:
 #
-#   name      The tool's short name, lowercase letters and digits.
-#   image     The upstream image the tool is copied out of, as repo:tag.
-#   releases  As a scanner's.
-#   channel   As a scanner's.
-#   version   The pinned upstream version.
-#   digest    The pinned image's index digest, sha256:<hex>.
+#   name           The tool's short name, lowercase letters and digits.
+#   releases       As a scanner's.
+#   channel        As a scanner's.
+#   version        The pinned upstream version.
+#   source_tag     The release's tag, which names its source archive: version,
+#                  or v and version.
+#   source_sha256  The SHA-256 of that archive, which the image build checks
+#                  before it unpacks anything.
 #
 # deploy/scanners/<name>/Dockerfile takes an image as
 # ARG SCANNER_IMAGE=<image>@<digest>, or a release file as ARG SCANNER_VERSION,
 # ARG RELEASE_FILE and ARG RELEASE_FILE_SHA256. nuclei's takes the templates
 # as ARG TEMPLATES_VERSION and ARG TEMPLATES_SHA256, and feroxbuster's the
 # wordlists as ARG WORDLISTS_VERSION, ARG WORDLIST_SAFE_SHA256 and
-# ARG WORDLIST_ATTACK_SHA256. A scanner's Dockerfile takes each of its tools
-# as ARG <NAME>_IMAGE=<image>@<digest>, katana as ARG KATANA_IMAGE.
+# ARG WORDLIST_ATTACK_SHA256. A scanner's Dockerfile takes each of its tools'
+# source as ARG <NAME>_SOURCE_TAG and ARG <NAME>_SOURCE_SHA256, katana's as
+# ARG KATANA_SOURCE_TAG and ARG KATANA_SOURCE_SHA256.
 # `make.py pins` holds each to its entry here.
 # `make.py scanners test <name>` runs the scanner's contract tests, against
 # deploy/scanners/<name>/expect.toml.
@@ -71,8 +78,11 @@
 # newest nuclei-templates release when nuclei moves, and templates_sha256 is
 # the SHA-256 of GitHub's source archive of that tag, which matches the
 # checksums file the release publishes. katana, which crawls the site in the
-# image's Chromium before nuclei runs in an Attack scan, is copied out of its
-# own image, also on Docker Hub and tagged by release.
+# image's Chromium before nuclei runs in an Attack scan, is built from its
+# release's source with katana.patch beside nuclei's Dockerfile, which bounds
+# four waits that 1.9.0 leaves without a deadline, each of which held a crawl
+# until its crawl duration ended. source_sha256 is the SHA-256 of GitHub's
+# source archive of source_tag.
 [[scanner]]
 name = "nuclei"
 image = "projectdiscovery/nuclei:v3.11.1"
@@ -85,11 +95,11 @@ templates_sha256 = "6a4b0670b52c5186391ed41bbe26de5f14a682aa7dc37aa9bec6e896accf
 
 [[scanner.tool]]
 name = "katana"
-image = "projectdiscovery/katana:v1.9.0"
 releases = "github:projectdiscovery/katana"
 channel = "stable"
 version = "1.9.0"
-digest = "sha256:5ef26e3fe506130acd818f098e63c4b295b399af501df29a9509d5c872b5e456"
+source_tag = "v1.9.0"
+source_sha256 = "d5b3d4f6facb1f6c0e888f031d46ac0d383d42906e1bcdbeb3305fca1695a405"
 
 # testssl.sh tags its images by release line alone. 3.2, the stable line, is
 # rebuilt from its branch, which takes bug fixes between releases, so the

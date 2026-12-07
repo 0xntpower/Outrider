@@ -75,6 +75,12 @@ func buildPlan(t *testing.T, j job.Job, work string) plan {
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
+	return decodePlan(t, b)
+}
+
+// decodePlan returns b, a plan Plan built, decoded.
+func decodePlan(t *testing.T, b []byte) plan {
+	t.Helper()
 	var p plan
 	dec := json.NewDecoder(strings.NewReader(string(b)))
 	dec.DisallowUnknownFields()
@@ -145,7 +151,7 @@ func TestPlanSafe(t *testing.T) {
 	work := "/job/work"
 	p := buildPlan(t, testJob(job.Safe, 20*time.Minute, urls...), work)
 	wantEnv(t, p, urls, work)
-	if got, want := jobTypes(p), []string{"spider", "passiveScan-wait", "report"}; !slices.Equal(got, want) {
+	if got, want := jobTypes(p), []string{"spider", "passiveScan-wait", "script", "script", "report"}; !slices.Equal(got, want) {
 		t.Fatalf("jobs = %q, want %q: no replacer without a session, no Client Spider or active scan at Safe", got, want)
 	}
 	// Without a session nothing on stdout is secret, so ZAP reports each
@@ -168,7 +174,7 @@ func TestPlanAttackAddsActiveScan(t *testing.T) {
 	work := "/job/work"
 	p := buildPlan(t, testJob(job.Attack, 40*time.Minute, urls...), work)
 	wantEnv(t, p, urls, work)
-	if got, want := jobTypes(p), []string{"spider", "spiderClient", "passiveScan-wait", "activeScan", "report"}; !slices.Equal(got, want) {
+	if got, want := jobTypes(p), []string{"spider", "spiderClient", "passiveScan-wait", "script", "script", "activeScan", "report"}; !slices.Equal(got, want) {
 		t.Fatalf("jobs = %q, want %q", got, want)
 	}
 	active := jobOf(t, p, "activeScan")
@@ -227,7 +233,7 @@ func TestPlanSafeLeavesTheClientSpiderOut(t *testing.T) {
 	j := testJob(job.Safe, 40*time.Minute, "https://site.example/")
 	j.Headers = job.Headers{{Name: "Cookie", Value: "session=s3cr3t"}}
 	p := buildPlan(t, j, "/job/work")
-	if got, want := jobTypes(p), []string{"replacer", "spider", "passiveScan-wait", "report"}; !slices.Equal(got, want) {
+	if got, want := jobTypes(p), []string{"replacer", "spider", "passiveScan-wait", "script", "script", "report"}; !slices.Equal(got, want) {
 		t.Fatalf("jobs = %q, want %q, no Client Spider at Safe", got, want)
 	}
 }
@@ -239,7 +245,7 @@ func TestPlanAttackRunsTheClientSpider(t *testing.T) {
 	j := testJob(job.Attack, 40*time.Minute, "https://site.example/")
 	j.Headers = job.Headers{{Name: "Cookie", Value: "session=s3cr3t"}}
 	p := buildPlan(t, j, "/job/work")
-	if got, want := jobTypes(p), []string{"replacer", "spider", "spiderClient", "passiveScan-wait", "activeScan", "report"}; !slices.Equal(got, want) {
+	if got, want := jobTypes(p), []string{"replacer", "spider", "spiderClient", "passiveScan-wait", "script", "script", "activeScan", "report"}; !slices.Equal(got, want) {
 		t.Fatalf("jobs = %q, want %q", got, want)
 	}
 	wantClientSpider(t, p, 4, "https://site.example/")
@@ -255,7 +261,7 @@ func TestPlanAttackRunsTheClientSpider(t *testing.T) {
 func TestPlanRunsTheClientSpiderFromEachStartURL(t *testing.T) {
 	p := buildPlan(t, testJob(job.Attack, 122*time.Minute,
 		"https://site.example", "https://site.example:443/app/", "https://shop.example:8443/x"), "/job/work")
-	want := []string{"spider", "spiderClient", "spiderClient", "spiderClient", "passiveScan-wait", "activeScan", "report"}
+	want := []string{"spider", "spiderClient", "spiderClient", "spiderClient", "passiveScan-wait", "script", "script", "activeScan", "report"}
 	if got := jobTypes(p); !slices.Equal(got, want) {
 		t.Fatalf("jobs = %q, want %q", got, want)
 	}
@@ -295,29 +301,54 @@ func TestPlanSharesTheDeadline(t *testing.T) {
 }
 
 // Every job's limit fits inside the job's deadline, with room for ZAP to
-// start and to write its report, however long the deadline. 7 minutes is the
-// shortest deadline both levels accept.
+// start and to write its report, however long the deadline and however many
+// start URLs share the Client Spider's time. 7 minutes is the shortest
+// deadline both levels accept for one start URL. With more, Plan refuses a
+// deadline too close for a minute for each Client Spider job.
 func TestPlanDurationsFitTheDeadline(t *testing.T) {
-	for _, level := range []job.Level{job.Safe, job.Attack} {
-		for _, after := range []time.Duration{7 * time.Minute, 20 * time.Minute, 41 * time.Minute, 6 * time.Hour} {
-			p := buildPlan(t, testJob(level, after, "https://site.example/"), "/job/work")
-			minutes := 0
-			for _, j := range p.Jobs {
-				for _, name := range []string{"maxDuration", "maxScanDurationInMins"} {
-					if _, ok := j.Parameters[name]; ok {
-						n := param(t, j, name)
-						if n < 1 {
-							t.Errorf("%v, %v: %s %s = %d, which ZAP reads as no limit", level, after, j.Type, name, n)
-						}
-						minutes += n
-					}
-				}
-			}
-			budget := after - 2*time.Minute
-			if time.Duration(minutes)*time.Minute > budget || time.Duration(p.Env.Parameters.MaxDuration)*time.Second > budget {
-				t.Errorf("%v, %v: jobs of %d minutes in a plan of %d s, want both within %v", level, after, minutes, p.Env.Parameters.MaxDuration, budget)
+	for _, starts := range []int{1, 3, 20} {
+		urls := make([]string, 0, starts)
+		for i := range starts {
+			urls = append(urls, "https://site"+strconv.Itoa(i)+".example/")
+		}
+		for _, level := range []job.Level{job.Safe, job.Attack} {
+			for _, after := range []time.Duration{7 * time.Minute, 20 * time.Minute, 41 * time.Minute, 6 * time.Hour} {
+				wantDurationsFit(t, testJob(level, after, urls...), starts > 1)
 			}
 		}
+	}
+}
+
+// wantDurationsFit fails t unless the limits of j's plan fit inside j's
+// deadline, less ZAP's two minutes. mayRefuse lets Plan refuse a deadline
+// too close.
+func wantDurationsFit(t *testing.T, j job.Job, mayRefuse bool) {
+	t.Helper()
+	after := time.Until(j.Deadline).Round(time.Minute)
+	b, err := zap.Plan(j, "/job/work")
+	if err != nil {
+		if !mayRefuse || !strings.Contains(err.Error(), "too close") {
+			t.Errorf("%v, %d start URLs, %v: Plan: %v", j.Level, len(j.URLs), after, err)
+		}
+		return
+	}
+	p := decodePlan(t, b)
+	minutes := 0
+	for _, pj := range p.Jobs {
+		for _, name := range []string{"maxDuration", "maxScanDurationInMins"} {
+			if _, ok := pj.Parameters[name]; ok {
+				n := param(t, pj, name)
+				if n < 1 {
+					t.Errorf("%v, %d start URLs, %v: %s %s = %d, which ZAP reads as no limit", j.Level, len(j.URLs), after, pj.Type, name, n)
+				}
+				minutes += n
+			}
+		}
+	}
+	budget := after - 2*time.Minute
+	if time.Duration(minutes)*time.Minute > budget || time.Duration(p.Env.Parameters.MaxDuration)*time.Second > budget {
+		t.Errorf("%v, %d start URLs, %v: jobs of %d minutes in a plan of %d s, want both within %v",
+			j.Level, len(j.URLs), after, minutes, p.Env.Parameters.MaxDuration, budget)
 	}
 }
 
@@ -499,7 +530,7 @@ func TestPlanReplacerOnlyForHTTPS(t *testing.T) {
 		{Name: "Authorization", Value: "Bearer t0ken"},
 	}
 	p := buildPlan(t, j, "/job/work")
-	want := []string{"replacer", "spider", "spiderClient", "spiderClient", "passiveScan-wait", "activeScan", "report"}
+	want := []string{"replacer", "spider", "spiderClient", "spiderClient", "passiveScan-wait", "script", "script", "activeScan", "report"}
 	if got := jobTypes(p); !slices.Equal(got, want) {
 		t.Fatalf("jobs = %q, want %q, the replacer first and a Client Spider job from each start URL", got, want)
 	}
@@ -601,6 +632,36 @@ func TestPlanReplacementSurvivesHexDecoding(t *testing.T) {
 		rules := jobOf(t, buildPlan(t, j, "/job/work"), "replacer").Rules
 		if got := javaHexDecode(rules[0].ReplacementString); got != value {
 			t.Errorf("value %q reaches ZAP as %q, which it sends as %q", value, rules[0].ReplacementString, got)
+		}
+	}
+}
+
+// Right after the passive scan's wait, a standalone script in the image's
+// Graal.js asks ZAP's passive scanner how many records it has left, and
+// writes the count into work, where the step's Short reads it: ZAP reports
+// nowhere else whether the wait ended with its queue empty or at its
+// maxDuration, and a plan with a session keeps its progress off ZAP's output.
+func TestPlanWritesWhatThePassiveScanLeft(t *testing.T) {
+	for _, level := range []job.Level{job.Safe, job.Attack} {
+		p := buildPlan(t, testJob(level, time.Hour, "https://site.example/"), "/job/work")
+		types := jobTypes(p)
+		at := slices.Index(types, "passiveScan-wait")
+		if at < 0 || len(types) < at+3 || types[at+1] != "script" || types[at+2] != "script" {
+			t.Fatalf("%v: jobs %q, want two script jobs right after the passive scan's wait", level, types)
+		}
+		add, run := p.Jobs[at+1].Parameters, p.Jobs[at+2].Parameters
+		if add["action"] != "add" || add["type"] != "standalone" || add["engine"] != "ECMAScript : Graal.js" ||
+			run["action"] != "run" || run["type"] != "standalone" || add["name"] == "" || add["name"] != run["name"] {
+			t.Fatalf("%v: script jobs %v and %v, want a standalone Graal.js script added, then run by its name", level, add, run)
+		}
+		inline, _ := add["inline"].(string)
+		for _, part := range []string{
+			`getExtension('ExtensionPassiveScan2').getRecordsToScan()`,
+			`Path').of("/job/work/passive-left.txt")`,
+		} {
+			if !strings.Contains(inline, part) {
+				t.Errorf("%v: the script %q does not hold %q", level, inline, part)
+			}
 		}
 	}
 }

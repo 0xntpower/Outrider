@@ -20,10 +20,12 @@ package feroxbuster
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/url"
@@ -76,8 +78,9 @@ const (
 	// versionWait bounds the wait for feroxbuster's output once its context
 	// has killed it.
 	versionWait = time.Second
-	// maxResultsSize bounds the results file. Each line quotes the response's
-	// headers, and a larger file is an error, never a truncated read.
+	// maxResultsSize bounds what is read of the results file. Each line
+	// quotes the response's headers. Of a larger file the findings in its
+	// first maxResultsSize bytes count, and the step ends short (shortResults).
 	maxResultsSize = 64 << 20
 	// maxResultLine bounds one line of the results.
 	maxResultLine = 1 << 20
@@ -148,7 +151,25 @@ func (a Adapter) Steps(j job.Job) ([]runner.Step, error) {
 		},
 		Progress: func(string) string { return "" },
 		ExitOK:   a.ExitOK,
+		Short:    shortResults,
 	}}, nil
+}
+
+// shortResults reports a run whose results in work are larger than the
+// maxResultsSize bytes Findings reads, so a path the run found past them is
+// missing from the findings.
+func shortResults(work string) error {
+	stat, err := os.Stat(filepath.Join(work, resultsFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("stat the results: %w", err)
+	}
+	if stat.Size() > maxResultsSize {
+		return fmt.Errorf("its results hold %d bytes, and only the findings in their first %d count", stat.Size(), maxResultsSize)
+	}
+	return nil
 }
 
 // args returns feroxbuster's arguments for j but its wordlists and its
@@ -286,9 +307,12 @@ type result struct {
 // Findings reads the paths feroxbuster found from the results it left in
 // work, one finding of RuleDiscovered or RuleSensitive per response that shows
 // a path exists, merged by finding.Collapse into one a rule and host. A
-// missing file is a run that found nothing. It returns the findings of every
-// line it read, with an error for each malformed line, and for a line over
-// maxResultLine, which ends the read.
+// missing file is a run that found nothing. Of a file larger than
+// maxResultsSize it reads the lines in the first maxResultsSize bytes, and
+// leaves out the line the limit cuts, since the step says the run ended short
+// (shortResults). It returns the findings of every line it read, with an
+// error for each malformed line, and for a line over maxResultLine, which
+// ends the read.
 func (Adapter) Findings(_ context.Context, _ job.Job, work string) ([]finding.Finding, error) {
 	f, err := os.Open(filepath.Join(work, resultsFile))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -302,15 +326,15 @@ func (Adapter) Findings(_ context.Context, _ job.Job, work string) ([]finding.Fi
 	if err != nil {
 		return nil, fmt.Errorf("stat the results: %w", err)
 	}
-	if stat.Size() > maxResultsSize {
-		return nil, fmt.Errorf("%s is larger than %d bytes", resultsFile, maxResultsSize)
-	}
 	var (
 		found []finding.Finding
 		errs  []error
 	)
-	lines := bufio.NewScanner(f)
+	lines := bufio.NewScanner(io.LimitReader(f, maxResultsSize))
 	lines.Buffer(nil, maxResultLine)
+	if stat.Size() > maxResultsSize {
+		lines.Split(dropCutLine)
+	}
 	for line := 1; lines.Scan(); line++ {
 		fd, ok, err := parseResult(lines.Bytes())
 		if err != nil {
@@ -325,6 +349,16 @@ func (Adapter) Findings(_ context.Context, _ job.Job, work string) ([]finding.Fi
 		errs = append(errs, fmt.Errorf("read %s: %w", resultsFile, err))
 	}
 	return finding.Collapse(found), errors.Join(errs...)
+}
+
+// dropCutLine splits lines as bufio.ScanLines does, but drops the last line
+// when no line break ends it: the end of what Findings reads of a file larger
+// than maxResultsSize, where the limit cuts that line.
+func dropCutLine(data []byte, atEOF bool) (int, []byte, error) {
+	if atEOF && len(data) > 0 && bytes.IndexByte(data, '\n') < 0 {
+		return len(data), nil, nil
+	}
+	return bufio.ScanLines(data, atEOF)
 }
 
 // parseResult returns the finding of one line of the results, and whether it
