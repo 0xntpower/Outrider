@@ -70,8 +70,9 @@ fingerprint = true
 # logs late, as it logs each one when it ends, past the rate + 1 edge the
 # measured run's busiest second reached (6), and stays under the browser's
 # burst, so a ZAP whose rate limit missed the browser's requests fails. At
-# the test rate of 500 the allowance of 501 would hide them. The job took 6
-# minutes at 5, against 11 at 2.
+# the test rate of 500 the allowance of 501 would hide them. The Attack job's
+# 2,452 requests take at least 8 minutes at 5, and the whole zap contract run,
+# both levels, took 12 min 44 s when last measured (2026-12-07).
 rate = 5
 rate_check = true
 rate_burst = 1.5

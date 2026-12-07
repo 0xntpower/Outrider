@@ -21,10 +21,12 @@ one network the server is on.
 The Tor scan must also show that nothing of it left outside Tor, from the fake
 Tor's record of each SOCKS request and the logs since the scan started (the
 leak audit's test T7): every SOCKS request named the test target by name and
-carried the scan's one nonce as its user, the probe's password and a scanner's
-address were among the passwords, every request the test target served came
-from the fake's address and none carried a session, the direct egress decided
-nothing, and the scan lists the fake's exit.
+carried the scan's one nonce as its user, the probe's password and an address
+on the scan network for each scanner were among the passwords, every request
+the test target served came from the fake's address, by an access line of its
+own, and none carried a session, the direct egress decided nothing, and the
+scan lists the fake's exit. The direct scan must have run on the direct route
+and list no exit.
 
 It runs as a test stack (teststack), which keeps it apart from a live install
 on the same daemon, and keeps its data in a named volume of its own instead of
@@ -73,9 +75,9 @@ _PROBE_PASSWORD = "probe"  # noqa: S105
 # The address type of a SOCKS5 CONNECT that names its host (RFC 1928).
 _BY_NAME = 3
 # A line of the test target's access log on stdout, in nginx's combined
-# format, which leads with the client's address, and the client a line of its
-# error log names when it is about a connection, as a TLS handshake that
-# failed before any request is.
+# format, which leads with the client's address (_access_client checks it is
+# one), and the client a line of its error log names when it is about a
+# connection, as a TLS handshake that failed before any request is.
 _ACCESS_LINE = re.compile(r"(\S+) - \S+ \[")
 _ERROR_CLIENT = re.compile(r", client: ([^,\s]+)")
 # How often the scan is read while it runs, and for how long. The test stack
@@ -360,18 +362,40 @@ def scan_problems(
     return problems
 
 
+def direct_scan_problems(
+    scan: Scan,
+    counts: Mapping[str, int],
+    expected: Sequence[str],
+    submitted: Sequence[teststack.Request],
+) -> list[str]:
+    """How an ended direct scan falls short: what scan_problems finds, a
+    route other than direct, and any Tor exit it lists, since a direct scan
+    that went through Tor would pass every other check. Empty when it
+    passed."""
+    problems = scan_problems(scan, counts, expected, submitted)
+    if scan.route != _DIRECT:
+        problems.append(f"the scan ran on route {scan.route}, not {_DIRECT}")
+    if scan.exits:
+        names = ", ".join(e.nickname or e.fingerprint for e in scan.exits)
+        problems.append(f"the direct scan lists Tor exits: {names}")
+    return problems
+
+
 @dataclass(frozen=True, slots=True)
 class TorEvidence:
     """What the stack recorded of a Tor scan, from just before it started.
     socks are the SOCKS requests the fake Tor printed, target_clients the
-    client address of each line of the test target's log that names one, and
-    direct_decisions the count of decision lines outrider-egress logged.
+    client address of each line of the test target's log that names one,
+    target_served the count of those lines that are access lines, one for each
+    request it served, and direct_decisions the count of decision lines
+    outrider-egress logged.
     fake_address is the fake's address on tor-out, and scanner_network the
     scan network's subnet, where every scanner's address is. requests are the
     test target's request log, emptied as the scan started."""
 
     socks: tuple[faketor.SocksRequest, ...]
     target_clients: tuple[str, ...]
+    target_served: int
     direct_decisions: int
     fake_address: str
     scanner_network: str
@@ -387,18 +411,20 @@ def tor_scan_problems(
     tied to anything but the scan. Each SOCKS request that named an address,
     as one whose name was resolved before Tor would, or a host other than
     the test target. A request without a user, or users other than one, the
-    scan's nonce. No request with the probe's password, or none with a
-    scanner's address as its password, either of which means the Tor
-    egress's credentials no longer give the probe and each scanner circuits
-    of their own. Each address but the fake's the test target served from, or
-    no request served at all, which means its log was not read. A decision of
+    scan's nonce. No request with the probe's password, or fewer distinct
+    addresses on the scan network as passwords than expected names scanners,
+    either of which means the Tor egress's credentials no longer give the
+    probe and each scanner circuits of their own. Each address but the fake's
+    the test target served from, no request served at all, which means its log
+    was not read, or fewer access lines than the requests its request log
+    holds, so error lines alone cannot vouch for every request. A decision of
     the direct egress, which holds no scan and should have seen none of this
     one's traffic. A request to the test target that carried a session. A
     view that does not list the fake's exit. Empty when it passed."""
     problems = scan_problems(scan, counts, expected, teststack.submissions(evidence.requests))
     if scan.route != _TOR:
         problems.append(f"the scan ran on route {scan.route}, not {_TOR}")
-    problems.extend(_socks_problems(evidence.socks, evidence.scanner_network))
+    problems.extend(_socks_problems(evidence.socks, evidence.scanner_network, len(expected)))
     problems.extend(_target_problems(evidence))
     if evidence.direct_decisions:
         problems.append(
@@ -409,10 +435,13 @@ def tor_scan_problems(
     return problems
 
 
-def _socks_problems(socks: Sequence[faketor.SocksRequest], scanner_network: str) -> list[str]:
+def _socks_problems(
+    socks: Sequence[faketor.SocksRequest], scanner_network: str, scanners: int
+) -> list[str]:
     """How socks, a Tor scan's SOCKS requests, stray from CONNECTs by name to
-    the test target with the scan's one user and both kinds of password, as
-    tor_scan_problems lists them."""
+    the test target with the scan's one user, the probe's password and an
+    address on scanner_network for each of the scanners, as tor_scan_problems
+    lists them."""
     if not socks:
         return ["the fake Tor got no SOCKS request"]
     problems = [problem for problem in dict.fromkeys(map(_stray, socks)) if problem]
@@ -424,8 +453,12 @@ def _socks_problems(socks: Sequence[faketor.SocksRequest], scanner_network: str)
     passwords = {request.password for request in socks}
     if _PROBE_PASSWORD not in passwords:
         problems.append(f"the fake Tor never saw the probe's password, {_PROBE_PASSWORD}")
-    if not any(_on_network(password, scanner_network) for password in passwords):
-        problems.append(f"the fake Tor saw no scanner's address on {scanner_network} as a password")
+    addresses = [password for password in passwords if _on_network(password, scanner_network)]
+    if len(addresses) < scanners:
+        problems.append(
+            f"the fake Tor saw {len(addresses)} addresses on {scanner_network} as passwords, "
+            f"fewer than the {scanners} scanners"
+        )
     return problems
 
 
@@ -442,7 +475,8 @@ def _stray(request: faketor.SocksRequest) -> str:
 
 def _target_problems(evidence: TorEvidence) -> list[str]:
     """Each address but the fake's the test target served the Tor scan from,
-    or that it served none, and the requests that carried a session, as
+    that it served none, that its log holds fewer access lines than its
+    request log holds requests, and the requests that carried a session, as
     tor_scan_problems lists them."""
     fake = evidence.fake_address
     if evidence.target_clients:
@@ -453,6 +487,11 @@ def _target_problems(evidence: TorEvidence) -> list[str]:
         ]
     else:
         problems = ["the test target logged no request during the Tor scan"]
+    if evidence.target_served < len(evidence.requests):
+        problems.append(
+            "the test target's log holds fewer access lines than its request log holds "
+            f"requests: {evidence.target_served} against {len(evidence.requests)}"
+        )
     sessions = [request for request in evidence.requests if request.session]
     if sessions:
         first = sessions[0]
@@ -473,11 +512,32 @@ def target_clients(text: str) -> list[str]:
     skipped, and tor_scan_problems fails a log that names no client at all."""
     clients: list[str] = []
     for line in text.splitlines():
-        if access := _ACCESS_LINE.match(line):
-            clients.append(access.group(1))
+        if access := _access_client(line):
+            clients.append(access)
         elif named := _ERROR_CLIENT.search(line):
             clients.append(named.group(1))
     return clients
+
+
+def count_served(text: str) -> int:
+    """How many lines of text, the test target's container log, are lines of
+    its access log, which nginx writes one of for each request it served."""
+    return sum(1 for line in text.splitlines() if _access_client(line))
+
+
+def _access_client(line: str) -> str:
+    """The client a line of the test target's access log leads with, or empty
+    when line is none: a line that does not lead with an IP address is no
+    access line, whatever follows, as the second part of an error line a
+    newline split can look like one."""
+    access = _ACCESS_LINE.match(line)
+    if access is None:
+        return ""
+    try:
+        ipaddress.ip_address(access.group(1))
+    except ValueError:
+        return ""
+    return access.group(1)
 
 
 def count_decisions(text: str) -> int:
@@ -682,8 +742,9 @@ def _judge(
     """How scan, as _wait last read it, falls short, empty when it passed.
     Once it has ended, its findings and the test target's request log are
     read, and each scanner's count shown. since is None for a direct scan,
-    which scan_problems judges. For a Tor scan it is when the scan started,
-    and tor_scan_problems judges it with what the stack logged since."""
+    which direct_scan_problems judges. For a Tor scan it is when the scan
+    started, and tor_scan_problems judges it with what the stack logged
+    since."""
     if not scan.ended:
         return [f"the scan did not end within {_SCAN_LIMIT_S / 60:g} minutes"]
     counts = _read_findings(stack, helper, scan.id)
@@ -702,7 +763,7 @@ def _judge(
     )
     output.detail(f"requests to the test target: {len(requests)}, submissions {len(submitted)}")
     if since is None:
-        return scan_problems(scan, counts, expected, submitted)
+        return direct_scan_problems(scan, counts, expected, submitted)
     evidence = _tor_evidence(stack, since, requests)
     if evidence is None:
         return ["the stack's logs of the Tor scan could not be read"]
@@ -740,9 +801,10 @@ def _tor_evidence(
         texts.append(read.stdout)
     fake, target, egress = texts
     try:
-        socks, clients, decisions = (
+        socks, clients, served, decisions = (
             faketor.read_log(fake),
             target_clients(target),
+            count_served(target),
             count_decisions(egress),
         )
     except ValueError as exc:
@@ -751,6 +813,7 @@ def _tor_evidence(
     return TorEvidence(
         socks=tuple(socks),
         target_clients=tuple(clients),
+        target_served=served,
         direct_decisions=decisions,
         fake_address=teststack.tor_out_address(stack.subnets),
         scanner_network=stack.subnets.scan,
@@ -770,7 +833,8 @@ def _show_evidence(scan: Scan, evidence: TorEvidence) -> None:
     )
     output.detail(
         f"clients in the test target's log: {len(evidence.target_clients)}, "
-        f"from the fake Tor at {evidence.fake_address} {from_fake}"
+        f"from the fake Tor at {evidence.fake_address} {from_fake}, "
+        f"in access lines {evidence.target_served}"
     )
     output.detail(f"decisions of {teststack.EGRESS}: {evidence.direct_decisions}")
     output.detail(
