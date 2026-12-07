@@ -216,7 +216,8 @@ func NewService(store *Store, sites Sites, findings Findings, scanners map[strin
 // Start queues a scan of the site at level, by every scanner, and wakes the
 // worker. An attack scan needs confirmAttack. headers is the session, empty
 // for none: it must pass job.ValidateHeaders, and every start URL of the site
-// must be https, so the session never crosses the wire in clear text. A
+// must be https, so the session never crosses the wire in clear text, and
+// off a logout path, which every scanner leaves out of a session job. A
 // request that fails any of these is an error matching ErrInvalid, and
 // nothing is queued. A site that does not exist is the Sites error, which
 // site.Store gives as site.ErrNotFound.
@@ -230,6 +231,9 @@ func (s *Service) Start(ctx context.Context, siteID int64, level job.Level, conf
 	}
 	if len(headers) > 0 {
 		if err := checkHTTPS(st.URLs); err != nil {
+			return Scan{}, err
+		}
+		if err := checkLogout(st.URLs); err != nil {
 			return Scan{}, err
 		}
 	}
@@ -274,6 +278,25 @@ func checkHTTPS(urls []string) error {
 	}
 	return invalid("A scan with a session runs over HTTPS only, and the site has plain HTTP URLs: " +
 		strings.Join(plain, ", ") + ". Change them to https, or start the scan without a session.")
+}
+
+// checkLogout refuses a session for a site with start URLs that
+// job.LogoutPath matches, naming each. A session job never requests a URL on
+// a logout path, as one may end the session, so ZAP, the crawl and the key
+// check and fuzzing would leave out everything under it and the scan would
+// still read complete.
+func checkLogout(urls []string) error {
+	var out []string
+	for _, u := range urls {
+		if job.LogoutPath.MatchString(u) {
+			out = append(out, u)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return invalid("A scan with a session never requests a logout path, and these start URLs are on one: " +
+		strings.Join(out, ", ") + ". Start the scan without a session, or from URLs off that path.")
 }
 
 // enqueue queues the scan, and holds a session scan's session for the

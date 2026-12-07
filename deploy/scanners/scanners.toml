@@ -57,7 +57,8 @@
 #   releases       As a scanner's.
 #   channel        As a scanner's.
 #   version        The pinned upstream version.
-#   source_tag     The release's tag, which names its source archive.
+#   source_tag     The release's tag, which names its source archive: version,
+#                  or v and version.
 #   source_sha256  The SHA-256 of that archive, which the image build checks
 #                  before it unpacks anything.
 #

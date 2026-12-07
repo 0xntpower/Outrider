@@ -249,6 +249,16 @@ def test_load_reads_a_scanners_tools(tmp_path: Path) -> None:
             r"tool 1 \(katana\): source_sha256 must be 64 lowercase hex digits",
         ),
         (KATANA + KATANA, r"tool 2 repeats the name katana"),
+        # A bump that moves version and not source_tag would build the old
+        # release under the new one's name.
+        (
+            KATANA.replace('source_tag = "v8.8.8"', 'source_tag = "v8.8.7"'),
+            r"tool 1 \(katana\): source_tag 'v8.8.7' must be its version, 8.8.8 or v8.8.8",
+        ),
+        (
+            KATANA.replace('source_tag = "v8.8.8"', 'source_tag = "release-8.8.8"'),
+            r"source_tag 'release-8.8.8' must be its version",
+        ),
     ],
     ids=[
         "missing-field",
@@ -259,6 +269,8 @@ def test_load_reads_a_scanners_tools(tmp_path: Path) -> None:
         "image-field",
         "hash-with-prefix",
         "repeated-name",
+        "tag-off-version",
+        "tag-with-other-prefix",
     ],
 )
 def test_load_rejects_a_tool_without_a_field_or_with_a_bad_name(
@@ -267,6 +279,14 @@ def test_load_rejects_a_tool_without_a_field_or_with_a_bad_name(
     write_manifest(tmp_path, NUCLEI + tools)
     with pytest.raises(ValueError, match=rf"scanner 1 \(nuclei\).*{reason}"):
         scanners.load(tmp_path)
+
+
+def test_load_takes_a_source_tag_without_a_v(tmp_path: Path) -> None:
+    write_manifest(
+        tmp_path, NUCLEI + KATANA.replace('source_tag = "v8.8.8"', 'source_tag = "8.8.8"')
+    )
+    [nuclei] = scanners.load(tmp_path)
+    assert nuclei.tools[0].source_tag == "8.8.8"
 
 
 def test_load_rejects_tools_that_are_not_tables(tmp_path: Path) -> None:

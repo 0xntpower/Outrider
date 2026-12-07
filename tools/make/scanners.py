@@ -118,7 +118,8 @@ def load(root: Path) -> list[ScannerPin]:
         ValueError: it is not TOML, or an entry or one of its tools is not a
             table, lacks a field, holds a field that is not a non-empty string
             or that the format does not define, has a malformed name, or
-            repeats an earlier name. The message names the entry, and the
+            repeats an earlier name, or a tool's source_tag is not its
+            version or v and its version. The message names the entry, and the
             tool, by position and, when it has one, name.
     """
     try:
@@ -197,6 +198,7 @@ def _tools(where: str, tables: object) -> tuple[ToolPin, ...]:
             msg = f"{where}, tool {number} repeats the name {values['name']}"
             raise ValueError(msg)
         _check_hashes(at, values)
+        _check_tag(at, values)
         tools.append(ToolPin(**values))
     return tuple(tools)
 
@@ -251,6 +253,15 @@ def _check_hashes(where: str, values: dict[str, str]) -> None:
         if value is not None and not _SHA256_RE.fullmatch(value):
             msg = f"{where}: {key} must be 64 lowercase hex digits, with no sha256:, not {value!r}"
             raise ValueError(msg)
+
+
+def _check_tag(where: str, values: dict[str, str]) -> None:
+    """A tool's source_tag must name the release its version does, as the
+    version or v and the version, so a bump that moves one moves both."""
+    version, tag = values["version"], values["source_tag"]
+    if tag not in {version, f"v{version}"}:
+        msg = f"{where}: source_tag {tag!r} must be its version, {version} or v{version}"
+        raise ValueError(msg)
 
 
 def _is_table(value: object) -> TypeGuard[dict[str, object]]:
