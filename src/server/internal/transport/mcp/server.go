@@ -52,7 +52,7 @@ const (
 const instructions = "Outrider scans websites for security issues with ZAP, nuclei, testssl.sh and feroxbuster, " +
 	"and keeps each scan's findings. You act for its one owner. Scan only sites the owner may scan. " +
 	"A site is a name and its start URLs, and a scan reaches only the hosts of those URLs.\n\n" +
-	"Levels: safe, the default, crawls the site and runs the checks its scanners do not mark intrusive, and submits no form. " +
+	"Levels: safe, the default, crawls the site and runs the checks its scanners do not mark intrusive, and posts no form. " +
 	"attack also sends attack payloads, submits forms and fuzzes what it finds, which can send mail and create records on the site. " +
 	"An attack scan starts only on the owner's yes.\n\n" +
 	"Routes: direct leaves from the address of the machine Outrider runs on. " +
