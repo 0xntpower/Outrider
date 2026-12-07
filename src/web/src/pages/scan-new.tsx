@@ -1,9 +1,9 @@
 import { useNavigate, useParams } from "@solidjs/router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/solid-query"
 import { createSignal, createUniqueId, Match, onCleanup, Show, Switch } from "solid-js"
-import { levelNames, type SessionHeader, startScan } from "~/api/scans"
+import { levelNames, listSiteScans, routeNames, type SessionHeader, startScan } from "~/api/scans"
 import { getSite, siteKey, siteScansKey } from "~/api/sites"
-import type { Level, Scan, Site } from "~/api/types"
+import type { Level, Route, Scan, Site } from "~/api/types"
 import { Alert, AlertDescription, AlertTitle } from "~/components/primitives/alert"
 import { buttonVariants } from "~/components/primitives/button"
 import { Card, CardContent } from "~/components/primitives/card"
@@ -98,8 +98,8 @@ function parseSession(text: string): { headers: SessionHeader[] } | { error: str
 }
 
 /**
- * The scan's level, the owner's word that the site's owner agreed to an
- * attack scan, and the optional session.
+ * The scan's level and route, the owner's word that the site's owner agreed
+ * to an attack scan, and the optional session.
  *
  * The session is a credential, so it lives only in its text area: never in a
  * signal, the query or mutation cache, the address or storage. The text area
@@ -109,33 +109,57 @@ function parseSession(text: string): { headers: SessionHeader[] } | { error: str
  * scan has started the field is cleared, and so it is when the form goes,
  * since a refused start's mutation stays cached for minutes, and its
  * mutationFn with it, which holds the field.
+ *
+ * A scan through Tor takes no session, since a Tor exit could read it. Through
+ * Tor the field is disabled and keeps its text for a change back to Direct,
+ * and neither the submit nor the mutationFn reads it.
  */
 function ScanForm(props: { site: Site }) {
   const queryClient = useQueryClient()
   const navigate = useNavigate()
   const levelId = createUniqueId()
+  const routeId = createUniqueId()
   const agreedId = createUniqueId()
   const [level, setLevel] = createSignal<Level>("safe")
+  const [route, setRoute] = createSignal<Route>("direct")
   const [agreed, setAgreed] = createSignal(false)
+  // The site's scans, for the line that says a site which sees scans of both
+  // routes can link them.
+  const scans = useQuery(() => ({
+    queryKey: siteScansKey(props.site.id),
+    queryFn: ({ queryKey }) => listSiteScans(queryKey[1]),
+  }))
+  const linkable = () =>
+    (scans.isSuccess || scans.isRefetchError) && scans.data.some((scan) => scan.route !== route())
   // What is wrong with the session before it is sent. It names a header by
-  // its number alone.
+  // its number alone. Through Tor the session is not sent, so nothing is wrong
+  // with it.
   const [sessionError, setSessionError] = createSignal<string>()
   const sessionErrors = () => {
     const error = sessionError()
-    return error === undefined ? [] : [error]
+    return error === undefined || route() === "tor" ? [] : [error]
   }
   let sessionField: HTMLTextAreaElement | undefined
   onCleanup(() => {
     if (sessionField !== undefined) sessionField.value = ""
   })
+  // The session a scan on the chosen route sends, from the field.
+  const sessionFor = (chosen: Route): ReturnType<typeof parseSession> =>
+    chosen === "tor" ? { headers: [] } : parseSession(sessionField?.value ?? "")
   const start = useMutation(() => ({
-    mutationFn: (request: { siteId: number; level: Level; confirmAttack: boolean }) => {
+    mutationFn: (request: {
+      siteId: number
+      level: Level
+      route: Route
+      confirmAttack: boolean
+    }) => {
       // The submit checked these lines a moment ago, so this throws only if
       // the field changed since.
-      const session = parseSession(sessionField?.value ?? "")
+      const session = sessionFor(request.route)
       if ("error" in session) throw new Error(session.error)
       return startScan(request.siteId, {
         level: request.level,
+        route: request.route,
         confirm_attack: request.confirmAttack,
         headers: session.headers,
       })
@@ -149,7 +173,7 @@ function ScanForm(props: { site: Site }) {
 
   const submit = (event: SubmitEvent) => {
     event.preventDefault()
-    const session = parseSession(sessionField?.value ?? "")
+    const session = sessionFor(route())
     if ("error" in session) {
       // A refusal from the server is about the text as it was sent.
       start.reset()
@@ -162,6 +186,7 @@ function ScanForm(props: { site: Site }) {
     start.mutate({
       siteId: props.site.id,
       level: level(),
+      route: route(),
       confirmAttack: level() === "attack" && agreed(),
     })
   }
@@ -182,12 +207,12 @@ function ScanForm(props: { site: Site }) {
               onValueChange={(value) => setLevel(value === "attack" ? "attack" : "safe")}
               class="md:grid-cols-2"
             >
-              <LevelChoice
+              <Choice
                 value="safe"
                 title={levelNames.safe}
                 description="Crawling, passive checks, the nuclei templates not tagged intrusive, the TLS setup, and common paths guessed from a wordlist."
               />
-              <LevelChoice
+              <Choice
                 value="attack"
                 title={levelNames.attack}
                 description="Everything in Safe, plus attack payloads such as injection and XSS, and a larger wordlist that also searches each directory it finds."
@@ -211,15 +236,62 @@ function ScanForm(props: { site: Site }) {
               <FieldLabel for={agreedId}>The site's owner agreed to this attack scan</FieldLabel>
             </Field>
           </Show>
+          <div class="flex flex-col gap-2">
+            <span id={routeId} class="font-medium text-secondary-foreground">
+              Route
+            </span>
+            <RadioGroup
+              aria-labelledby={routeId}
+              value={route()}
+              onValueChange={(value) => setRoute(value === "tor" ? "tor" : "direct")}
+              class="md:grid-cols-2"
+            >
+              <Choice
+                value="direct"
+                title={routeNames.direct}
+                description="From this server's own address."
+              />
+              <Choice
+                value="tor"
+                title={routeNames.tor}
+                description="From Tor exits, so the site never sees this server's address. The site sees a Tor exit and can tell a scanner from a person."
+              />
+            </RadioGroup>
+            <Show when={linkable()}>
+              <p class="text-muted-foreground">
+                {`${route() === "tor" ? "This site has direct scans." : "This site has scans through Tor."} A site that sees both can link them to this one by their pattern.`}
+              </p>
+            </Show>
+            <Show when={scans.isLoadingError}>
+              <LoadError
+                variant="warn"
+                title="Scans of this site could not be loaded"
+                query={scans}
+              />
+            </Show>
+          </div>
+          <Show when={route() === "tor"}>
+            <Alert variant="warn">
+              <AlertDescription class="text-foreground">
+                Through Tor a scan takes hours, and many sites block or challenge Tor, which
+                Outrider will report.
+              </AlertDescription>
+            </Alert>
+          </Show>
           <FormField
             label="Session (optional)"
-            help="Headers from your logged-in browser, such as Cookie, one Name: value per line, with no name twice and no # in a value. A scan with a session runs over HTTPS only, and Outrider forgets the session when the scan ends."
+            help={
+              route() === "tor"
+                ? "A scan through Tor takes no session. A Tor exit could read it, and it names your account."
+                : "Headers from your logged-in browser, such as Cookie, one Name: value per line, with no name twice and no # in a value. A scan with a session runs over HTTPS only, and Outrider forgets the session when the scan ends."
+            }
             errors={sessionErrors()}
           >
             {(control) => (
               <Textarea
                 {...control}
                 ref={sessionField}
+                disabled={route() === "tor"}
                 rows={4}
                 autocomplete="off"
                 autocapitalize="off"
@@ -252,9 +324,9 @@ function ScanForm(props: { site: Site }) {
   )
 }
 
-/** One level as a card in the level's radio group: the radio is named by
- *  the title and described by the description. */
-function LevelChoice(props: { value: Level; title: string; description: string }) {
+/** One choice as a card in a radio group: the radio is named by the title
+ *  and described by the description. */
+function Choice(props: { value: Level | Route; title: string; description: string }) {
   const id = createUniqueId()
   return (
     <FieldLabel for={`${id}-radio`}>

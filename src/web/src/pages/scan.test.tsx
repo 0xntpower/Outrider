@@ -17,10 +17,13 @@ const running = {
   id: 9,
   site_id: 1,
   level: "attack",
+  route: "direct",
   has_session: false,
   urls: example.urls,
   hosts: example.hosts,
   status: "running",
+  blocked_warning: false,
+  blocked_reason: "",
   queued_at: "2026-12-02T09:00:00Z",
   started_at: "2026-12-02T09:00:05Z",
   runs: [
@@ -50,6 +53,8 @@ const running = {
   refusals: [],
   third_party: [],
   coverage_warning: false,
+  certificate_changed: false,
+  exits: [],
 }
 
 const completed = {
