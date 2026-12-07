@@ -23,11 +23,11 @@ only way out to Tor:
 - No service mounts anything but named volumes, except outrider's bind of
   its state directory at /data, from wherever the install keeps it but the
   host's root, and its binds of the host's /etc/localtime and /etc/timezone,
-  each at its own path. No named volume sets driver_opts, and the file
-  declares no secrets or configs, since each can bind a host path past the
-  mounts. So no container reaches a host path such as the Docker socket but
-  through the state directory the install chooses. compose renders a
-  service's tmpfs apart from its mounts.
+  each at its own path. No named volume is external, names a driver but
+  local or sets driver_opts, and the file declares no secrets or configs,
+  since each can bind a host path past the mounts. So no container reaches a
+  host path such as the Docker socket but through the state directory the
+  install chooses. compose renders a service's tmpfs apart from its mounts.
 - No service but outrider sets a time zone, locale or proxy variable or mounts
   the host's time zone, so the scanners' browsers look the same on both
   routes and no tool goes around egress.
@@ -95,6 +95,9 @@ _DATA = "/data"
 _SERVER_BINDS = frozenset({_DATA}) | _SERVER_ONLY_MOUNTS
 # The top-level keys whose entries a host file can back, past every mount.
 _HOST_FILE_KEYS = ("configs", "secrets")
+# The one volume driver the layout takes. compose renders a volume that names
+# none without the key.
+_LOCAL_DRIVER = "local"
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,13 +287,24 @@ def _host_path_problems(
     config: Mapping[str, object], volumes: Mapping[str, Mapping[str, object]]
 ) -> list[str]:
     """The declarations that can bind a host path without a service's mount:
-    a named volume's driver_opts, such as the local driver's bind of a
-    device, and any secret or config, each of which a file can back."""
-    found = [
-        f"volume {name} sets driver_opts, which can bind a host path past the layout"
-        for name, doc in sorted(volumes.items())
-        if doc.get("driver_opts")
-    ]
+    a named volume made outside compose (external), one of a driver but the
+    local one, such as a plugin's, one with driver_opts, such as the local
+    driver's bind of a device, and any secret or config, each of which a file
+    can back."""
+    found: list[str] = []
+    for name, doc in sorted(volumes.items()):
+        if doc.get("external"):
+            found.append(f"volume {name} is external, which can bind a host path past the layout")
+        driver = doc.get("driver", _LOCAL_DRIVER)
+        if driver != _LOCAL_DRIVER:
+            found.append(
+                f"volume {name} has the driver {driver!r}, not {_LOCAL_DRIVER!r}, which can "
+                "bind a host path past the layout"
+            )
+        if doc.get("driver_opts"):
+            found.append(
+                f"volume {name} sets driver_opts, which can bind a host path past the layout"
+            )
     found += [
         f"the file declares {key}, which can bind a host path past the layout"
         for key in _HOST_FILE_KEYS

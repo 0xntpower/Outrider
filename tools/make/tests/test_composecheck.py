@@ -337,6 +337,27 @@ def test_volume_with_driver_opts_is_a_problem() -> None:
     assert naming(composecheck.problems(config), "volume scope", "driver_opts")
 
 
+@pytest.mark.parametrize(
+    ("settings", "words"),
+    [
+        ({"external": True}, ("volume scope", "external")),
+        ({"driver": "local-persist"}, ("volume scope", "local-persist")),
+        ({"driver": ""}, ("volume scope", "driver")),
+    ],
+    ids=["external", "plugin-driver", "empty-driver"],
+)
+def test_volume_made_outside_compose_or_its_local_driver_is_a_problem(
+    settings: Settings, words: tuple[str, ...]
+) -> None:
+    # Either can back a layout volume with a host path, made before compose
+    # sees it or by a plugin, without driver_opts.
+    config = conforming()
+    volumes = config["volumes"]
+    assert isinstance(volumes, dict)
+    volumes["scope"] = {"name": "outrider_scope", **settings}
+    assert naming(composecheck.problems(config), *words)
+
+
 @pytest.mark.parametrize("key", ["secrets", "configs"])
 def test_secrets_or_configs_are_a_problem(key: str) -> None:
     config = conforming()
