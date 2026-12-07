@@ -212,13 +212,27 @@ function FindingsList(props: { view: FindingsView; scan: Scan; source: boolean }
  *  reached, reads as blocked too. */
 const notClean = "this scan was blocked or could not reach the site, so this is not a clean result."
 
+/** The clause an empty list of a scan whose coverage was cut, and that was
+ *  not blocked, ends with: egress refused or could not reach part of the
+ *  site, as when an http:// site went down. */
+const notAllReached = "this scan could not reach all of the site, so this is not a clean result."
+
+/** The clause that keeps an empty list of scan, whose findings are view, from
+ *  reading clean, or undefined when the scan was neither blocked nor cut
+ *  short. A blocked scan keeps the blocked wording when both hold. */
+function caveat(view: FindingsView, scan: Scan): string | undefined {
+  if (scan.blocked_warning) return notClean
+  return view.coverage_warning ? notAllReached : undefined
+}
+
 /** What an empty list says: why the scan has no findings, or why the filter
- *  holds none, and where to look instead. A blocked scan's list never reads
- *  clean, while it runs either, since the server warns as soon as it sees a
- *  block. */
+ *  holds none, and where to look instead. A blocked or cut-short scan's list
+ *  never reads clean, while it runs either, since the server warns as soon as
+ *  it sees a block or a cut. */
 function emptyText(filter: Filter, view: FindingsView, scan: Scan): string {
+  const unclean = caveat(view, scan)
   if (view.findings.length === 0) {
-    if (scan.blocked_warning) return `No findings, but ${notClean}`
+    if (unclean) return `No findings, but ${unclean}`
     return scanEnded(scan.status)
       ? "No findings in this scan."
       : "No findings yet. Each scanner's findings show here when it ends."
@@ -227,8 +241,8 @@ function emptyText(filter: Filter, view: FindingsView, scan: Scan): string {
     if (!view.has_baseline) {
       return "No finding is marked new without an earlier scan to compare with."
     }
-    return scan.blocked_warning
-      ? `No new findings since the earlier scan, but ${notClean}`
+    return unclean
+      ? `No new findings since the earlier scan, but ${unclean}`
       : "No new findings since the earlier scan."
   }
   if (filter === "dismissed") return "No dismissed findings. Open a finding to dismiss it."

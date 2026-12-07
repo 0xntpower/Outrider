@@ -259,6 +259,33 @@ func TestRenderNeverReadsABlockedScanWithoutFindingsClean(t *testing.T) {
 	}
 }
 
+// R22: a scan whose coverage was cut, as an http:// site that went down
+// leaves, may have no findings only because of what it could not reach, so
+// its empty findings carry their own caveat and point at Coverage cut short.
+// A scan both blocked and cut short keeps the blocked caveat, and a refusal
+// of another site's host alone cuts nothing.
+func TestRenderNeverReadsACutShortScanWithoutFindingsClean(t *testing.T) {
+	const (
+		plain   = "<p>No findings.</p>"
+		cut     = "<p>No findings, but this scan could not reach all of the site (see Coverage cut short).</p>"
+		blocked = "<p>No findings, but this scan was blocked or could not reach the site (see Blocked).</p>"
+	)
+	r := sample()
+	r.Findings = nil
+	r.ThirdParty = []report.Refusal{{Host: "fonts.example.net", Port: 443, Reason: "host out of scope"}}
+	if out := render(t, r); !strings.Contains(out, plain) || strings.Contains(out, cut) {
+		t.Errorf("a scan without findings that only another site's host was refused for does not say %s alone:\n%s", plain, out)
+	}
+	r.Refusals = []report.Refusal{{Host: "shop.example", Port: 80, Reason: "unreachable"}}
+	if out := render(t, r); !strings.Contains(out, cut) || strings.Contains(out, plain) {
+		t.Errorf("a cut-short scan without findings does not say %s in place of %s:\n%s", cut, plain, out)
+	}
+	r.BlockedWarning, r.BlockedReason = true, "zap met a challenge or a wall status in 70% of its 1000 answers."
+	if out := render(t, r); !strings.Contains(out, blocked) || strings.Contains(out, cut) {
+		t.Errorf("a scan both blocked and cut short without findings does not say %s alone:\n%s", blocked, out)
+	}
+}
+
 // A scan whose certificate differs from the site's earlier scans' says so
 // ahead of its findings, at the coverage warning's weight, with what to check.
 // One whose certificate did not change says nothing of certificates.
