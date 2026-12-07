@@ -28,15 +28,16 @@ import (
 const capMark = `<div id="px-captcha"></div>`
 
 // probeRedirects are the 302s probeSite answers, by path, each Location
-// written as given: a chain whose second hop leaves the site, and the three
-// IDN forms of site.example a review found the transport dials as
-// xn--site-rwc.example.
+// written as given: a chain whose second hop leaves the site, the three IDN
+// forms of site.example a review found the transport dials as
+// xn--site-rwc.example, and that xn-- form itself.
 var probeRedirects = map[string]string{
 	"/hop/1":        "/hop/2",
 	"/hop/2":        "https://elsewhere.example/y",
 	"/idn/raw":      "https://s\u0130te.example/x",
 	"/idn/escaped":  "https://s%C4%B0te.example/x",
 	"/idn/relative": "//s\u0130te.example/x",
+	"/idn/puny":     "https://xn--site-rwc.example/x",
 }
 
 // probeSite is a TLS site. /a answers the recorded Cloudflare challenge,
@@ -357,12 +358,16 @@ func resolved(t *testing.T, base, location string) string {
 	return target.String()
 }
 
-// R12: a redirect to an IDN form of an in-scope host is judged as the ASCII
-// name the transport dials, xn--site-rwc.example, which the scope does not
-// hold, so no request reaches any host but the site. With that name in the
-// scope, the redirect is followed to it, and to nothing else.
-func TestRunProbesJudgesARedirectAsTheNameItDials(t *testing.T) {
+// R14: a redirect to a host that is not ASCII ends the probe, which judges the
+// redirect, even when the scope holds the host's xn-- form, since egress takes
+// no name it would have to convert. So no request reaches any host but the
+// site. A redirect to the xn-- form itself is followed when the scope admits
+// it, and goes to that name.
+func TestRunProbesFollowsARedirectOnlyToAnASCIIHost(t *testing.T) {
 	f, fake, site := newProbeFixture(t)
+	s := torScope
+	s.Hosts = []string{"site.example", "xn--site-rwc.example"}
+	f.scope(s)
 	paths := []string{"/idn/raw", "/idn/escaped", "/idn/relative"}
 	urls := make([]string, 0, len(paths))
 	want := make([]egress.ProbeResult, 0, len(paths))
@@ -377,12 +382,9 @@ func TestRunProbesJudgesARedirectAsTheNameItDials(t *testing.T) {
 		t.Fatalf("the site saw %v, want the three redirects alone", seen)
 	}
 
-	s := torScope
-	s.Hosts = []string{"site.example", "xn--site-rwc.example"}
-	f.scope(s)
-	raw := "https://site.example/idn/raw"
-	wantResults(t, f.probeRound(7, egress.ProbeEnd, raw),
-		egress.ProbeResult{URL: raw, Status: http.StatusOK, Location: resolved(t, raw, probeRedirects["/idn/raw"])})
+	puny := "https://site.example/idn/puny"
+	wantResults(t, f.probeRound(7, egress.ProbeEnd, puny),
+		egress.ProbeResult{URL: puny, Status: http.StatusOK, Location: "https://xn--site-rwc.example/x"})
 	hop := throughTor(s, socksName, "xn--site-rwc.example", 443)
 	hop.password = "probe"
 	wantSOCKS(t, fake, 5, probeThroughTor("probe"), probeThroughTor("probe"), probeThroughTor("probe"), probeThroughTor("probe"), hop)
