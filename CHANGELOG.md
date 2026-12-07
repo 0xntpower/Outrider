@@ -22,7 +22,7 @@ New in 0.3.0:
 
 Changed in scans with a session:
 
-- A scan with a session now skips logout-like paths, a path segment or query value with logout, logoff, signout or signoff, and refuses to start when a start URL is on one.
+- A scan with a session now skips logout-like paths, a path segment or query value with logout, logoff, signout or signoff, except in the ways the README's list of a session scan's limits names, and refuses to start when a start URL is on one.
 - nuclei leaves more templates out of a scan with a session: those that request a logout path, log in with digest authentication, or send requests without the session. It also drops a key template's result that names no key or may be the session itself. So the first scan with a session after the upgrade, compared with one from 0.2.x, can list those templates' results as fixed.
 
 In the first scan after the upgrade, feroxbuster's findings are marked Unknown rather than new, since the 0.2.x scan it is compared with did not run feroxbuster.

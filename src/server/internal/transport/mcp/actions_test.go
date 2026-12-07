@@ -3,6 +3,7 @@ package mcptransport_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/http"
 	"path/filepath"
@@ -680,6 +681,57 @@ func TestActionCallsLogNoArgumentValue(t *testing.T) {
 		t.Errorf("the calls logged %v, want %v", tools, want)
 	}
 	for _, value := range slices.Concat(actShop.URLs, actShop.Hosts, []string{"Shop", token}) {
+		if strings.Contains(logged, value) {
+			t.Errorf("the log holds %q, an argument or answer of a call:\n%s", value, logged)
+		}
+	}
+}
+
+// brokenSpender is a record of spent confirmations whose database fails.
+type brokenSpender struct{}
+
+func (brokenSpender) Spend(context.Context, string, time.Time, time.Time) (bool, error) {
+	return false, errors.New("spend a confirmation: database is locked")
+}
+
+// A call the API refused logs its outcome as refused, and one that failed in
+// Outrider, as when the record of spent confirmations cannot be written, logs
+// failed at WARN with its error, still with nothing of what it was sent.
+func TestACallThatFailedLogsItsError(t *testing.T) {
+	f := newActFake(t)
+	srv := listen(t, f, brokenSpender{}, nil)
+	session := dial(t, srv)
+	// The fake has no site 9, so the API refuses to read it.
+	viewRefusal(t, callTool(t, session, "scan_start", actAttack(9, "")))
+	token := actAsked(t, callTool(t, session, "scan_start", actAttack(3, "")), actQuestion)
+	viewRefusal(t, callTool(t, session, "scan_start", actAttack(3, token)))
+
+	type line struct {
+		Level   string `json:"level"`
+		Msg     string `json:"msg"`
+		Outcome string `json:"outcome"`
+		Error   string `json:"error"`
+	}
+	var calls []line
+	logged := srv.log.String()
+	for raw := range strings.Lines(logged) {
+		var l line
+		if err := json.Unmarshal([]byte(raw), &l); err != nil {
+			t.Fatalf("the log line %q is not JSON: %v", raw, err)
+		}
+		if l.Msg == "mcp tool call" {
+			calls = append(calls, l)
+		}
+	}
+	want := []line{
+		{Level: "INFO", Msg: "mcp tool call", Outcome: "refused"},
+		{Level: "INFO", Msg: "mcp tool call", Outcome: "ok"},
+		{Level: "WARN", Msg: "mcp tool call", Outcome: "failed", Error: "record the confirmation as used: spend a confirmation: database is locked"},
+	}
+	if !slices.Equal(calls, want) {
+		t.Errorf("the calls logged\n%+v\nwant\n%+v", calls, want)
+	}
+	for _, value := range slices.Concat(actShop.URLs, actShop.Hosts, []string{token}) {
 		if strings.Contains(logged, value) {
 			t.Errorf("the log holds %q, an argument or answer of a call:\n%s", value, logged)
 		}

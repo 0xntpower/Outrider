@@ -491,7 +491,8 @@ def request_problems(
     problems = [
         f"the target was never asked for {path}" for path in expect.paths if path not in asked
     ]
-    # Safe never submits a form. Attack may.
+    # Safe posts no form, and Attack may. FORMS leaves the test target's GET
+    # /search form out on purpose, since ZAP's spider submits GET forms at Safe.
     if level.name == "safe":
         problems.extend(
             f"the Safe job submitted a form: {request.method} {request.uri}"
