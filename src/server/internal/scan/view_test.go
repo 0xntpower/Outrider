@@ -11,6 +11,7 @@ import (
 
 	"outrider/internal/egress"
 	"outrider/internal/finding"
+	"outrider/internal/platform/torcontrol"
 	"outrider/internal/scan"
 	"outrider/internal/scanner/feroxbuster"
 	"outrider/internal/scanner/job"
@@ -28,12 +29,18 @@ type (
 		Port   int    `json:"port"`
 		Reason string `json:"reason"`
 	}
+	exitJSON struct {
+		Fingerprint string `json:"fingerprint"`
+		Nickname    string `json:"nickname"`
+		Address     string `json:"address"`
+	}
 	viewJSON struct {
 		ID              int64         `json:"id"`
 		Status          string        `json:"status"`
 		Refusals        []refusedJSON `json:"refusals"`
 		ThirdParty      []refusedJSON `json:"third_party"`
 		CoverageWarning bool          `json:"coverage_warning"`
+		Exits           []exitJSON    `json:"exits"`
 	}
 	markedJSON struct {
 		ID              int64  `json:"id"`
@@ -57,12 +64,21 @@ type (
 func (a api) view(id int64) viewJSON {
 	a.t.Helper()
 	rec := a.do(http.MethodGet, scanPath(id), "")
-	for _, key := range []string{`"refusals":`, `"third_party":`, `"coverage_warning":`} {
+	for _, key := range []string{`"refusals":`, `"third_party":`, `"coverage_warning":`, `"exits":`} {
 		if !strings.Contains(rec.Body.String(), key) {
 			a.t.Fatalf("scan view %s has no %s", rec.Body.String(), key)
 		}
 	}
 	return decode[viewJSON](a.t, rec, http.StatusOK)
+}
+
+// exitsJSON is exits as the view's JSON lists them.
+func exitsJSON(exits ...torcontrol.Exit) []exitJSON {
+	out := make([]exitJSON, 0, len(exits))
+	for _, e := range exits {
+		out = append(out, exitJSON{Fingerprint: e.Fingerprint, Nickname: e.Nickname, Address: e.Address})
+	}
+	return out
 }
 
 func TestScanViewWarnsWhenEgressRefused(t *testing.T) {
@@ -107,6 +123,29 @@ func TestScanViewWarnsWhenEgressRefused(t *testing.T) {
 		v := a.view(sc.ID)
 		if v.Status != "completed" || !v.CoverageWarning || !reflect.DeepEqual(v.Refusals, want) || !reflect.DeepEqual(v.ThirdParty, wantOther) {
 			t.Fatalf("once ended, the view = %+v, want completed with the warning, refusals %+v and third party %+v", v, want, wantOther)
+		}
+	})
+}
+
+// A Tor scan's refusals are the Tor egress's, while it runs and at its end.
+// What the direct egress logged under the same scan id, which it never should,
+// is not the scan's.
+func TestRefusalsComeFromTheScansLane(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		a := f.api()
+		sc := f.startOn(scan.RouteTor, f.site("Shop", "https://example.com/").ID, job.Safe, false, nil)
+		f.torScope.refuse(egress.Refusal{ScanID: sc.ID, Host: "example.com", Port: 8443, Reason: egress.ReasonPort})
+		f.scope.refuse(egress.Refusal{ScanID: sc.ID, Host: "example.com", Port: 80, Reason: egress.ReasonNoScan})
+		want := []refusedJSON{{Host: "example.com", Port: 8443, Reason: egress.ReasonPort}}
+		if v := a.view(sc.ID); !reflect.DeepEqual(v.Refusals, want) {
+			t.Fatalf("while running, the refusals = %+v, want the Tor egress's %+v", v.Refusals, want)
+		}
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+		if v := a.view(sc.ID); v.Status != "completed" || !reflect.DeepEqual(v.Refusals, want) {
+			t.Fatalf("once ended, the view = %+v, want the Tor egress's refusals %+v stored", v, want)
 		}
 	})
 }
@@ -194,7 +233,7 @@ func ran(t *testing.T, f *fixture, st site.Site, runs map[string]scan.RunState, 
 // names, which have handed back found and still run.
 func running(t *testing.T, f *fixture, st site.Site, runs []string, found ...finding.Finding) scan.Scan {
 	t.Helper()
-	sc, err := f.store.Enqueue(t.Context(), st.ID, job.Safe, false, st.URLs, st.Hosts, runs)
+	sc, err := f.store.Enqueue(t.Context(), st.ID, job.Safe, scan.RouteDirect, false, st.URLs, st.Hosts, runs)
 	if err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}

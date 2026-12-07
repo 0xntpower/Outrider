@@ -1,0 +1,142 @@
+[
+         {
+              "id"           : "service",
+              "ip"           : "site.example/site.example",
+              "port"         : "443",
+              "severity"     : "INFO",
+              "finding"      : "HTTP"
+          }
+,         {
+              "id"           : "cert_signatureAlgorithm <hostCert#1>",
+              "ip"           : "site.example/site.example",
+              "port"         : "443",
+              "severity"     : "OK",
+              "finding"      : "SHA256 with RSA"
+          }
+,         {
+              "id"           : "cert_keySize <hostCert#1>",
+              "ip"           : "site.example/site.example",
+              "port"         : "443",
+              "severity"     : "INFO",
+              "finding"      : "RSA 2048 bits (exponent is 65537)"
+          }
+,         {
+              "id"           : "cert_serialNumber <hostCert#1>",
+              "ip"           : "site.example/site.example",
+              "port"         : "443",
+              "severity"     : "INFO",
+              "finding"      : "50C4B9FBA71EE14CE6239723DCA11626"
+          }
+,         {
+              "id"           : "cert_fingerprintSHA1 <hostCert#1>",
+              "ip"           : "site.example/site.example",
+              "port"         : "443",
+              "severity"     : "INFO",
+              "finding"      : "D14FC8EC37A9A3E2BCD63F90A3D42258973B874B"
+          }
+,         {
+              "id"           : "cert_fingerprintSHA256 <hostCert#1>",
+              "ip"           : "site.example/site.example",
+              "port"         : "443",
+              "severity"     : "INFO",
+              "finding"      : "CCBF76D20974E563EB51D22FF1171A30472E0AE643B17863BEFD53614E7FEFAD"
+          }
+,         {
+              "id"           : "cert_commonName <hostCert#1>",
+              "ip"           : "site.example/site.example",
+              "port"         : "443",
+              "severity"     : "OK",
+              "finding"      : "site.example"
+          }
+,         {
+              "id"           : "cert_chain_of_trust <hostCert#1>",
+              "ip"           : "site.example/site.example",
+              "port"         : "443",
+              "severity"     : "OK",
+              "finding"      : "passed."
+          }
+,         {
+              "id"           : "certs_countServer <hostCert#1>",
+              "ip"           : "site.example/site.example",
+              "port"         : "443",
+              "severity"     : "INFO",
+              "finding"      : "2"
+          }
+,         {
+              "id"           : "intermediate_cert_fingerprintSHA256 <#1> <hostCert#1>",
+              "ip"           : "site.example/site.example",
+              "port"         : "443",
+              "severity"     : "INFO",
+              "finding"      : "9CE5102C2181387D38C209104E684EFFCD54830842FECC7AABCFEEA1FF941D31"
+          }
+,         {
+              "id"           : "cert_signatureAlgorithm <hostCert#2>",
+              "ip"           : "site.example/site.example",
+              "port"         : "443",
+              "severity"     : "OK",
+              "finding"      : "ECDSA with SHA256"
+          }
+,         {
+              "id"           : "cert_keySize <hostCert#2>",
+              "ip"           : "site.example/site.example",
+              "port"         : "443",
+              "severity"     : "INFO",
+              "finding"      : "EC 256 bits (curve P-256)"
+          }
+,         {
+              "id"           : "cert_serialNumber <hostCert#2>",
+              "ip"           : "site.example/site.example",
+              "port"         : "443",
+              "severity"     : "INFO",
+              "finding"      : "66F3E4D7EE6CF094CC47A54D99F78842"
+          }
+,         {
+              "id"           : "cert_fingerprintSHA1 <hostCert#2>",
+              "ip"           : "site.example/site.example",
+              "port"         : "443",
+              "severity"     : "INFO",
+              "finding"      : "D21E5263695CC2B68BD19156E92EAC8DBD5FAC67"
+          }
+,         {
+              "id"           : "cert_fingerprintSHA256 <hostCert#2>",
+              "ip"           : "site.example/site.example",
+              "port"         : "443",
+              "severity"     : "INFO",
+              "finding"      : "BAC57DF66FE6368188D1D4521BCFFAECEE76A03A50FF297A13439F7164DE0A5F"
+          }
+,         {
+              "id"           : "cert_commonName <hostCert#2>",
+              "ip"           : "site.example/site.example",
+              "port"         : "443",
+              "severity"     : "OK",
+              "finding"      : "site.example"
+          }
+,         {
+              "id"           : "cert_chain_of_trust <hostCert#2>",
+              "ip"           : "site.example/site.example",
+              "port"         : "443",
+              "severity"     : "OK",
+              "finding"      : "passed."
+          }
+,         {
+              "id"           : "certs_countServer <hostCert#2>",
+              "ip"           : "site.example/site.example",
+              "port"         : "443",
+              "severity"     : "INFO",
+              "finding"      : "2"
+          }
+,         {
+              "id"           : "intermediate_cert_fingerprintSHA256 <#1> <hostCert#2>",
+              "ip"           : "site.example/site.example",
+              "port"         : "443",
+              "severity"     : "INFO",
+              "finding"      : "A7C11FEA3B39FD342C52CE751ABEF0871EAFB015E9C2C7840362A011EED7EC81"
+          }
+,         {
+              "id"           : "scanTime",
+              "ip"           : "site.example/site.example",
+              "port"         : "443",
+              "severity"     : "INFO",
+              "finding"      : "64"
+          }
+]

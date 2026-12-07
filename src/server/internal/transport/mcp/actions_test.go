@@ -49,10 +49,11 @@ var (
 	actToken = regexp.MustCompile(`"confirm": "([^"]*)"`)
 )
 
-// actScan is a queued scan of st at level, as the fake starts one.
-func actScan(id int64, st *site.Site, level job.Level) scan.Scan {
+// actScan is a queued scan of st at level through route, as the fake starts
+// one.
+func actScan(id int64, st *site.Site, level job.Level, route scan.Route) scan.Scan {
 	return scan.Scan{
-		ID: id, SiteID: st.ID, Level: level, URLs: st.URLs, Hosts: st.Hosts,
+		ID: id, SiteID: st.ID, Level: level, Route: route, URLs: st.URLs, Hosts: st.Hosts,
 		Status: scan.Queued, QueuedAt: actQueuedAt, Runs: []scan.Run{},
 	}
 }
@@ -84,8 +85,10 @@ func newActFake(t *testing.T) *actFake {
 	f := &actFake{
 		fakeAPI: newFakeAPI(t),
 		sites:   map[int64]site.Site{actShop.ID: actShop, actBlog.ID: actBlog},
-		scans:   map[int64][]scan.Scan{actShop.ID: {actScan(5, &actShop, job.Safe), actScan(2, &actShop, job.Safe)}},
-		next:    6,
+		scans: map[int64][]scan.Scan{actShop.ID: {
+			actScan(5, &actShop, job.Safe, scan.RouteDirect), actScan(2, &actShop, job.Safe, scan.RouteDirect),
+		}},
+		next: 6,
 	}
 	f.handle("GET /api/v1/sites/{id}", f.getSite)
 	f.handle("GET /api/v1/sites/{id}/scans", f.listScans)
@@ -123,6 +126,7 @@ func (f *actFake) startScan(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		Level string `json:"level"`
+		Route string `json:"route"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		f.t.Errorf("decode a start: %v", err)
@@ -131,10 +135,15 @@ func (f *actFake) startScan(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		f.t.Errorf("a start's level: %v", err)
 	}
+	// scan_start always names the route, so the fake takes no default.
+	route, err := scan.ParseRoute(body.Route)
+	if err != nil {
+		f.t.Errorf("a start's route: %v", err)
+	}
 	id := f.pathID(r)
 	f.mu.Lock()
 	st := f.sites[id]
-	started := actScan(f.next, &st, level)
+	started := actScan(f.next, &st, level, route)
 	f.next++
 	f.scans[id] = append([]scan.Scan{started}, f.scans[id]...)
 	f.mu.Unlock()
@@ -379,7 +388,7 @@ func TestActionsRefuseArgumentsTheirActionDoesNotTake(t *testing.T) {
 func TestScanStartSafeStartsAtOnce(t *testing.T) {
 	f := newActFake(t)
 	res := callTool(t, connect(t, f), "scan_start", map[string]any{"site": 3})
-	actStarted(t, res, actScan(6, &actShop, job.Safe))
+	actStarted(t, res, actScan(6, &actShop, job.Safe, scan.RouteDirect))
 	want := []apiRequest{{method: http.MethodPost, path: "/api/v1/sites/3/scans", body: `{"level":"safe","route":"direct"}`}}
 	if got := f.requests(); !slices.Equal(got, want) {
 		t.Fatalf("the API saw %+v, want the start alone %+v", got, want)
@@ -412,7 +421,7 @@ func TestScanStartAttackStartsOnItsConfirmation(t *testing.T) {
 	f := newActFake(t)
 	session := connect(t, f)
 	token := actAsked(t, callTool(t, session, "scan_start", actAttack(3, "")), actQuestion)
-	actStarted(t, callTool(t, session, "scan_start", actAttack(3, token)), actScan(6, &actShop, job.Attack))
+	actStarted(t, callTool(t, session, "scan_start", actAttack(3, token)), actScan(6, &actShop, job.Attack, scan.RouteTor))
 	want := []apiRequest{{method: http.MethodPost, path: "/api/v1/sites/3/scans", body: `{"level":"attack","route":"tor","confirm_attack":true}`}}
 	if got := actStarts(f.fakeAPI); !slices.Equal(got, want) {
 		t.Fatalf("the starts sent were %+v, want one %+v", got, want)
@@ -452,7 +461,7 @@ func TestScanStartRefusesAnExpiredConfirmation(t *testing.T) {
 	}
 
 	clock.Store(actQueuedAt.Add(24*time.Hour - time.Second).UnixNano())
-	actStarted(t, callTool(t, session, "scan_start", actAttack(3, token)), actScan(6, &actShop, job.Attack))
+	actStarted(t, callTool(t, session, "scan_start", actAttack(3, token)), actScan(6, &actShop, job.Attack, scan.RouteTor))
 }
 
 func TestScanStartAsksAgainWhenTheSiteChanged(t *testing.T) {
@@ -475,7 +484,7 @@ func TestScanStartConfirmationIsSpentByTheScanItStarts(t *testing.T) {
 	f := newActFake(t)
 	session := connect(t, f)
 	token := actAsked(t, callTool(t, session, "scan_start", actAttack(3, "")), actQuestion)
-	actStarted(t, callTool(t, session, "scan_start", actAttack(3, token)), actScan(6, &actShop, job.Attack))
+	actStarted(t, callTool(t, session, "scan_start", actAttack(3, token)), actScan(6, &actShop, job.Attack, scan.RouteTor))
 	if scans := f.listed(3); len(scans) != 3 || scans[0].ID != 6 || scans[0].Level != job.Attack {
 		t.Fatalf("the site's scans are %+v, want the Attack scan 6 newest", scans)
 	}
@@ -532,7 +541,7 @@ func TestScanStartConfirmationStartsOneScanWhenSentTwiceAtOnce(t *testing.T) {
 		t.Fatal("neither call was asked again")
 	}
 	actAskedAgain(t, results[asked], actQuestion)
-	actStarted(t, results[1-asked], actScan(6, &actShop, job.Attack))
+	actStarted(t, results[1-asked], actScan(6, &actShop, job.Attack, scan.RouteTor))
 }
 
 // Review Focus 3.
@@ -698,7 +707,7 @@ func TestScanStartConfirmationStaysSpentWhenItsScanIsDeleted(t *testing.T) {
 	f := newActFake(t)
 	session := connect(t, f)
 	token := actAsked(t, callTool(t, session, "scan_start", actAttack(3, "")), actQuestion)
-	actStarted(t, callTool(t, session, "scan_start", actAttack(3, token)), actScan(6, &actShop, job.Attack))
+	actStarted(t, callTool(t, session, "scan_start", actAttack(3, token)), actScan(6, &actShop, job.Attack, scan.RouteTor))
 	viewAnswer(t, callTool(t, session, "scan_act", map[string]any{"scan": 6, "action": "delete"}))
 	if scans := f.listed(3); len(scans) != 2 || scans[0].ID != 5 {
 		t.Fatalf("the site's scans are %+v, want 5 and 2 again", scans)
@@ -716,7 +725,7 @@ func TestScanStartConfirmationStaysSpentAcrossARestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "outrider.db")
 	before := dial(t, listen(t, f, spentAt(t, path), nil))
 	token := actAsked(t, callTool(t, before, "scan_start", actAttack(3, "")), actQuestion)
-	actStarted(t, callTool(t, before, "scan_start", actAttack(3, token)), actScan(6, &actShop, job.Attack))
+	actStarted(t, callTool(t, before, "scan_start", actAttack(3, token)), actScan(6, &actShop, job.Attack, scan.RouteTor))
 	viewAnswer(t, callTool(t, before, "scan_act", map[string]any{"scan": 6, "action": "delete"}))
 
 	after := dial(t, listen(t, f, spentAt(t, path), nil))
@@ -788,7 +797,7 @@ func TestSiteChangeWaitsForAnAttackStart(t *testing.T) {
 			t.Fatalf("call %d: %v", i+1, err)
 		}
 	}
-	actStarted(t, results[0], actScan(6, &actShop, job.Attack))
+	actStarted(t, results[0], actScan(6, &actShop, job.Attack, scan.RouteTor))
 	viewAnswer(t, results[1])
 	if n := <-scansAtUpdate; n != 3 {
 		t.Fatalf("the update reached the API while the site had %d scans, want 3: it landed before the attack start was sent", n)
@@ -804,7 +813,7 @@ func TestTheSitesSlotIsFreedAfterAFailure(t *testing.T) {
 		t.Fatalf("an attack start of site 99 says %q, want the API's no such site", got)
 	}
 	token := actAsked(t, actCall(t, session, "scan_start", actAttack(3, "")), actQuestion)
-	actStarted(t, actCall(t, session, "scan_start", actAttack(3, token)), actScan(6, &actShop, job.Attack))
+	actStarted(t, actCall(t, session, "scan_start", actAttack(3, token)), actScan(6, &actShop, job.Attack, scan.RouteTor))
 }
 
 // Review Focus 3, an argument spelled in another case or given twice:
@@ -832,5 +841,5 @@ func TestScanStartRefusesAKeyInAnotherCaseOrGivenTwice(t *testing.T) {
 		t.Fatalf("the starts sent were %+v, want none", got)
 	}
 	// The confirmation was never spent, so the call it was given for starts.
-	actStarted(t, callTool(t, session, "scan_start", actAttack(3, token)), actScan(6, &actShop, job.Attack))
+	actStarted(t, callTool(t, session, "scan_start", actAttack(3, token)), actScan(6, &actShop, job.Attack, scan.RouteTor))
 }

@@ -43,7 +43,7 @@ func scansOf(n int) []scan.Scan {
 	for id := n; id >= 1; id-- {
 		queued := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).Add(time.Duration(id) * time.Hour)
 		scans = append(scans, scan.Scan{
-			ID: int64(id), SiteID: shop.ID, Level: job.Safe, URLs: shop.URLs, Hosts: shop.Hosts,
+			ID: int64(id), SiteID: shop.ID, Level: job.Safe, Route: scan.RouteDirect, URLs: shop.URLs, Hosts: shop.Hosts,
 			Status: scan.Completed, QueuedAt: queued, StartedAt: queued.Add(time.Minute), FinishedAt: queued.Add(time.Hour / 2),
 			Runs: []scan.Run{{Scanner: "zap", State: scan.RunCompleted, Version: "2.16.1"}},
 		})

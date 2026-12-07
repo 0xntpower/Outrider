@@ -3,7 +3,8 @@
 // file the server writes for the current scan, the policy that admits a
 // destination, and the log of the destinations egress refused, one file per
 // scan, which the server reads. Proxy, the forward proxy itself, is what
-// outrider-egress runs.
+// outrider-egress runs, with the probes of a scan's start URLs that the server
+// asks for through ProbeFile, and ClassifyBlock judges their answers.
 //
 // The types other than Proxy are plain values with no synchronization. File
 // functions take no context, since the os package cannot cancel them.
@@ -34,6 +35,8 @@ const (
 	ReasonPrivate     = "not a public address"
 	ReasonResolve     = "cannot resolve"
 	ReasonUnreachable = "unreachable"
+	ReasonNoIsolation = "tor scope without an isolation nonce"
+	ReasonTorScope    = "tor scope in the direct egress"
 )
 
 // OOBDomains are the out-of-band interaction servers nuclei uses: the
@@ -77,6 +80,9 @@ type Scope struct {
 	// unreachable: nothing serving another admitted port cuts the site's
 	// coverage.
 	Targets []string `json:"targets"`
+	// Isolation is a Tor scope's random nonce, which the Tor egress sends as
+	// the SOCKS user name. A direct scope leaves it empty.
+	Isolation string `json:"isolation,omitempty"`
 }
 
 // Admits reports whether egress may connect to host on port for this scope,

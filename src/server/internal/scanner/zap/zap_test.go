@@ -14,6 +14,7 @@ import (
 
 	"outrider/internal/finding"
 	"outrider/internal/scanner/job"
+	"outrider/internal/scanner/runner"
 	"outrider/internal/scanner/zap"
 )
 
@@ -692,6 +693,117 @@ func TestShortReadsRecordedActiveScans(t *testing.T) {
 				t.Fatalf("Short = %v, want the run whole", err)
 			case tc.want != "" && (err == nil || err.Error() != tc.want):
 				t.Fatalf("Short = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// The runner reaches Observe through runner.Observer alone, so a signature
+// that drifted from it would go unseen.
+var _ runner.Observer = zap.Adapter{}
+
+// workWithAnswers returns a work directory whose answers.json, what the
+// plan's statistics script writes, is answers.
+func workWithAnswers(t *testing.T, answers string) string {
+	t.Helper()
+	work := t.TempDir()
+	if err := os.WriteFile(filepath.Join(work, "answers.json"), []byte(answers), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return work
+}
+
+func answersFixture(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func observe(t *testing.T, j job.Job, work string) job.Answers {
+	t.Helper()
+	seen, err := zap.New().Observe(t.Context(), j, work)
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	if seen.Answers == nil || seen.Certificates != nil {
+		t.Fatalf("Observe = %+v, want answers alone", seen)
+	}
+	return *seen.Answers
+}
+
+// The fixture is what the plan's statistics script wrote at the end of an
+// Attack plan, of the spider, the passive scan's wait, a 3-minute active
+// scan, the report and the script, which the pinned ZAP 2.17.1 image ran
+// straight at the test target, with no egress and no session. The test
+// target logged 1,388 requests, and ZAP counted the 62 answers its passive
+// scanner read from ZAP's history, on https and on http: the spider's, and
+// the few of the active scan's that ZAP keeps there, since a plan run from
+// the command line keeps the rest out of it. 12 were 403s, the test target's
+// refusal of /static/, a directory with no index, and none a 429.
+func TestObserveCountsZAPAnswers(t *testing.T) {
+	got := observe(t, testJob(job.Attack, 40*time.Minute, "https://testtarget/"), workWithAnswers(t, answersFixture(t, "testtarget_attack_answers.json")))
+	if want := (job.Answers{Total: 62, Blocked: 12}); got != want {
+		t.Errorf("Observe = %+v, want %+v", got, want)
+	}
+}
+
+// ZAP counts every site it reached, a third-party host a page's script came
+// from among them, which a Client Spider's browser asks for. Only the job's
+// own hosts count, whatever the scheme and port, and the case and trailing
+// dot of either spelling. A 429 or a 503 is blocked as a 403 is, and a 502,
+// egress's own answer when it cannot reach the site, is no wall.
+func TestObserveCountsOnlyTheJobsHosts(t *testing.T) {
+	answers := `{
+		"https://shop.example": {"stats.code.200": 5, "stats.code.403": 2, "stats.code.429": 1},
+		"http://shop.example": {"stats.code.301": 3},
+		"https://shop.example:8443": {"stats.code.404": 4, "stats.code.503": 6, "stats.code.502": 7},
+		"https://Other.Example.": {"stats.code.200": 2},
+		"https://cdn.third-party.example": {"stats.code.403": 40}
+	}`
+	j := testJob(job.Safe, 20*time.Minute, "https://Shop.Example./", "https://other.example/app")
+	if got, want := observe(t, j, workWithAnswers(t, answers)), (job.Answers{Total: 30, Blocked: 9}); got != want {
+		t.Errorf("Observe = %+v, want %+v, the job's two hosts alone", got, want)
+	}
+}
+
+// A site that answers every path, its start URL included, with one
+// challenge page leaves feroxbuster nothing to count, since its wildcard
+// filter learns the page as the site's answer to a missing path (the
+// feroxbuster adapter's TestObserveOfASiteThatChallengesEveryPath). ZAP
+// filters no answer, so its counts show the block. The fixture is what the
+// statistics script wrote at the end of a Safe plan the pinned ZAP image ran
+// at a throwaway site that answered every request with a 403 and the body of
+// Cloudflare's managed challenge.
+func TestObserveCountsEveryChallengeOfASiteThatChallengesEveryPath(t *testing.T) {
+	got := observe(t, testJob(job.Safe, 20*time.Minute, "http://site:8080/"), workWithAnswers(t, answersFixture(t, "site_challenge_every_path_answers.json")))
+	if want := (job.Answers{Total: 5, Blocked: 5}); got != want {
+		t.Errorf("Observe = %+v, want %+v", got, want)
+	}
+}
+
+// A plan the runner stopped, or one that ended before its statistics script
+// ran, leaves no answers.json, and a broken one says nothing either. Neither
+// reads as a run that got no answer: each is an error, and the status then
+// carries no answers.
+func TestObserveWithoutStatisticsIsAnError(t *testing.T) {
+	j := testJob(job.Safe, 20*time.Minute, "https://site.example/")
+	if seen, err := zap.New().Observe(t.Context(), j, t.TempDir()); err == nil {
+		t.Errorf("Observe = %+v, nil for a run that wrote no statistics", seen)
+	}
+	for name, answers := range map[string]string{
+		"empty":               "",
+		"not JSON":            "{\"https://site.example\": {\"stats.code.200\": 3",
+		"a count not a whole": `{"https://site.example": {"stats.code.200": "3"}}`,
+		"a site with no host": `{"site.example": {"stats.code.200": 3}}`,
+		"a key not a status":  `{"https://site.example": {"stats.code.OK": 3}}`,
+		"another statistic":   `{"https://site.example": {"stats.responseTime.16": 3}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if seen, err := zap.New().Observe(t.Context(), j, workWithAnswers(t, answers)); err == nil {
+				t.Errorf("Observe = %+v, nil", seen)
 			}
 		})
 	}

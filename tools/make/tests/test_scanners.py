@@ -295,3 +295,81 @@ def test_load_rejects_tools_that_are_not_tables(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match=r"scanner 1 \(nuclei\): tool must be an array of tables"):
         scanners.load(tmp_path)
+
+
+TOR = f"""
+[tor]
+releases = "deb:http://deb.torproject.org/torproject.org"
+channel = "stable"
+version = "0.9.9.9"
+package = "0.9.9.9-1~d99.forky+1"
+keyring_sha256 = "{SHA_E}"
+"""
+
+
+def test_load_tor_reads_every_field(tmp_path: Path) -> None:
+    write_manifest(tmp_path, HEADER + NUCLEI + TOR)
+    assert scanners.load_tor(tmp_path) == scanners.TorPin(
+        releases="deb:http://deb.torproject.org/torproject.org",
+        channel="stable",
+        version="0.9.9.9",
+        package="0.9.9.9-1~d99.forky+1",
+        keyring_sha256=SHA_E,
+    )
+
+
+@pytest.mark.parametrize("field", ["releases", "channel", "version", "package", "keyring_sha256"])
+def test_load_tor_rejects_a_missing_or_empty_field(tmp_path: Path, field: str) -> None:
+    lines = TOR.splitlines(keepends=True)
+    [line] = [line for line in lines if line.startswith(f"{field} = ")]
+    write_manifest(tmp_path, "".join(lines).replace(line, ""))
+    with pytest.raises(ValueError, match=rf"\[tor\] has no {field}"):
+        scanners.load_tor(tmp_path)
+
+    write_manifest(tmp_path, "".join(lines).replace(line, f'{field} = ""\n'))
+    with pytest.raises(ValueError, match=rf"\[tor\]: {field} must be a non-empty string"):
+        scanners.load_tor(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        (NUCLEI, r"has no \[tor\] table"),
+        # A key before the first table header is a top-level one.
+        ('tor = "0.9.9.9"\n' + NUCLEI, r"tor must be a table, written \[tor\]"),
+        (
+            TOR.replace('channel = "stable"', 'channel = "stable"\nimage = "debian:forky"'),
+            r"\[tor\] has fields the format does not define: image",
+        ),
+        (
+            TOR.replace(f'"{SHA_E}"', f'"sha256:{SHA_E}"'),
+            r"\[tor\]: keyring_sha256 must be 64 lowercase hex digits",
+        ),
+    ],
+    ids=["no-table", "not-a-table", "unknown-field", "hash-with-prefix"],
+)
+def test_load_tor_rejects_a_malformed_table(tmp_path: Path, text: str, reason: str) -> None:
+    write_manifest(tmp_path, text)
+    with pytest.raises(ValueError, match=reason):
+        scanners.load_tor(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "package",
+    ["0.9.9.8-1~d99.forky+1", "0.9.9.9", "0.9.9.90-1", "1:0.9.9.9-1"],
+    ids=["another-version", "no-revision", "longer-version", "epoch"],
+)
+def test_tor_package_must_carry_its_version(tmp_path: Path, package: str) -> None:
+    write_manifest(tmp_path, TOR.replace('"0.9.9.9-1~d99.forky+1"', f'"{package}"'))
+    with pytest.raises(ValueError, match=r"\[tor\]: package .* must start with 0\.9\.9\.9-"):
+        scanners.load_tor(tmp_path)
+
+
+def test_load_lists_no_tor(tmp_path: Path) -> None:
+    # Tor is pinned beside the scanners and is none of them: nothing that
+    # walks the scanner list (contract tests, smoke, the pins rule for
+    # deploy/scanners/<name>/Dockerfile) may meet it.
+    write_manifest(tmp_path, HEADER + NUCLEI + TESTSSL)
+    without = scanners.load(tmp_path)
+    write_manifest(tmp_path, HEADER + NUCLEI + TESTSSL + TOR)
+    assert scanners.load(tmp_path) == without

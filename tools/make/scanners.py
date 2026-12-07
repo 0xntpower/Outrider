@@ -1,11 +1,12 @@
 """deploy/scanners/scanners.toml: the upstream scanners Outrider bundles,
-each pinned by an image's digest or a release file's SHA-256, and the tools
+each pinned by an image's digest or a release file's SHA-256, the tools
 baked into a scanner's image, each built from its release's source archive,
-pinned by its SHA-256.
+pinned by its SHA-256, and in its [tor] table the Tor client of the
+outrider-tor image, which is no scanner.
 
 The file's header defines each field. `make.py pins` holds every scanner's
-Dockerfile to its entry, and `make.py scanners test` runs the contract tests
-of the scanners listed here.
+Dockerfile to its entry, and deploy/tor/Dockerfile to [tor], and
+`make.py scanners test` runs the contract tests of the scanners listed here.
 
 Imported on the host through cli.py, so it stays on the standard library and
 Python 3.11.
@@ -89,12 +90,35 @@ class ScannerPin:
         return f"{self.image}@{self.digest}" if self.image else ""
 
 
+@dataclass(frozen=True, slots=True)
+class TorPin:
+    """The [tor] table: Tor's Debian package from the Tor Project's
+    repository, and the SHA-256 of the key apt checks that repository with.
+    package always starts with version and a hyphen."""
+
+    releases: str
+    channel: str
+    version: str
+    package: str
+    keyring_sha256: str
+
+    def args(self) -> tuple[tuple[str, str, str], ...]:
+        """The ARGs deploy/tor/Dockerfile takes the pin as, each with the
+        field that pins it and its value."""
+        return (
+            ("TOR_PACKAGE", "package", self.package),
+            ("TOR_KEYRING_SHA256", "keyring_sha256", self.keyring_sha256),
+        )
+
+
 # An entry's string fields. Its tools come from its tool key, an array of
 # tables.
 _FIELDS = tuple(field.name for field in fields(ScannerPin) if field.name != "tools")
 _TOOLS_KEY = "tool"
 _REQUIRED = frozenset({"name", "releases", "channel", "version"})
 _TOOL_FIELDS = tuple(field.name for field in fields(ToolPin))
+_TOR_KEY = "tor"
+_TOR_FIELDS = tuple(field.name for field in fields(TorPin))
 # The two forms of the upstream build an entry pins, each a pair of fields.
 _IMAGE_FORM = ("image", "digest")
 _RELEASE_FILE_FORM = ("release_file", "release_file_sha256")
@@ -106,6 +130,7 @@ _SHA256_FIELDS = (
     "wordlist_safe_sha256",
     "wordlist_attack_sha256",
     "source_sha256",
+    "keyring_sha256",
 )
 
 
@@ -122,12 +147,7 @@ def load(root: Path) -> list[ScannerPin]:
             version or v and its version. The message names the entry, and the
             tool, by position and, when it has one, name.
     """
-    try:
-        doc: dict[str, object] = tomllib.loads((root / MANIFEST).read_text(encoding="utf-8"))
-    except tomllib.TOMLDecodeError as exc:
-        msg = f"{MANIFEST} is not valid TOML: {exc}"
-        raise ValueError(msg) from exc
-    entries = doc.get("scanner", [])
+    entries = _read(root).get("scanner", [])
     if not _is_list(entries):
         msg = f"{MANIFEST}: scanner must be an array of tables, written [[scanner]]"
         raise ValueError(msg)
@@ -141,6 +161,52 @@ def load(root: Path) -> list[ScannerPin]:
         seen.add(pin.name)
         pins.append(pin)
     return pins
+
+
+def load_tor(root: Path) -> TorPin:
+    """The [tor] table of root's scanners.toml.
+
+    Raises:
+        OSError: the file cannot be read.
+        ValueError: it is not TOML, has no [tor] table, or the table lacks a
+            field, holds a field that is not a non-empty string or that the
+            format does not define, a keyring_sha256 that is not 64 lowercase
+            hex digits, or a package that does not start with version and a
+            hyphen. The message names the field.
+    """
+    table = _read(root).get(_TOR_KEY)
+    if table is None:
+        msg = f"{MANIFEST} has no [{_TOR_KEY}] table"
+        raise ValueError(msg)
+    if not _is_table(table):
+        msg = f"{MANIFEST}: {_TOR_KEY} must be a table, written [{_TOR_KEY}]"
+        raise ValueError(msg)
+    where = f"{MANIFEST}: [{_TOR_KEY}]"
+    unknown = sorted(set(table) - set(_TOR_FIELDS))
+    if unknown:
+        msg = f"{where} has fields the format does not define: {', '.join(unknown)}"
+        raise ValueError(msg)
+    values = _strings(where, table, _TOR_FIELDS, frozenset(_TOR_FIELDS))
+    _check_hashes(where, values)
+    # A Debian version is the upstream version, a hyphen and the packaging
+    # revision, so this holds version to the tor the image installs.
+    if not values["package"].startswith(f"{values['version']}-"):
+        msg = (
+            f"{where}: package {values['package']!r} must start with {values['version']}-, "
+            "the version and a hyphen"
+        )
+        raise ValueError(msg)
+    return TorPin(**values)
+
+
+def _read(root: Path) -> dict[str, object]:
+    """root's scanners.toml, decoded. Raises OSError when it cannot be read
+    and ValueError when it is not TOML."""
+    try:
+        return tomllib.loads((root / MANIFEST).read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        msg = f"{MANIFEST} is not valid TOML: {exc}"
+        raise ValueError(msg) from exc
 
 
 def _pin(number: int, entry: object) -> ScannerPin:

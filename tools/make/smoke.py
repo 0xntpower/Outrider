@@ -312,8 +312,9 @@ def api_argv(project: str, helper: str, path: str, body: str | None = None) -> l
 
 
 def run_smoke(root: Path, version: str, timeout_s: float) -> bool:
-    """Build the test target, bring compose.yaml's set up from the local
-    images tagged version, wait up to timeout_s for every service to be
+    """Build the test target and the fake Tor, which the test stack runs in
+    place of Tor, bring compose.yaml's set up from the local images tagged
+    version, wait up to timeout_s for every service to be
     healthy, check that /healthz reports version, then run a Safe scan of the
     test target to its end and check it. Reports whether all of it passed.
     Whatever happens, the stack is taken down with its volumes before this
@@ -327,7 +328,7 @@ def run_smoke(root: Path, version: str, timeout_s: float) -> bool:
     except (OSError, ValueError) as exc:
         output.error(f"cannot read {scanners.MANIFEST}", str(exc))
         return False
-    if not teststack.build_testtarget(root):
+    if not teststack.build_testtarget(root) or not teststack.build_faketor(root):
         return False
     return teststack.run_stack(
         root,

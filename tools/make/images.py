@@ -50,6 +50,7 @@ class Stamp:
 IMAGES: tuple[ImageSpec, ...] = (
     ImageSpec("outrider", "deploy/outrider/Dockerfile", "ghcr.io/0xntpower/outrider"),
     ImageSpec("outrider-egress", "deploy/egress/Dockerfile", "ghcr.io/0xntpower/outrider-egress"),
+    ImageSpec("outrider-tor", "deploy/tor/Dockerfile", "ghcr.io/0xntpower/outrider-tor"),
     ImageSpec(
         "outrider-nuclei",
         "deploy/scanners/nuclei/Dockerfile",
