@@ -120,9 +120,10 @@ func param(t *testing.T, j planJob, name string) int {
 }
 
 // wantEnv checks what every plan holds: one context over the job's URLs, a
-// plan that stops on its first error, the report job last, run even when the
-// plan stops early, writing traditional-json into work, and the spider
-// running as many threads as the job's concurrency.
+// plan that stops on its first error, the report job just before the
+// statistics' two (TestPlanWritesStatisticsLast), run even when the plan
+// stops early, writing traditional-json into work, and the spider running as
+// many threads as the job's concurrency.
 func wantEnv(t *testing.T, p plan, urls []string, work string) {
 	t.Helper()
 	if len(p.Env.Contexts) != 1 || !slices.Equal(p.Env.Contexts[0].URLs, urls) {
@@ -132,9 +133,12 @@ func wantEnv(t *testing.T, p plan, urls []string, work string) {
 	if !params.FailOnError || params.FailOnWarning || params.ContinueOnFailure {
 		t.Errorf("parameters = %+v, want the plan to stop on an error and go on past a warning", params)
 	}
-	report := p.Jobs[len(p.Jobs)-1]
+	if len(p.Jobs) < 3 {
+		t.Fatalf("jobs %q, want the report and the statistics' two last", jobTypes(p))
+	}
+	report := p.Jobs[len(p.Jobs)-3]
 	if report.Type != "report" || !report.AlwaysRun {
-		t.Fatalf("the last job is %+v, want a report job that always runs", report)
+		t.Fatalf("the job before the statistics' two is %+v, want a report job that always runs", report)
 	}
 	for name, want := range map[string]string{"template": "traditional-json", "reportDir": work, "reportFile": "report.json"} {
 		if got := report.Parameters[name]; got != want {
@@ -151,7 +155,7 @@ func TestPlanSafe(t *testing.T) {
 	work := "/job/work"
 	p := buildPlan(t, testJob(job.Safe, 20*time.Minute, urls...), work)
 	wantEnv(t, p, urls, work)
-	if got, want := jobTypes(p), []string{"spider", "passiveScan-wait", "script", "script", "report"}; !slices.Equal(got, want) {
+	if got, want := jobTypes(p), []string{"spider", "passiveScan-wait", "script", "script", "script", "script", "report", "script", "script"}; !slices.Equal(got, want) {
 		t.Fatalf("jobs = %q, want %q: no replacer without a session, no Client Spider or active scan at Safe", got, want)
 	}
 	// Without a session nothing on stdout is secret, so ZAP reports each
@@ -174,7 +178,7 @@ func TestPlanAttackAddsActiveScan(t *testing.T) {
 	work := "/job/work"
 	p := buildPlan(t, testJob(job.Attack, 40*time.Minute, urls...), work)
 	wantEnv(t, p, urls, work)
-	if got, want := jobTypes(p), []string{"spider", "spiderClient", "passiveScan-wait", "script", "script", "activeScan", "report"}; !slices.Equal(got, want) {
+	if got, want := jobTypes(p), []string{"spider", "spiderClient", "passiveScan-wait", "script", "script", "script", "script", "activeScan", "report", "script", "script"}; !slices.Equal(got, want) {
 		t.Fatalf("jobs = %q, want %q", got, want)
 	}
 	active := jobOf(t, p, "activeScan")
@@ -233,7 +237,7 @@ func TestPlanSafeLeavesTheClientSpiderOut(t *testing.T) {
 	j := testJob(job.Safe, 40*time.Minute, "https://site.example/")
 	j.Headers = job.Headers{{Name: "Cookie", Value: "session=s3cr3t"}}
 	p := buildPlan(t, j, "/job/work")
-	if got, want := jobTypes(p), []string{"replacer", "spider", "passiveScan-wait", "script", "script", "report"}; !slices.Equal(got, want) {
+	if got, want := jobTypes(p), []string{"replacer", "spider", "passiveScan-wait", "script", "script", "script", "script", "report", "script", "script"}; !slices.Equal(got, want) {
 		t.Fatalf("jobs = %q, want %q, no Client Spider at Safe", got, want)
 	}
 }
@@ -245,7 +249,7 @@ func TestPlanAttackRunsTheClientSpider(t *testing.T) {
 	j := testJob(job.Attack, 40*time.Minute, "https://site.example/")
 	j.Headers = job.Headers{{Name: "Cookie", Value: "session=s3cr3t"}}
 	p := buildPlan(t, j, "/job/work")
-	if got, want := jobTypes(p), []string{"replacer", "spider", "spiderClient", "passiveScan-wait", "script", "script", "activeScan", "report"}; !slices.Equal(got, want) {
+	if got, want := jobTypes(p), []string{"replacer", "spider", "spiderClient", "passiveScan-wait", "script", "script", "script", "script", "activeScan", "report", "script", "script"}; !slices.Equal(got, want) {
 		t.Fatalf("jobs = %q, want %q", got, want)
 	}
 	wantClientSpider(t, p, 4, "https://site.example/")
@@ -261,7 +265,7 @@ func TestPlanAttackRunsTheClientSpider(t *testing.T) {
 func TestPlanRunsTheClientSpiderFromEachStartURL(t *testing.T) {
 	p := buildPlan(t, testJob(job.Attack, 122*time.Minute,
 		"https://site.example", "https://site.example:443/app/", "https://shop.example:8443/x"), "/job/work")
-	want := []string{"spider", "spiderClient", "spiderClient", "spiderClient", "passiveScan-wait", "script", "script", "activeScan", "report"}
+	want := []string{"spider", "spiderClient", "spiderClient", "spiderClient", "passiveScan-wait", "script", "script", "script", "script", "activeScan", "report", "script", "script"}
 	if got := jobTypes(p); !slices.Equal(got, want) {
 		t.Fatalf("jobs = %q, want %q", got, want)
 	}
@@ -530,7 +534,7 @@ func TestPlanReplacerOnlyForHTTPS(t *testing.T) {
 		{Name: "Authorization", Value: "Bearer t0ken"},
 	}
 	p := buildPlan(t, j, "/job/work")
-	want := []string{"replacer", "spider", "spiderClient", "spiderClient", "passiveScan-wait", "script", "script", "activeScan", "report"}
+	want := []string{"replacer", "spider", "spiderClient", "spiderClient", "passiveScan-wait", "script", "script", "script", "script", "activeScan", "report", "script", "script"}
 	if got := jobTypes(p); !slices.Equal(got, want) {
 		t.Fatalf("jobs = %q, want %q, the replacer first and a Client Spider job from each start URL", got, want)
 	}
@@ -662,6 +666,76 @@ func TestPlanWritesWhatThePassiveScanLeft(t *testing.T) {
 			if !strings.Contains(inline, part) {
 				t.Errorf("%v: the script %q does not hold %q", level, inline, part)
 			}
+		}
+	}
+}
+
+// wantAnswersScript fails t unless add adds a standalone Graal.js script that
+// writes ZAP's stats.code.<status> statistics into work as answers.json, and
+// run runs it by its name, both run even when the plan stops early as always
+// says.
+func wantAnswersScript(t *testing.T, level job.Level, add, run planJob, always bool) {
+	t.Helper()
+	if add.Type != "script" || run.Type != "script" || add.AlwaysRun != always || run.AlwaysRun != always {
+		t.Errorf("%v: jobs %+v and %+v, want two script jobs, always run %v", level, add, run, always)
+	}
+	if add.Parameters["action"] != "add" || add.Parameters["type"] != "standalone" || add.Parameters["engine"] != "ECMAScript : Graal.js" ||
+		run.Parameters["action"] != "run" || run.Parameters["type"] != "standalone" || add.Parameters["name"] != run.Parameters["name"] {
+		t.Fatalf("%v: script jobs %v and %v, want a standalone Graal.js script added, then run by its name", level, add.Parameters, run.Parameters)
+	}
+	inline, _ := add.Parameters["inline"].(string)
+	for _, part := range []string{
+		`getExtension('ExtensionStats').getInMemoryStats()`,
+		`getAllSiteStats('stats.code.')`,
+		`Path').of("/job/work/answers.json")`,
+	} {
+		if !strings.Contains(inline, part) {
+			t.Errorf("%v: the script %q does not hold %q", level, inline, part)
+		}
+	}
+}
+
+// Last, after the report, a standalone script writes ZAP's count of each
+// site's answers by status, its in-memory stats.code.<status> statistics,
+// into work, where Observe reads them. Both its jobs always run, as the
+// report does, so a plan that stopped early still says what answers it got.
+func TestPlanWritesStatisticsLast(t *testing.T) {
+	for _, level := range []job.Level{job.Safe, job.Attack} {
+		p := buildPlan(t, testJob(level, time.Hour, "https://site.example/"), "/job/work")
+		types := jobTypes(p)
+		n := len(types)
+		if n < 3 || types[n-3] != "report" {
+			t.Fatalf("%v: jobs %q, want the report, then two script jobs last", level, types)
+		}
+		wantAnswersScript(t, level, p.Jobs[n-2], p.Jobs[n-1], true)
+	}
+}
+
+// The same statistics are written first right after the passive scan's
+// script, once the crawls and their passive scan are done, so a run the
+// runner stops in its active scan, which never reaches the plan's end, still
+// leaves the crawls' answers. The last write replaces the file. Each script
+// the plan adds has a name of its own, since all are added to one ZAP.
+func TestPlanWritesTheCrawlsStatisticsFirst(t *testing.T) {
+	for _, level := range []job.Level{job.Safe, job.Attack} {
+		p := buildPlan(t, testJob(level, time.Hour, "https://site.example/"), "/job/work")
+		types := jobTypes(p)
+		at := slices.Index(types, "passiveScan-wait")
+		if at < 0 || len(types) < at+5 {
+			t.Fatalf("%v: jobs %q, want four script jobs right after the passive scan's wait", level, types)
+		}
+		wantAnswersScript(t, level, p.Jobs[at+3], p.Jobs[at+4], false)
+		names := map[any]bool{}
+		for _, j := range p.Jobs {
+			if j.Type == "script" && j.Parameters["action"] == "add" {
+				if names[j.Parameters["name"]] {
+					t.Errorf("%v: two scripts are named %v", level, j.Parameters["name"])
+				}
+				names[j.Parameters["name"]] = true
+			}
+		}
+		if len(names) != 3 {
+			t.Errorf("%v: the plan adds the scripts %v, want three", level, names)
 		}
 	}
 }

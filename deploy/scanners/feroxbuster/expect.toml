@@ -28,6 +28,12 @@
 # in the start URL's directory and again in each directory it finds there:
 # 175,621 requests to the test target, which took 6 minutes at the test rate
 # and would take over two hours at the 20 a second a real site gets.
+#
+# Each job's final status must carry feroxbuster's count of its answers,
+# above zero, from which a Tor scan's share of blocked answers is judged.
+
+[observed]
+answers = true
 
 [safe]
 rules = ["discovered-path", "sensitive-file"]

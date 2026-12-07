@@ -214,6 +214,9 @@ type fakeAdapter struct {
 	versionAnswer chan struct{}
 	// found, when set, gives the findings in place of the tool's.
 	found func(job.Job) []finding.Finding
+	// observed is what Observe reports, and observeErr its error.
+	observed   job.Observations
+	observeErr error
 
 	calls               []commandCall
 	findingsCalls       int
@@ -221,6 +224,13 @@ type fakeAdapter struct {
 	// shortAsked names the steps whose Short was called, with what work/
 	// held then.
 	shortAsked []commandCall
+	// observeCalls counts Observe's calls. The last one's ctx had a deadline
+	// when observeHasDeadline, came after findingsBeforeObserve calls of
+	// Findings, and found work/ holding observeFiles.
+	observeCalls          int
+	observeHasDeadline    bool
+	findingsBeforeObserve int
+	observeFiles          []string
 }
 
 func (a *fakeAdapter) Steps(j job.Job) ([]runner.Step, error) {
@@ -333,6 +343,18 @@ func (a *fakeAdapter) Findings(ctx context.Context, j job.Job, work string) ([]f
 	}
 	var found []finding.Finding
 	return found, json.Unmarshal(b, &found)
+}
+
+func (a *fakeAdapter) Observe(ctx context.Context, _ job.Job, work string) (job.Observations, error) {
+	a.observeCalls++
+	_, a.observeHasDeadline = ctx.Deadline()
+	a.findingsBeforeObserve = a.findingsCalls
+	files, err := workFiles(work)
+	if err != nil {
+		return job.Observations{}, err
+	}
+	a.observeFiles = files
+	return a.observed, a.observeErr
 }
 
 func (a *fakeAdapter) Version(context.Context) (string, error) {
@@ -1073,6 +1095,110 @@ func TestRunnerFindingsError(t *testing.T) {
 				t.Fatalf("findings = %+v, want none", got)
 			}
 		})
+	}
+}
+
+// seen is what the fake adapter reports it saw of the site.
+func seen() job.Observations {
+	return job.Observations{
+		Answers:      &job.Answers{Total: 40, Blocked: 3},
+		Certificates: []job.Certificate{{Host: "site.example", Port: 443, SHA256: strings.Repeat("0f", 32)}},
+	}
+}
+
+// An adapter that observes the site reports it once, on the job's final
+// status alone: after the findings, within a deadline of its own, while
+// work/ still holds what the tool left there. A job the runner stopped still
+// reports what its tool saw until then.
+func TestRunnerPutsObservationsOnTheFinalStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mode   string
+		cancel bool
+		state  job.State
+	}{
+		{"completed", "complete", false, job.Completed},
+		{"cancelled", "wait", true, job.Cancelled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			a := &fakeAdapter{mode: tc.mode, observed: seen()}
+			h.start(a)
+			h.submit(time.Minute)
+			if tc.cancel {
+				if running := h.phase("waiting"); running.Observed != nil {
+					t.Fatalf("running status = %+v, want no observations before the job ends", running)
+				}
+				if err := h.d.Cancel(); err != nil {
+					t.Fatalf("Cancel: %v", err)
+				}
+			}
+
+			s := h.finished()
+			wantState(t, s, tc.state, "")
+			if s.Observed == nil || !reflect.DeepEqual(*s.Observed, seen()) {
+				t.Fatalf("final status observed %+v, want %+v", s.Observed, seen())
+			}
+			if a.observeCalls != 1 || a.findingsBeforeObserve != 1 || !a.observeHasDeadline {
+				t.Fatalf("Observe called %d times, after %d Findings calls, with a deadline: %v, want once, after the one, with one",
+					a.observeCalls, a.findingsBeforeObserve, a.observeHasDeadline)
+			}
+			if !slices.Contains(a.observeFiles, outFile) {
+				t.Fatalf("work/ held %q when Observe was called, want what the tool left there", a.observeFiles)
+			}
+		})
+	}
+}
+
+// An adapter that is no Observer leaves the final status without
+// observations, and status.json without the key.
+func TestRunnerWithoutObserverWritesNone(t *testing.T) {
+	h := newHarness(t)
+	a := &fakeAdapter{mode: "complete", observed: seen()}
+	// The wrapper passes on Adapter's methods alone, so it is no Observer.
+	h.start(struct{ runner.Adapter }{a})
+	h.submit(time.Minute)
+
+	s := h.finished()
+	wantState(t, s, job.Completed, "")
+	if s.Observed != nil || a.observeCalls != 0 {
+		t.Fatalf("final status observed %+v from %d Observe calls, want none", s.Observed, a.observeCalls)
+	}
+	raw, err := os.ReadFile(filepath.Join(h.dir, job.StatusFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"observed"`) {
+		t.Fatalf("status.json = %s, want no observed key", raw)
+	}
+}
+
+// A failure to read what the tool saw leaves the final status without
+// observations, and the run's state, error and findings as they were. The
+// warning names the failure with the session taken out, since an adapter's
+// error can quote the tool's output.
+func TestRunnerObserveFailureLeavesTheRunAlone(t *testing.T) {
+	h := newHarness(t)
+	a := &fakeAdapter{
+		mode:       "complete",
+		observed:   seen(),
+		observeErr: errors.New("results cut off after Cookie: " + secret),
+	}
+	h.start(a)
+	h.submit(time.Minute)
+
+	s := h.finished()
+	wantState(t, s, job.Completed, "")
+	if s.Observed != nil || a.observeCalls != 1 {
+		t.Fatalf("final status observed %+v from %d Observe calls, want none from one", s.Observed, a.observeCalls)
+	}
+	if got := h.findings(); !reflect.DeepEqual(got, toolFindings()) {
+		t.Fatalf("findings = %+v, want %+v", got, toolFindings())
+	}
+	log := h.log.String()
+	if !strings.Contains(log, `"level":"WARN","msg":"cannot read what the tool saw, leaving the status without it"`) ||
+		!strings.Contains(log, "results cut off after Cookie: [redacted]") || strings.Contains(log, secret) {
+		t.Fatalf("the log does not warn of the failure with the session redacted:\n%s", log)
 	}
 }
 

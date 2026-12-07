@@ -437,3 +437,64 @@ def test_refusal_problems_allow_the_target_and_the_third_party_host() -> None:
     assert contract.refusal_problems(allowed) == []
     [problem] = contract.refusal_problems({*allowed, "detectportal.firefox.com"})
     assert "detectportal.firefox.com" in problem
+
+
+def observed_status(observed: object) -> contract.JobStatus:
+    return contract.parse_status(json.dumps({**STATUS, "observed": observed}))
+
+
+def test_contract_requires_the_observations_expect_names(tmp_path: Path) -> None:
+    # A scanner that reports what it saw besides its findings names it in
+    # [observed], and each job's final status must then carry it.
+    write_expect(
+        tmp_path,
+        '[observed]\ncertificates = true\n\n[safe]\nrules = ["a"]\n\n[attack]\nrules = ["b"]\n',
+    )
+    certificates = contract.load_expectations(tmp_path, "nuclei").observed
+    assert certificates == contract.Observed(certificates=True)
+    certificate = {"host": "testtarget", "port": 443, "sha256": "0f" * 32}
+    served = observed_status({"certificates": [certificate]})
+    assert contract.observation_problems(certificates, served) == []
+    none_served = [
+        contract.parse_status(json.dumps(STATUS)),
+        observed_status({}),
+        observed_status({"certificates": []}),
+    ]
+    for status in none_served:
+        [problem] = contract.observation_problems(certificates, status)
+        assert "certificate" in problem
+
+    answers = contract.Observed(answers=True)
+    counted = observed_status({"answers": {"total": 12, "blocked": 1}})
+    assert contract.observation_problems(answers, counted) == []
+    none_counted = [
+        contract.parse_status(json.dumps(STATUS)),
+        observed_status({"answers": {"total": 0, "blocked": 0}}),
+    ]
+    for status in none_counted:
+        [problem] = contract.observation_problems(answers, status)
+        assert "answers" in problem
+
+    # A file without [observed] expects nothing of the final status.
+    write_expect(tmp_path, '[safe]\nrules = ["a"]\n\n[attack]\nrules = ["b"]\n')
+    nothing = contract.load_expectations(tmp_path, "nuclei").observed
+    assert nothing == contract.Observed()
+    assert contract.observation_problems(nothing, contract.parse_status(json.dumps(STATUS))) == []
+
+
+@pytest.mark.parametrize(
+    ("observed", "key"),
+    [
+        ("[observed]\ncertificate = true", "certificate"),
+        ("[observed]\ncertificates = 1", "certificates"),
+        ('[observed]\nanswers = "yes"', "answers"),
+        # A key, not a table, which would otherwise ask for nothing unseen.
+        ("observed = true", "observed"),
+    ],
+)
+def test_load_expectations_rejects_a_bad_observed_table(
+    tmp_path: Path, observed: str, key: str
+) -> None:
+    write_expect(tmp_path, f'{observed}\n\n[safe]\nrules = ["a"]\n\n[attack]\nrules = ["b"]\n')
+    with pytest.raises(ValueError, match=rf"^{scanners.DIR}/nuclei/expect\.toml: .*\b{key}\b"):
+        contract.load_expectations(tmp_path, "nuclei")
