@@ -163,7 +163,7 @@ test("a scanner that failed or timed out shows why, and the scan says it may mis
 // them, and the page keeps them on lines of their own.
 test("a run's errors each show on a line of their own", async () => {
   const errors =
-    "prepare katana: create katana's home: mkdir /job/work/katana: no space left on device\nnuclei exited with code 1"
+    "prepare katana (crawling): create katana's home: mkdir /job/work/katana: no space left on device\nnuclei (scanning the start URLs) exited with code 1"
   openScan({
     "GET /api/v1/scans/9": json({
       ...completed,
@@ -535,7 +535,7 @@ test("hosts of other sites are listed apart, with no coverage warning", async ()
   expect(hosts).toEqual(["fonts.example.net", "static.third-party.invalid"])
   expect(
     screen.getByText(
-      "Not counted as cut coverage. If a start URL redirects to one of these sites, that site's pages were not scanned.",
+      "Not counted as cutting coverage. If a start URL redirects to one of these sites, that site's pages were not scanned.",
     ),
   ).toBeInTheDocument()
   expect(screen.queryByText("Coverage cut short")).not.toBeInTheDocument()

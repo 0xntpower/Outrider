@@ -662,3 +662,72 @@ func TestFindingsKeepWhatAStoppedRunLeft(t *testing.T) {
 		t.Errorf("discovered %q before the cut, want %q", got, want)
 	}
 }
+
+// A run that writes more than the 64 MiB of results Findings reads keeps the
+// findings in their first 64 MiB, which once refused the whole file, and
+// leaves out the line the limit cuts and every line after it. Its step then
+// says the run ended short, so the runner times the job out with every
+// finding partial and a comparison never takes a path past the limit as
+// gone. A run within the limit, or with no results, is whole.
+//
+// The file is written a line at a time, and only the size check of Short
+// takes a file grown by Truncate: Findings reads lines, and the zeros
+// Truncate adds would be one line over the 1 MiB a line may hold.
+func TestFindingsPastTheLimitKeepTheFirstAndEndShort(t *testing.T) {
+	const limit = 64 << 20
+	first := response(t, "https://site.example/first", 200, nil)
+	work := t.TempDir()
+	f, err := os.Create(filepath.Join(work, "results.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Lines of no finding, each under the 1 MiB a line may hold, up to 50
+	// bytes short of the limit, then a response the limit cuts and one
+	// wholly past it.
+	pad := func(n int) string {
+		return `{"type":"statistics","pad":"` + strings.Repeat("a", n) + `"}` + "\n"
+	}
+	block, overhead := pad(100_000), len(pad(0))
+	size := 0
+	write := func(s string) {
+		n, err := f.WriteString(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		size += n
+	}
+	write(first)
+	for size+len(block) < limit-100 {
+		write(block)
+	}
+	write(pad(limit - 50 - size - overhead))
+	write(response(t, "https://site.example/cut", 200, nil))
+	write(response(t, "https://site.example/past", 200, nil))
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	found, err := feroxbuster.New().Findings(t.Context(), testJob(job.Safe, "https://site.example/"), work)
+	if err != nil {
+		t.Fatalf("Findings: %v", err)
+	}
+	if got, want := locations(found)["discovered-path"], []string{"https://site.example/first"}; !slices.Equal(got, want) {
+		t.Errorf("discovered %q, want %q, the path before the limit alone", got, want)
+	}
+	steps, err := feroxbuster.New().Steps(testJob(job.Safe, "https://site.example/"))
+	if err != nil {
+		t.Fatalf("Steps: %v", err)
+	}
+	grown := workWithResults(t, first)
+	if err := os.Truncate(filepath.Join(grown, "results.jsonl"), limit+1); err != nil {
+		t.Fatal(err)
+	}
+	if err := steps[0].Short(grown); err == nil || !strings.Contains(err.Error(), "first 67108864") {
+		t.Errorf("Short past the limit = %v, want an error that says what was read", err)
+	}
+	if err := steps[0].Short(workWithResults(t, first)); err != nil {
+		t.Errorf("Short within the limit = %v, want none", err)
+	}
+	if err := steps[0].Short(t.TempDir()); err != nil {
+		t.Errorf("Short with no results = %v, want none", err)
+	}
+}

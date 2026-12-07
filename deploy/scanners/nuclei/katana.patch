@@ -1,0 +1,217 @@
+katana.patch: the nuclei image builds katana from the source of the release
+deploy/scanners/scanners.toml pins, with this patch applied by git apply, and
+the build fails when it does not apply. It bounds four waits of katana's
+headless crawl that the release leaves with no deadline but the crawl's own,
+so a page whose navigation never commits, or that never finishes loading,
+costs the crawl that page and not the rest of its time, and it reports each
+bound that fires:
+
+- browser/browser.go, fetchGetResponseBody: Fetch.getResponseBody on a paused
+  response waits at most the crawler's page timeout (30 s), and the response
+  is then continued without its body, as on any other error. Chrome left the
+  call unanswered after a run of history.back() calls, and takes as long as
+  the body does for one that never ends, while the one goroutine that
+  continues paused responses waited on it, so no later response of the page
+  went on.
+- browser/browser.go, WaitPageLoadHeurisitics: the two reads of
+  window.location.href, the first and the route-change poll's, share a 15 s
+  budget of their own instead of running on the page with no deadline. A
+  page that merely loads slowly is handled as before: its load wait still
+  ends at 15 s, and the reads then answer at once. Only a read that hangs,
+  on a navigation that never commits, runs the budget out, and the poll is
+  then skipped.
+- crawler/state.go, tryBrowserHistoryNavigation: each history.back() step
+  takes the crawler's page timeout, as its other page calls do.
+- crawler/state.go, newPageState: page.Info() and page.HTML(), which every
+  action starts with, take the crawler's page timeout. A document that never
+  finishes loading held page.HTML() until the crawl ended.
+
+Each bound that fires calls browser.OutriderDeadline, which writes
+"[outrider] deadline <what> <url>" (what is body, page-load, history-back or
+page-state) to stderr and appends it to the file OUTRIDER_DEADLINE_LOG names.
+The nuclei adapter sets that to a file in the job's work directory, and a
+crawl that wrote a page deadline (page-load, page-state or history-back)
+ends its job timed out with every finding partial. A body deadline alone
+does not: the response is continued and its page goes on, and in contract
+runs it fired for an XHR of a document a run of history steps had replaced.
+
+/scanner-upgrade re-applies it on a katana bump, and drops a hunk once a
+release bounds that call itself.
+
+diff --git a/pkg/engine/headless/browser/browser.go b/pkg/engine/headless/browser/browser.go
+index 455f8f1..59db84e 100644
+--- a/pkg/engine/headless/browser/browser.go
++++ b/pkg/engine/headless/browser/browser.go
+@@ -389,8 +389,15 @@ func (b *BrowserPage) WaitPageLoadHeurisitics() error {
+ 		// 1. Wait for the basic load event (DOMContentLoaded / load).
+ 		_ = chained.WaitLoad()
+ 
+-		// 2. Capture the current URL so we can detect route changes.
+-		urlVal, _ := b.Eval("() => window.location.href")
++		// 2. Capture the current URL so we can detect route changes. The
++		// reads, this one and the poll's, share a budget of their own. rod
++		// retries a script whose context a navigation tore down until its
++		// page's context ends, so on b a read waits for a navigation that
++		// never commits until the crawl ends. On chained it would fail at
++		// once after a load event that took 15 s, and skip the poll on a
++		// page that merely loads slowly.
++		reads := b.Timeout(opts.MaxTimeout)
++		urlVal, _ := reads.Eval("() => window.location.href")
+ 		startURL := ""
+ 		if urlVal != nil {
+ 			startURL = urlVal.Value.Str()
+@@ -402,13 +409,19 @@ func (b *BrowserPage) WaitPageLoadHeurisitics() error {
+ 			pollCount := int(opts.URLPollTimeout / opts.URLPollInterval)
+ 			for i := 0; i < pollCount; i++ {
+ 				time.Sleep(opts.URLPollInterval)
+-				cur, err := b.Eval("() => window.location.href")
++				cur, err := reads.Eval("() => window.location.href")
+ 				if err == nil && cur != nil && cur.Value.Str() != startURL {
+ 					urlChanged = true
+ 					break
+ 				}
+ 			}
+ 		}
++		// The reads take milliseconds and the poll two seconds, so a budget
++		// that ran out is a read that hung on a page that never committed.
++		if reads.GetContext().Err() == context.DeadlineExceeded {
++			OutriderDeadline("page-load", b.boundedURL())
++		}
++		reads.CancelTimeout()
+ 
+ 		if urlChanged {
+ 			// 4a. URL changed – short grace period then network idle & done.
+@@ -693,7 +706,7 @@ func (b *BrowserPage) handlePageDialogBoxes() error {
+ 				}
+ 				return
+ 			}
+-			body, err := fetchGetResponseBody(page, e)
++			body, err := fetchGetResponseBody(page, e, b.launcher.opts.PageMaxTimeout)
+ 			if err != nil {
+ 				b.observeWithoutBody(e)
+ 				// Continue the request even if we can't get the body
+@@ -797,18 +810,70 @@ func (b *BrowserPage) observeWithoutBody(e *proto.FetchRequestPaused) {
+ 	})
+ }
+ 
++// OutriderDeadline reports, for Outrider's runner, a deadline the Outrider
++// patch put on a wait that had none and that fired: what it bounded (body,
++// page-load, page-state or history-back) and the URL it was for. The crawl
++// went on without what it waited for, so it may have missed pages. It writes
++// "[outrider] deadline <what> <url>" to stderr, and appends it to the file
++// OUTRIDER_DEADLINE_LOG names when that is set.
++func OutriderDeadline(what, url string) {
++	line := "[outrider] deadline " + what + " " + url + "\n"
++	_, _ = os.Stderr.WriteString(line)
++	path := os.Getenv("OUTRIDER_DEADLINE_LOG")
++	if path == "" {
++		return
++	}
++	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
++	if err != nil {
++		_, _ = os.Stderr.WriteString("[outrider] cannot open OUTRIDER_DEADLINE_LOG: " + err.Error() + "\n")
++		return
++	}
++	_, _ = f.WriteString(line)
++	_ = f.Close()
++}
++
++// PageMaxTimeout is the launcher's timeout for one page call.
++func (b *BrowserPage) PageMaxTimeout() time.Duration {
++	return b.launcher.opts.PageMaxTimeout
++}
++
++// boundedURL returns the page's URL as its target info has it, or "unknown"
++// when that takes more than 2 s, for a deadline's report.
++func (b *BrowserPage) boundedURL() string {
++	bounded := b.Timeout(2 * time.Second)
++	defer bounded.CancelTimeout()
++	info, err := bounded.Info()
++	if err != nil || info.URL == "" {
++		return "unknown"
++	}
++	return info.URL
++}
++
+ func fetchContinueRequest(page *rod.Page, e *proto.FetchRequestPaused) error {
+ 	return proto.FetchContinueRequest{
+ 		RequestID: e.RequestID,
+ 	}.Call(page)
+ }
+ 
+-// fetchGetResponseBody get request body.
+-func fetchGetResponseBody(page *rod.Page, e *proto.FetchRequestPaused) ([]byte, error) {
++// fetchGetResponseBody get request body, waiting at most timeout for it.
++// Chrome can leave Fetch.getResponseBody unanswered, as it did for a
++// response whose navigation a run of history.back() calls replaced while it
++// was paused, and takes as long as the body does for one that never ends.
++// The paused responses are handled one at a time, so one unanswered call
++// would leave every later response on the page paused and its navigation
++// never committed. On an error, a timeout included, the caller continues
++// the response without its body, which Chrome answers at once while it
++// still reads the body.
++func fetchGetResponseBody(page *rod.Page, e *proto.FetchRequestPaused, timeout time.Duration) ([]byte, error) {
+ 	m := proto.FetchGetResponseBody{
+ 		RequestID: e.RequestID,
+ 	}
+-	r, err := m.Call(page)
++	bounded := page.Timeout(timeout)
++	defer bounded.CancelTimeout()
++	r, err := m.Call(bounded)
++	if bounded.GetContext().Err() == context.DeadlineExceeded {
++		OutriderDeadline("body", e.Request.URL)
++	}
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/pkg/engine/headless/crawler/state.go b/pkg/engine/headless/crawler/state.go
+index 8444300..fffaa38 100644
+--- a/pkg/engine/headless/crawler/state.go
++++ b/pkg/engine/headless/crawler/state.go
+@@ -78,16 +78,27 @@ func getPageHash(page *browser.BrowserPage) (string, *types.PageState, error) {
+ var ErrEmptyPage = errors.New("page is empty")
+ 
+ func newPageState(page *browser.BrowserPage, action *types.Action) (*types.PageState, error) {
+-	pageInfo, err := page.Info()
++	// A page whose document never finishes loading holds page.HTML(), which
++	// rod retries until the page's context ends, so both calls get the
++	// crawler's page timeout.
++	bounded := page.Timeout(page.PageMaxTimeout())
++	defer bounded.CancelTimeout()
++	pageInfo, err := bounded.Info()
+ 	if err != nil {
++		if bounded.GetContext().Err() == context.DeadlineExceeded {
++			browser.OutriderDeadline("page-state", "unknown")
++		}
+ 		return nil, errors.Wrap(err, "could not get page info")
+ 	}
+ 	if pageInfo.URL == "" || pageInfo.URL == "about:blank" {
+ 		return nil, ErrEmptyPage
+ 	}
+ 
+-	outerHTML, err := page.HTML()
++	outerHTML, err := bounded.HTML()
+ 	if err != nil {
++		if bounded.GetContext().Err() == context.DeadlineExceeded {
++			browser.OutriderDeadline("page-state", pageInfo.URL)
++		}
+ 		return nil, errors.Wrap(err, "could not get html content")
+ 	}
+ 
+@@ -260,7 +271,15 @@ func (c *Crawler) tryBrowserHistoryNavigation(page *browser.BrowserPage, originP
+ 
+ 	var navigatedSuccessfully bool
+ 	for i := 0; i < stepsBack; i++ {
+-		err := runWithNavigateBackHook(c.options.Hooks, page, page.NavigateBack)
++		// history.back() runs as script, and rod retries a script whose
++		// context a navigation tore down until its page's context ends, so
++		// the step gets the same timeout as the crawler's other page calls.
++		back := page.Timeout(c.options.PageMaxTimeout)
++		err := runWithNavigateBackHook(c.options.Hooks, page, back.NavigateBack)
++		if back.GetContext().Err() == context.DeadlineExceeded {
++			browser.OutriderDeadline("history-back", originPageState.URL)
++		}
++		back.CancelTimeout()
+ 		if err != nil {
+ 			return "", err
+ 		}

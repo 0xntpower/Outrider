@@ -91,9 +91,11 @@ class Refusal:
 @dataclass(frozen=True, slots=True)
 class Scan:
     """A scan as GET /api/v1/scans/{id} answers it, as far as smoke reads it.
-    refusals are the destinations that cut the scan's coverage, third_party
-    the hosts of other sites egress refused, which do not. error is empty
-    where the server leaves it out."""
+    refusals are the destinations that cut the scan's coverage, and set
+    coverage_warning. third_party are the hosts of other sites egress
+    refused, which the server lists apart and which set no warning, though a
+    start URL that redirects to one of them cuts coverage all the same. error
+    is empty where the server leaves it out."""
 
     id: int
     status: str

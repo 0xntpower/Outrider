@@ -21,10 +21,13 @@ tests.
   feroxbuster `wordlists_version`, `wordlist_safe_sha256` and
   `wordlist_attack_sha256`, the SecLists release and the two wordlists baked
   into its. A tool baked into a scanner's image is a `[[scanner.tool]]` table
-  of that scanner's entry, with `name`, `image`, `releases`, `channel`,
-  `version` and `digest`, as katana is of nuclei's. The comment at the top of
-  the file defines each field. `make.py pins` holds each scanner's Dockerfile
-  to its entry, and each tool's `ARG <NAME>_IMAGE` to its table.
+  of that scanner's entry, with `name`, `releases`, `channel`, `version`,
+  `source_tag` and `source_sha256`, as katana is of nuclei's. The image builds
+  it from GitHub's source archive of `source_tag`, with
+  `deploy/scanners/<scanner>/<tool>.patch` applied when there is one, as
+  `katana.patch` is to katana. The comment at the top of the file defines each
+  field. `make.py pins` holds each scanner's Dockerfile to its entry, and each
+  tool's `ARG <NAME>_SOURCE_TAG` and `ARG <NAME>_SOURCE_SHA256` to its table.
 - **The channel rule:** `lts` when the project publishes an LTS line, and then
   the newest release on that line. Otherwise `stable`: the newest stable
   release, never a pre-release, nightly or weekly build. Most scanners publish
@@ -257,21 +260,51 @@ For each scanner that moves:
    Move the Dockerfile's `ARG WORDLISTS_VERSION`, `ARG WORDLIST_SAFE_SHA256`
    and `ARG WORDLIST_ATTACK_SHA256` to the same three values.
 
+   When ZAP moves, check what its step reads to tell a run that ended short
+   (`short` in `src/server/internal/scanner/zap/zap.go`): the `zap.log` lines
+   ZAP's core `Scanner` and `HostProcess` write, as `scanEnded`,
+   `scanStopped` and `hostEnded` match them, and the pscan add-on's
+   `ExtensionPassiveScan2.getRecordsToScan()`, which the plan's script calls.
+   Read both in the new release's source. A scan whose end no longer matches
+   fails the contract test as timed out, but a host line in a new shape only
+   hides an active scan cut at its limit, which no contract job reaches.
+
    A tool moves as a scanner does, whenever it has a newer release, whether
    or not its scanner moves. Take its newest release by its own channel rule,
-   as in Step 2, and change `version` and the tag in `image` in its
-   `[[scanner.tool]]` table. Resolve the new index digest from the registry:
+   as in Step 2, and change `version` and `source_tag` in its
+   `[[scanner.tool]]` table. Hash GitHub's source archive of the new tag:
 
    ```bash
-   docker buildx imagetools inspect <repo>:<tag> --format '{{json .Manifest}}'
+   curl -fsSL 'https://github.com/<owner>/<repo>/archive/refs/tags/<tag>.tar.gz' | sha256sum
    ```
 
-   Put it in the table's `digest`, and move the scanner's Dockerfile's
-   `ARG <NAME>_IMAGE`, `ARG KATANA_IMAGE` for katana, to `<image>@<digest>`.
-   `python make.py pins` fails until they match. Read the tool's changelog
-   as in Step 4, and check the flags its scanner's adapter passes it against
-   the new release's `-h`. A tool that moves alone still runs its scanner's
-   contract test below.
+   Put it in `source_sha256`, and move the scanner's Dockerfile's
+   `ARG <NAME>_SOURCE_TAG` and `ARG <NAME>_SOURCE_SHA256`, katana's
+   `ARG KATANA_SOURCE_TAG` and `ARG KATANA_SOURCE_SHA256`, to the same two
+   values. `python make.py pins` fails until they match. The build uses the Go
+   image `tool-versions.env` pins, so a tool whose `go.mod` asks for a newer Go
+   needs `/go-upgrade` first. Read the tool's changelog as in Step 4, and check
+   the flags its scanner's adapter passes it against the new release's `-h`.
+   A tool that moves alone still runs its scanner's contract test below.
+
+   A tool with a patch beside its scanner's Dockerfile, `katana.patch`, needs
+   two more checks. Its header names each change and why:
+
+   - **Does the release carry the fix?** Read the patched functions in the
+     new release's source. When upstream bounds a call the patch bounds,
+     with a deadline of its own or the same one, drop that hunk's deadline,
+     but keep its `browser.OutriderDeadline` report where upstream's
+     deadline fires: the katana step's `Short` reads those reports from the
+     job's work directory, and a crawl that gives up on a page without one
+     reads as whole. Delete the patch, its `COPY` and its `git apply` only
+     once upstream reports each of them in a way the adapter reads. The
+     contract test below must then still pass five times in a row at Attack,
+     since the stall the patch fixed showed in about one run of three.
+   - **Otherwise, re-apply it.** Unpack the new archive, run
+     `git apply --check <tool>.patch` in it, and when a hunk no longer applies,
+     make the same change by hand in the new source and write the patch again
+     with `git diff`, keeping its header. The image build fails on a patch
+     that does not apply, so a stale one never ships.
 
 2. Rebuild the images:
 
