@@ -6,9 +6,11 @@
 
 Outrider is a Self-hosted website security scanning orchestrator. It runs several popular web security scanners as one scan, uses each for what it's best at, and gives you a single clean report to go through. It ships as a Docker Compose app for x86-64 (amd64) Docker hosts, Unraid included. There is no arm64 image yet.
 
+A scan runs four scanners side by side: ZAP, nuclei, testssl.sh and feroxbuster, with katana crawling the site for nuclei in an Attack scan. A scan leaves from your host's address or through Tor, and an agent can use Outrider through its MCP server.
+
 ## Status
 
-Outrider is early, and it is built for one owner: there is no login, no user accounts and no scheduled scans. Before a release is published, the release pipeline runs a Safe scan of a small, deliberately vulnerable test site and checks that it completes with findings from every scanner.
+Outrider is early, and it is built for one owner: there is no login, for the dashboard or for agents, no user accounts and no scheduled scans. Before a release is published, the release pipeline runs two Safe scans of a small, deliberately vulnerable test site, one direct and one through a stand-in for Tor, and checks that each completes with a finding from each of the four scanners.
 
 ## Keep it private
 
@@ -97,9 +99,22 @@ The hosts of the start URLs are the site's scope. A scan reaches those exact hos
 
 ### Start a scan
 
-On the site's page, choose **Start a scan**, pick a level and a route, add a session if the scan needs one, and start it. Outrider runs one scan at a time, and a scan started while another runs waits in a queue. ZAP, nuclei and testssl.sh run side by side, and the scan's page shows each one's progress. **Cancel scan** stops them. nuclei and testssl.sh keep what they found so far, marked partial, and ZAP keeps nothing.
+On the site's page, choose **Start a scan**, pick a level and a route, add a session if the scan needs one, and start it. Outrider runs one scan at a time, and a scan started while another runs waits in a queue. ZAP, nuclei, testssl.sh and feroxbuster run side by side, and the scan's page shows each one's progress. **Cancel scan** stops them. nuclei, testssl.sh and feroxbuster keep what they found so far, marked partial, and ZAP keeps nothing.
 
-In a direct scan, ZAP and nuclei each send at most 20 requests a second, 4 at a time, so the site sees about 40 a second from the two. testssl.sh sends few. At that rate a Safe scan of the small test site takes about 13 minutes. A site with more pages or more start URLs takes longer. Each scanner has a time limit that grows with the number of start URLs, and one that runs out ends timed out. [Scanning through Tor](#scanning-through-tor) gives a Tor scan's rate and limits.
+**Direct**, the default route, scans from your host's address. **Through Tor** scans from Tor exits. Choosing it turns the **Session** field off and shows a warning that the scan takes hours and that many sites block or challenge Tor. A Tor scan takes no session and no start URL on an IP address, and Outrider refuses one until Tor is ready. [Scanning through Tor](#scanning-through-tor) gives its rate, time limits and checks.
+
+In a direct scan, ZAP, nuclei and feroxbuster are each held to 20 requests a second, 4 at a time, so the site sees about 60 a second from the three on average. testssl.sh sends few. The busiest second can see more: nuclei's and feroxbuster's limiters each let up to twice their rate through in one second, and in an Attack scan katana's browser does not keep to the rate at all, since a page loads its resources at once. At these rates a Safe scan of the small test site takes about 13 minutes. A site with more pages or more start URLs takes longer.
+
+Each scanner has a time limit in a direct scan:
+
+| Scanner | Safe | Attack |
+|---------|------|--------|
+| ZAP | 30 minutes per start URL | 2 hours per start URL |
+| nuclei | 45 minutes per start URL | 90 minutes per start URL |
+| testssl.sh | 10 minutes per start URL | 10 minutes per start URL |
+| feroxbuster | 20 minutes per start URL | 4 hours, however many start URLs |
+
+A scanner that runs out of time ends timed out, with its findings marked partial. A scanner that cut its own run short ends timed out the same way: nuclei in an Attack scan when katana's crawl gave up waiting on a page or one of its steps ran out of its share of the time, ZAP when its passive or active scan reached its limit with work left, and feroxbuster when its results pass the 64 MiB Outrider reads. A scan lasts as long as its slowest scanner, so an Attack scan of one start URL can take up to 4 hours.
 
 If Outrider restarts during a scan, that scan fails with "Outrider restarted mid-scan". A queued scan stays queued, unless it has a session (see [Sessions](#sessions)).
 
@@ -107,19 +122,32 @@ If Outrider restarts during a scan, that scan fails with "Outrider restarted mid
 
 | Scanner | Safe | Attack |
 |---------|------|--------|
-| ZAP | Crawls from the start URLs with its spider and runs its passive checks on what it finds | Adds ZAP's active scan, which sends attack payloads, injection and XSS among them, to what the spider found |
-| nuclei | Runs its HTTP templates, except the intrusive, dos and fuzz ones, with no out-of-band checks | Adds the intrusive templates and the out-of-band checks. The dos and fuzz templates never run, nor do the few that always reach a port or host outside the scan, which egress would refuse |
+| ZAP | Crawls from the start URLs with its spider and runs its passive checks on what it finds | Adds ZAP's Client Spider, which crawls from each start URL in Firefox, running each page's scripts and submitting the forms it finds, then ZAP's active scan, which sends attack payloads, injection and XSS among them, to what the two spiders found |
+| nuclei | Runs its HTTP templates, except the intrusive, dos and fuzz ones, with no out-of-band checks | First katana crawls the start URLs in Chromium, running each page's scripts and, in a scan without a session, filling in and submitting the forms it finds. nuclei's key templates then look for leaked keys in up to 100 of the pages and scripts it found, and its DAST templates fuzz the query parameters of up to 100 of the URLs it found. Last, nuclei runs its HTTP templates over the start URLs, the intrusive ones and the out-of-band checks included. That run never uses the dos and fuzz templates, nor the few that always reach a port or host outside the scan, which egress would refuse |
 | testssl.sh | Tests the TLS setup of each HTTPS host and port | The same as Safe |
+| feroxbuster | Requests each of the 4,751 words of SecLists' `common.txt` in each start URL's directory, to find paths the site serves but does not link to, and goes no deeper | Adds `raft-small-words.txt`, 43,897 words in all, and requests them in each start URL's directory and again in each directory it finds there |
 
-Safe is the default. It runs ZAP's spider and passive checks, the nuclei templates that nuclei-templates does not tag intrusive, dos or fuzz, and testssl.sh. Those tags are upstream's, so Safe is only as gentle as they are: a template that sends an exploit without the intrusive tag runs at Safe. Attack submits the site's forms with attack payloads, so it can send email and create records such as accounts or orders. The form asks you to confirm that the site's owner agreed to the attack scan, and the server refuses one without that confirmation.
+Safe is the default. It runs ZAP's spider and passive checks, the nuclei templates that nuclei-templates does not tag intrusive, dos or fuzz, testssl.sh, and feroxbuster with `common.txt`. It runs no browser. Those tags are upstream's, so Safe is only as gentle as they are: a template that sends an exploit without the intrusive tag runs at Safe. Attack submits the site's forms with attack payloads, so it can send email and create records such as accounts or orders. The form asks you to confirm that the site's owner agreed to the attack scan, and the server refuses one without that confirmation.
+
+nuclei runs none of its headless templates. Its headless engine looks up each page's host itself, and the scanners' network resolves no names. katana's crawl and ZAP's Client Spider give an Attack scan its browser coverage instead. Through Tor, feroxbuster requests `common.txt` alone at both levels, as [What a Tor scan takes](#what-a-tor-scan-takes) explains.
 
 nuclei's out-of-band checks need a server the site can call back to, so an Attack scan may also reach ProjectDiscovery's public interaction servers, under `oast.pro`, `oast.live`, `oast.site`, `oast.online`, `oast.fun` and `oast.me`. Those servers see the callbacks the site makes.
 
 ### Sessions
 
-To scan pages behind a login, paste headers from your logged-in browser into **Session**, one `Name: value` per line, such as a `Cookie` or an `Authorization` header. ZAP and nuclei send them with every request, and testssl.sh does not use them. A session holds up to 10 headers, no name twice, and no `#` in a value, which nuclei would cut off.
+To scan pages behind a login, paste headers from your logged-in browser into **Session**, one `Name: value` per line, such as a `Cookie` or an `Authorization` header. ZAP, nuclei and feroxbuster send them with every request, and in an Attack scan katana's crawl sends them to the start URLs' hosts. testssl.sh does not use them. A session holds up to 10 headers, no name twice, and no `#` in a value, which nuclei would cut off. katana's browser takes a `Cookie` header as cookies and drops each pair in it that has no `=`, so that part of the session does not reach the site during the crawl, though nuclei and ZAP still send it.
 
 A scan with a session runs over HTTPS only. Every start URL of the site must be `https`, and the scan never connects on port 80, so the session never crosses the network in clear text. The database records only that the scan had a session. Outrider holds the headers in memory until it hands the scanners their jobs, and each scanner deletes its copy when its job ends. A queued scan with a session fails if Outrider restarts before the scan starts, because the session is gone. Start it again.
+
+A scan with a session never requests a logout path, a URL with logout, logoff, signout or signoff, or a variant such as log-out or sign_out, in a path segment or a query value, since many sites end the session on any request to one. feroxbuster leaves those words out of its wordlists, ZAP and katana keep their crawls off those paths, and nuclei leaves out the templates that request one. Outrider refuses to start a scan with a session when a start URL is on such a path. nuclei also leaves out the templates whose requests would reach the site without the session, those that log in with digest authentication among them. A page can echo the session back, so a key template's result that names no key, or whose key may be part of the session, is dropped.
+
+A scan with a session still has these limits:
+
+- katana fills in no form when the scan has a session, so an Attack scan with one can find less behind forms than one without.
+- The browser crawls can still end the session through a logout control they click: an `<input type="submit">` logout button, or a control with no logout text that logs out through a script.
+- The browser crawls follow a redirect from a page in scope into a logout path.
+- `delete`, `remove`, `unsubscribe` and words like them stay in feroxbuster's wordlists, so it requests those paths with the session.
+- Outrider does not notice when the session expires during the scan and the site sends the scanners to an identity provider's login, so the rest of the scan runs logged out.
 
 ### Scope and refused destinations
 
@@ -135,9 +163,13 @@ Open a finding to see its details, and choose **Dismiss** to mark it a false pos
 
 A scan is compared with the site's latest earlier completed scan that matches it on level, on route, on whether it had a session, and on hosts. The **New** filter lists the findings that earlier scan did not have, and **Fixed since the earlier scan** lists the ones it had that are gone. When a scanner did not complete in one of the two scans, its findings are marked **Unknown** instead of new, and it adds nothing to the fixed list. With no such earlier scan, the page says there is nothing to compare with yet.
 
+Fixed means the scanners did not find it this time. A crawler's reach can vary between two scans of an unchanged site, so a finding on a page it missed this time lists as fixed too. On a scan with a blocked warning the list is titled **Not found this time** instead, since the block may be why.
+
+A blocked warning and a changed certificate show on the scan's page, on the site's page and in the export, as [Blocked scans](#blocked-scans) and [Changed certificates](#changed-certificates) describe.
+
 ### Export
 
-**Export report** on a scan's page downloads the scan as one HTML file. It states which scanners ran, at which level, and which did not complete, ahead of the findings. It leaves out the dismissed findings and says how many there were, and it says whether the scan had a session without holding it. The file loads nothing and runs no script, so it reads the same opened from disk. To make a PDF, print it from the browser.
+**Export report** on a scan's page downloads the scan as one HTML file. It states which scanners ran, at which level, on which route, and which did not complete, ahead of the findings, with the scan's blocked warning and its changed certificate when it has them. It never lists a Tor scan's exits. It leaves out the dismissed findings and says how many there were, and it says whether the scan had a session without holding it. The file loads nothing and runs no script, so it reads the same opened from disk. To make a PDF, print it from the browser.
 
 ### Use Outrider from an agent (MCP)
 
@@ -159,11 +191,11 @@ Sessions stay in the dashboard. No tool takes or returns one, so an agent starts
 
 An Attack start asks you first. `scan_start` at the Attack level starts nothing and answers with a question and a confirmation. Outrider's instructions tell the agent to ask you that question in its own question dialog and to send the confirmation back only on your yes. A confirmation starts one scan.
 
-The confirmation holds only for an agent that follows those instructions. The answer that asks the question also carries the confirmation, so an agent that ignores them can send it back without asking you. So can an agent steered by text from a scanned site, which reaches it through `findings_view`. The confirmation also binds only agents that use MCP. Any program that can reach the dashboard can start an Attack scan through the JSON API, as the dashboard does, so an agent with a shell on a machine that reaches Outrider is not held by it. Closing that needs a login, which Outrider does not have.
+The confirmation holds only for an agent that follows those instructions. The answer that asks the question also carries the confirmation, so an agent that ignores them can send it back without asking you. So can an agent steered by text from a scanned site, which reaches it through `findings_view` or `scan_export`. The confirmation also binds only agents that use MCP. Any program that can reach the dashboard can start an Attack scan through the JSON API, as the dashboard does, so an agent with a shell on a machine that reaches Outrider is not held by it. Closing that needs a login, which Outrider does not have.
 
 ## Scanning through Tor
 
-A scan can leave through Tor instead of from your host's address. On the new scan form, choose **Through Tor** under **Route**, at either level. The scan's requests then leave from Tor exits, and the site never sees your host's address. **Direct**, the default, scans from your host's address. Each Tor scan, and each scanner in it, gets Tor circuits of its own, and Outrider asks Tor for new circuits when a scan ends.
+A scan can leave through Tor instead of from your host's address. On the new scan form, choose **Through Tor** under **Route**, at either level. The scan's requests then leave from Tor exits, and the site never sees your host's address. They leave only through `outrider-egress-tor`, which looks up no name and hands each connection to Tor with the host's name, so the Tor exit resolves it, not your network. **Direct**, the default, scans from your host's address. Each Tor scan, and each scanner in it, gets Tor circuits of its own, and Outrider asks Tor for new circuits when a scan ends.
 
 The route shows on the scan's page, in the site's list of scans and in the export. A Tor scan's page also lists the Tor exits Outrider saw its circuits use, which the export leaves out. Outrider looks every 15 seconds and once more as the scan ends, so a circuit that came and went between two looks is not listed.
 
@@ -179,7 +211,7 @@ Tor connects to the Tor network when Outrider starts, which takes a few minutes.
 
 ### Blocked scans
 
-Many sites block or challenge Tor. A scan Outrider finds blocked is never shown as clean. Its page, the site's page and the site's list of scans show a blocked warning, and so does the export, with the reason and a note that findings may be missing.
+Many sites block or challenge Tor. A scan Outrider finds blocked is never shown as clean. Its page shows a blocked warning with the reason, the site's page and its list of scans mark the scan blocked, and the export says so too.
 
 As a Tor scan starts, and again when its scanners finish unless you cancelled it, `outrider-egress-tor` requests each start URL through Tor with a plain GET that carries Tor Browser's user agent. An answer counts as blocked when it is a Cloudflare challenge or a known block or captcha page from Cloudflare, Akamai, Imperva, PerimeterX, Wordfence, Sucuri, AWS WAF, hCaptcha, reCAPTCHA or DataDome. Most of those count only on a 403, 429 or 503, so a page that merely embeds a captcha is no block. A bare 403, 429 or 503 is no block either, since a site also answers with one for reasons of its own, such as a private path or an overloaded server. A start URL that gives no answer through Tor, after one retry, counts as blocked.
 
@@ -211,6 +243,7 @@ A missing flag proves nothing. Each scanner leaves Tor on circuits of its own, s
 - The site, and a CDN in front of it, sees Tor exits and can tell a scanner from a person.
 - A site you scan both directly and through Tor can link the two kinds of scan by their request pattern. The new scan form says so when the site already has scans of the other route.
 - In an Attack scan, katana's Chromium reports your host's CPU core count to the pages it loads.
+- `outrider-tor` connects to the Tor network whenever Outrider runs, whether or not you scan through it, so your ISP, and anyone else who watches your host's traffic, can see that it uses Tor.
 
 ### Tor's guards and log
 

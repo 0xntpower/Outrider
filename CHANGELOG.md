@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.0
+
+This release changes `compose.yaml`. Download `compose.yaml` from this release over the one beside your `.env`, then run `docker compose up -d`. Before that last command:
+
+- If `.env` sets `OUTRIDER_VERSION`, set it to `0.3.0` or `latest`. The new containers have no image at an earlier version.
+- Run `docker compose pull`, after the new `compose.yaml` is in place, so it fetches the new containers' images.
+- Check that the address range `10.234.0.0/29` is free on the host. The new file pins a network to it, and if another Docker network holds part of it, `docker compose up` stops with Docker's "Pool overlaps" error, even on an install that never scans through Tor. The README's section on the Docker version and address range shows how to move it.
+- Scans through Tor need Docker Engine 26.0.0 or later, or 25.0.5 or 23.0.11 or later in those release lines. `docker version --format '{{.Server.Version}}'` prints yours.
+
+The new file adds three containers (`outrider-feroxbuster`, `outrider-egress-tor` and `outrider-tor`), two networks (`tor-link` and `tor-out`) and five named volumes (`job-feroxbuster`, `scope-tor`, `egress-tor-log`, `tor-data` and `tor-control`).
+
+New in 0.3.0:
+
+- Browser crawling at Attack: ZAP's Client Spider crawls from each start URL in Firefox. katana crawls in Chromium inside nuclei's job, then nuclei checks the pages and scripts it found for leaked keys and fuzzes the query parameters it found with its DAST templates.
+- feroxbuster in every scan, which requests the words of SecLists wordlists to find paths a site serves but does not link to: `common.txt` at Safe, with `raft-small-words.txt` added at Attack, two directory levels deep. It runs at 20 requests a second like ZAP and nuclei, so a direct scan now sends a site about 60 a second, up from 40.
+- Scans through Tor, a route you pick for each scan: a Tor scan leaves only through Tor, carries no session and runs at 5 requests a second per scanner. A scan the site blocked or challenged carries a blocked warning on either route and never reads as clean, and a Tor scan's page lists the Tor exits it used.
+- A certificate check on both routes: a scan whose certificate on a host and port differs from the one an earlier scan recorded there is flagged **Certificate changed**.
+- An MCP server at `/mcp`, through which an agent gets what the dashboard gives you. An Attack scan an agent starts waits for your yes.
+- ZAP 2.17.1, nuclei 3.11.1 with nuclei-templates v10.5.3, katana 1.9.0, testssl.sh 3.2.5, feroxbuster 2.14.0 with the SecLists 2026.2 wordlists, and Tor 0.4.9.18.
+
+Changed in scans with a session:
+
+- A scan with a session now skips logout-like paths, a path segment or query value with logout, logoff, signout or signoff, and refuses to start when a start URL is on one.
+- nuclei leaves more templates out of a scan with a session: those that request a logout path, log in with digest authentication, or send requests without the session. It also drops a key template's result that names no key or may be the session itself. So the first scan with a session after the upgrade, compared with one from 0.2.x, can list those templates' results as fixed.
+
+In the first scan after the upgrade, feroxbuster's findings are marked Unknown rather than new, since the 0.2.x scan it is compared with did not run feroxbuster.
+
 ## 0.2.1
 
 `compose.yaml` is unchanged. Pull the new images and run `docker compose up -d`.
