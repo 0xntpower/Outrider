@@ -12,9 +12,9 @@
 //     of stored as it came.
 //   - scans.status holds queued, running, completed, failed or cancelled,
 //     scanner_runs.state holds pending, running, completed, failed, cancelled
-//     or timed_out, scans.level holds job.Level's text form and
-//     findings.severity holds finding.Severity's. CHECK constraints refuse
-//     any other text.
+//     or timed_out, scans.level holds job.Level's text form, scans.route
+//     direct or tor, and findings.severity holds finding.Severity's. CHECK
+//     constraints refuse any other text.
 //   - A boolean (scans.has_session, findings.partial) is INTEGER 0 or 1.
 //   - Text that can be absent (an error, a phase, a version, a reason, a
 //     finding's confidence, description and solution) is NOT NULL and empty

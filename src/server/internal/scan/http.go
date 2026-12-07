@@ -19,10 +19,12 @@ import (
 // Outrider's.
 const exportPolicy = report.ContentSecurityPolicy + "; sandbox"
 
-// startBody is the body of a scan's start. Level is text, so a level that
-// does not parse reaches Start unset, and the owner gets Start's message.
+// startBody is the body of a scan's start. Level and Route are text, so a
+// level or route that does not parse reaches Start unset, and the owner gets
+// Start's message. Route is nil when the body has none, which means direct.
 type startBody struct {
 	Level         string      `json:"level"`
+	Route         *string     `json:"route"`
 	ConfirmAttack bool        `json:"confirm_attack"`
 	Headers       job.Headers `json:"headers"`
 }
@@ -37,8 +39,9 @@ type handler struct {
 // Routes mounts the scan API on mux:
 //
 //   - POST /api/v1/sites/{id}/scans starts a scan of the site from
-//     {"level": "safe"|"attack", "confirm_attack": bool, "headers":
-//     [{"name", "value"}]}, the last two optional, 201 with the scan.
+//     {"level": "safe"|"attack", "route": "direct"|"tor", "confirm_attack":
+//     bool, "headers": [{"name", "value"}]}, the last three optional, a
+//     missing route meaning direct, 201 with the scan.
 //   - GET /api/v1/sites/{id}/scans lists the site's scans, newest first, 200.
 //   - GET /api/v1/scans/{id} answers the scan's View, 200.
 //   - GET /api/v1/scans/{id}/findings answers its FindingsView, 200.
@@ -85,13 +88,20 @@ func (h handler) start(w http.ResponseWriter, r *http.Request) {
 		httpjson.Error(r.Context(), w, http.StatusBadRequest, err.Error(), nil)
 		return
 	}
-	// A level that does not parse stays unset, which Start refuses with the
-	// message that names the two levels.
+	// A level or route that does not parse stays unset, which Start refuses
+	// with the message that names the two.
 	var level job.Level
 	if l, err := job.ParseLevel(body.Level); err == nil {
 		level = l
 	}
-	started, err := h.svc.Start(r.Context(), siteID, level, body.ConfirmAttack, body.Headers)
+	route := RouteDirect
+	if body.Route != nil {
+		route = 0
+		if rt, err := ParseRoute(*body.Route); err == nil {
+			route = rt
+		}
+	}
+	started, err := h.svc.Start(r.Context(), siteID, level, route, body.ConfirmAttack, body.Headers)
 	if err != nil {
 		writeError(w, r, err)
 		return

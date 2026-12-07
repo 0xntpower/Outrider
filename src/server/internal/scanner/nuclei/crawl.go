@@ -449,7 +449,7 @@ func pickCrawled(crawl string, j job.Job, limit int, key func(*url.URL) (string,
 	}
 	best := make(map[string]*url.URL, len(crawled))
 	for _, u := range crawled {
-		if len(j.Headers) > 0 && logsOut(u) {
+		if len(j.Headers) > 0 && job.LogsOut(u) {
 			continue
 		}
 		k, ok := key(u)
@@ -503,25 +503,6 @@ func emptyValues(u *url.URL) int {
 		}
 	}
 	return n
-}
-
-// logsOut reports whether job.LogoutPath matches u's path and query, each
-// percent-decoded as the site reads it. url.Parse has decoded the path. The
-// query is decoded one &-separated piece at a time, and a piece stays as it
-// stands only when its own decode fails, so a bad escape in one parameter
-// never hides a logout value in another.
-func logsOut(u *url.URL) bool {
-	target := u.Path
-	if u.RawQuery != "" {
-		pieces := strings.Split(u.RawQuery, "&")
-		for i, piece := range pieces {
-			if decoded, err := url.PathUnescape(piece); err == nil {
-				pieces[i] = decoded
-			}
-		}
-		target += "?" + strings.Join(pieces, "&")
-	}
-	return job.LogoutPath.MatchString(target)
 }
 
 // crawledLine is the part of a line of katana's JSONL that the key check and

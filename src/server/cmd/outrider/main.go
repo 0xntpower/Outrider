@@ -15,13 +15,15 @@
 // exits 0 when it answers.
 //
 // The worker hands each scanner its jobs in OUTRIDER_JOBS_DIR/<scanner>
-// (default /jobs), publishes the running scan's scope to OUTRIDER_SCOPE_FILE
-// (default /scope/scope.json), reads what egress refused from
-// OUTRIDER_EGRESS_LOG_DIR (default /egress-log), and has the scanners send
-// their requests through OUTRIDER_EGRESS_PROXY (default
-// http://outrider-egress:3128). A job directory, the scope file's directory or
-// the egress log directory that is missing, or is not a directory, fails the
-// start.
+// (default /jobs). A direct scan's scope goes to OUTRIDER_SCOPE_FILE (default
+// /scope/scope.json), what egress refused comes from OUTRIDER_EGRESS_LOG_DIR
+// (default /egress-log), and the scanners send their requests through
+// OUTRIDER_EGRESS_PROXY (default http://outrider-egress:3128). A Tor scan's go
+// to OUTRIDER_TOR_SCOPE_FILE (default /scope-tor/scope.json), come from
+// OUTRIDER_EGRESS_TOR_LOG_DIR (default /egress-tor-log) and go through
+// OUTRIDER_EGRESS_TOR_PROXY (default http://outrider-egress-tor:3128). A job
+// directory, a scope file's directory or an egress log directory that is
+// missing, or is not a directory, fails the start.
 package main
 
 import (
@@ -75,6 +77,13 @@ const (
 	defaultEgressLogDir = "/egress-log"
 	egressProxyEnv      = "OUTRIDER_EGRESS_PROXY"
 	defaultEgressProxy  = "http://outrider-egress:3128"
+
+	torScopeFileEnv        = "OUTRIDER_TOR_SCOPE_FILE"
+	defaultTorScopeFile    = "/scope-tor/scope.json"
+	egressTorLogDirEnv     = "OUTRIDER_EGRESS_TOR_LOG_DIR"
+	defaultEgressTorLogDir = "/egress-tor-log"
+	egressTorProxyEnv      = "OUTRIDER_EGRESS_TOR_PROXY"
+	defaultEgressTorProxy  = "http://outrider-egress-tor:3128"
 	// testRateEnv replaces every job's requests a second. Only the test stacks
 	// make.py generates set it, so a scan of the local test target does not
 	// wait on the rate meant for a real site.
@@ -128,12 +137,18 @@ type config struct {
 	hosts httpguard.Hosts
 	// jobsDir holds a job directory per scanner, named by the scanner.
 	jobsDir string
-	// scopeFile is where the running scan's scope goes for egress.
+	// scopeFile is where a running direct scan's scope goes for egress.
 	scopeFile string
 	// egressLogDir holds egress's log of the destinations it refused.
 	egressLogDir string
-	// egressProxy is the address the scanners send their requests through.
+	// egressProxy is the address the scanners send a direct scan's requests
+	// through.
 	egressProxy string
+	// torScopeFile, egressTorLogDir and egressTorProxy are the same three
+	// for a Tor scan, whose egress is the Tor egress.
+	torScopeFile    string
+	egressTorLogDir string
+	egressTorProxy  string
 	// testRate, when above zero, replaces every job's requests a second
 	// (OUTRIDER_TEST_REQUESTS_PER_SECOND, test stacks only).
 	testRate int
@@ -149,6 +164,10 @@ func loadConfig(getenv func(string) string) (config, error) {
 		scopeFile:    cmp.Or(getenv(scopeFileEnv), defaultScopeFile),
 		egressLogDir: cmp.Or(getenv(egressLogDirEnv), defaultEgressLogDir),
 		egressProxy:  cmp.Or(getenv(egressProxyEnv), defaultEgressProxy),
+
+		torScopeFile:    cmp.Or(getenv(torScopeFileEnv), defaultTorScopeFile),
+		egressTorLogDir: cmp.Or(getenv(egressTorLogDirEnv), defaultEgressTorLogDir),
+		egressTorProxy:  cmp.Or(getenv(egressTorProxyEnv), defaultEgressTorProxy),
 	}
 	var errs []error
 	if _, err := httpserve.ListenPort(listenEnv, cfg.listen); err != nil {
@@ -164,9 +183,13 @@ func loadConfig(getenv func(string) string) (config, error) {
 		errs = append(errs, fmt.Errorf("%s: %w", hostsEnv, err))
 	}
 	cfg.hosts = hosts
-	// Every scanner hands the proxy to its tool, so a bad one fails every job.
+	// Every scanner hands the proxy to its tool, so a bad one fails every job
+	// of its route.
 	if _, _, err := (job.Job{Proxy: cfg.egressProxy}).ProxyAddress(); err != nil {
 		errs = append(errs, fmt.Errorf("%s: %w", egressProxyEnv, err))
+	}
+	if _, _, err := (job.Job{Proxy: cfg.egressTorProxy}).ProxyAddress(); err != nil {
+		errs = append(errs, fmt.Errorf("%s: %w", egressTorProxyEnv, err))
 	}
 	if s := getenv(testRateEnv); s != "" {
 		n, err := strconv.Atoi(s)
@@ -244,6 +267,9 @@ func runServer(ctx context.Context, getenv func(string) string) (code int) {
 		"scope_file", cfg.scopeFile,
 		"egress_log_dir", cfg.egressLogDir,
 		"egress_proxy", cfg.egressProxy,
+		"tor_scope_file", cfg.torScopeFile,
+		"egress_tor_log_dir", cfg.egressTorLogDir,
+		"egress_tor_proxy", cfg.egressTorProxy,
 	)
 	if cfg.testRate > 0 {
 		logger.WarnContext(ctx, "a test rate replaces every scan job's requests a second",
@@ -253,18 +279,20 @@ func runServer(ctx context.Context, getenv func(string) string) (code int) {
 }
 
 // checkDirs fails unless every directory the scan service uses is there and
-// is a directory: each scanner's job directory, the scope file's directory and
-// the egress log directory. The error names each one that is not, with the
-// setting it comes from. Recover would catch a missing scope directory too,
-// but it only logs a job directory it cannot clear, and nothing at the start
-// reads the egress log.
+// is a directory: each scanner's job directory, and for each route its scope
+// file's directory and its egress log directory. The error names each one
+// that is not, with the setting it comes from. Recover would catch a missing
+// scope directory too, but it only logs a job directory it cannot clear, and
+// nothing at the start reads an egress log.
 func checkDirs(cfg config) error {
 	type dir struct{ setting, path string }
-	dirs := make([]dir, 0, len(scanners)+2)
+	dirs := make([]dir, 0, len(scanners)+4)
 	for _, name := range scanners {
 		dirs = append(dirs, dir{jobsDirEnv, filepath.Join(cfg.jobsDir, name)})
 	}
-	dirs = append(dirs, dir{scopeFileEnv, filepath.Dir(cfg.scopeFile)}, dir{egressLogDirEnv, cfg.egressLogDir})
+	dirs = append(dirs,
+		dir{scopeFileEnv, filepath.Dir(cfg.scopeFile)}, dir{egressLogDirEnv, cfg.egressLogDir},
+		dir{torScopeFileEnv, filepath.Dir(cfg.torScopeFile)}, dir{egressTorLogDirEnv, cfg.egressTorLogDir})
 	var errs []error
 	for _, d := range dirs {
 		info, err := os.Stat(d.path)
@@ -329,12 +357,9 @@ func newServer(logger *slog.Logger, cfg config, database *sql.DB) (*http.Server,
 	for _, name := range scanners {
 		dirs[name] = job.NewDir(filepath.Join(cfg.jobsDir, name))
 	}
-	scans, err := scan.NewService(scanStore, sites, findings, dirs,
-		egress.ScopeFile{Path: cfg.scopeFile, LogDir: cfg.egressLogDir},
-		scan.Config{
-			Proxy: cfg.egressProxy, Poll: workerPoll, Stall: workerStall, Grace: workerGrace,
-			TestRequestsPerSecond: cfg.testRate,
-		})
+	scans, err := scan.NewService(scanStore, sites, findings, dirs, lanes(cfg), scan.Config{
+		Poll: workerPoll, Stall: workerStall, Grace: workerGrace, TestRequestsPerSecond: cfg.testRate,
+	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("set up the scan service: %w", err)
 	}
@@ -355,6 +380,21 @@ func newServer(logger *slog.Logger, cfg config, database *sql.DB) (*http.Server,
 		// the JSON log instead of going to stderr as plain text.
 		ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 	}, scans, nil
+}
+
+// lanes are the scan service's two egresses: each route's scope file and
+// refusal log, with the proxy its jobs name.
+func lanes(cfg config) map[scan.Route]scan.Lane {
+	return map[scan.Route]scan.Lane{
+		scan.RouteDirect: {
+			Scope: egress.ScopeFile{Path: cfg.scopeFile, LogDir: cfg.egressLogDir},
+			Proxy: cfg.egressProxy,
+		},
+		scan.RouteTor: {
+			Scope: egress.ScopeFile{Path: cfg.torScopeFile, LogDir: cfg.egressTorLogDir},
+			Proxy: cfg.egressTorProxy,
+		},
+	}
 }
 
 // noSuchRoute answers a GET under /api/ that no API route takes. A GET is

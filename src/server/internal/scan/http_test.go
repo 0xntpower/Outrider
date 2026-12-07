@@ -105,6 +105,14 @@ const (
 	deleteActive = "Cancel the scan and wait for it to end before deleting it."
 )
 
+// msgLogout is the refusal of a session for a site whose start URLs urls are
+// on a logout path.
+func msgLogout(urls string) string {
+	return "A scan with a session never requests a URL with logout, logoff, signout or signoff in a path segment " +
+		"or query value, and the site has start URLs with one: " + urls + ". Change them, or start the scan " +
+		"without a session."
+}
+
 func sitePath(siteID int64) string {
 	return "/api/v1/sites/" + strconv.FormatInt(siteID, 10) + "/scans"
 }
@@ -119,6 +127,9 @@ func TestCreateScanValidates(t *testing.T) {
 	secure := f.site("Shop", "https://shop.example/")
 	mixed := f.site("Blog", "https://blog.example/", "http://blog.example:8080/feed")
 	signoff := f.site("Corp", "https://corp.example/", "https://corp.example/release-signoff/")
+	// The logout word percent-escaped, which the site decodes and the stored
+	// text hides.
+	escaped := f.site("Escaped", "https://corp.example/release-sign%6Fff/", "https://corp.example/a?do=log%6Fut")
 	const secret = "s3ss10n-Value-7f3a9c"
 	const (
 		noLevel   = "Choose the scan's level, safe or attack."
@@ -152,8 +163,15 @@ func TestCreateScanValidates(t *testing.T) {
 				mixed.URLs[1] + ". Change them to https, or start the scan without a session."},
 		{"a session on a site with a URL on a logout path", sitePath(signoff.ID),
 			`{"level":"safe","headers":[{"name":"Cookie","value":"sid=` + secret + `"}]}`,
-			http.StatusBadRequest, "A scan with a session never requests a logout path, and these start URLs are on one: " +
-				signoff.URLs[1] + ". Start the scan without a session, or from URLs off that path."},
+			http.StatusBadRequest, msgLogout(signoff.URLs[1])},
+		{"a session on a site with a percent-escaped logout path", sitePath(escaped.ID),
+			`{"level":"safe","headers":[{"name":"Cookie","value":"sid=` + secret + `"}]}`,
+			http.StatusBadRequest, msgLogout(escaped.URLs[0] + ", " + escaped.URLs[1])},
+		{"an unknown route", sitePath(secure.ID), `{"level":"safe","route":"onion"}`, http.StatusBadRequest,
+			msgNoRoute},
+		{"Tor with a session", sitePath(secure.ID),
+			`{"level":"safe","route":"tor","headers":[{"name":"Cookie","value":"sid=` + secret + `"}]}`,
+			http.StatusBadRequest, msgTorSession},
 		{"a body that is not JSON", sitePath(secure.ID), `{"level":`, http.StatusBadRequest,
 			"the request body is not valid JSON"},
 		{"a field the request does not take", sitePath(secure.ID), `{"level":"safe","rate":5000}`,
@@ -174,7 +192,7 @@ func TestCreateScanValidates(t *testing.T) {
 			wantError(t, rec, tc.status, tc.msg)
 		})
 	}
-	for _, st := range []int64{secure.ID, mixed.ID, signoff.ID} {
+	for _, st := range []int64{secure.ID, mixed.ID, signoff.ID, escaped.ID} {
 		if scans, err := f.store.ListForSite(t.Context(), st); err != nil || len(scans) != 0 {
 			t.Fatalf("site %d has %d scans, %v, want none queued", st, len(scans), err)
 		}
@@ -192,8 +210,7 @@ func TestSessionScanOffALogoutPathOnly(t *testing.T) {
 	root := f.site("Shop", "https://corp.example/")
 	session := `"headers":[{"name":"Cookie","value":"sid=1"}]`
 	wantError(t, a.do(http.MethodPost, sitePath(signoff.ID), `{"level":"safe",`+session+`}`), http.StatusBadRequest,
-		"A scan with a session never requests a logout path, and these start URLs are on one: "+
-			signoff.URLs[0]+". Start the scan without a session, or from URLs off that path.")
+		msgLogout(signoff.URLs[0]))
 	if sc := decode[scan.Scan](t, a.do(http.MethodPost, sitePath(signoff.ID), `{"level":"safe"}`), http.StatusCreated); sc.HasSession {
 		t.Fatalf("the scan without a session answered %+v", sc)
 	}
@@ -349,6 +366,7 @@ func TestExportRoute(t *testing.T) {
 		`<h1>Shop &#34;Main&#34;; v2</h1>`,
 		`<li class="url">https://shop.example/</li>`,
 		"<dt>Level</dt><dd>Safe:",
+		"<dt>Route</dt><dd>Direct</dd>",
 		"<dt>Session</dt><dd>No, the scan ran logged out.</dd>",
 		"<dt>Status</dt><dd>Completed</dd>",
 		"by Outrider " + testVersion + "</dd>",
@@ -460,4 +478,55 @@ func TestScanResponsesNeverContainSessionValue(t *testing.T) {
 			t.Fatal("a log line holds the session")
 		}
 	})
+}
+
+// The start body's route is optional: absent is direct, and anything but
+// direct or tor is refused with the message that names the two.
+func TestCreateScanRoute(t *testing.T) {
+	f := newFixture(t)
+	a := f.api()
+	shop := f.site("Shop", "https://shop.example/")
+	for body, want := range map[string]scan.Route{
+		`{"level":"safe"}`:                  scan.RouteDirect,
+		`{"level":"safe","route":"direct"}`: scan.RouteDirect,
+		`{"level":"safe","route":"tor"}`:    scan.RouteTor,
+	} {
+		sc := decode[scan.Scan](t, a.do(http.MethodPost, sitePath(shop.ID), body), http.StatusCreated)
+		if sc.Route != want || get(t, f.store, sc.ID).Route != want {
+			t.Errorf("POST %s answered %+v, want a %v scan stored", body, sc, want)
+		}
+	}
+	for _, body := range []string{
+		`{"level":"safe","route":"onion"}`, `{"level":"safe","route":""}`, `{"level":"safe","route":"Tor"}`,
+	} {
+		wantError(t, a.do(http.MethodPost, sitePath(shop.ID), body), http.StatusBadRequest, msgNoRoute)
+	}
+	wantError(t, a.do(http.MethodPost, sitePath(shop.ID), `{"level":"safe","route":5}`), http.StatusBadRequest,
+		"the request body's route field has the wrong type")
+	if scans, err := f.store.ListForSite(t.Context(), shop.ID); err != nil || len(scans) != 3 {
+		t.Fatalf("site has %d scans, %v, want the three started", len(scans), err)
+	}
+}
+
+// Every answer that carries a scan carries its route.
+func TestScanJSONCarriesRoute(t *testing.T) {
+	f := newFixture(t)
+	a := f.api()
+	shop := f.site("Shop", "https://shop.example/")
+	rec := a.do(http.MethodPost, sitePath(shop.ID), `{"level":"safe","route":"tor"}`)
+	sc := decode[scan.Scan](t, rec, http.StatusCreated)
+	for what, body := range map[string]string{
+		"the start":    rec.Body.String(),
+		"the list":     a.do(http.MethodGet, sitePath(shop.ID), "").Body.String(),
+		"the scan":     a.do(http.MethodGet, scanPath(sc.ID), "").Body.String(),
+		"another scan": a.do(http.MethodPost, sitePath(shop.ID), `{"level":"safe"}`).Body.String(),
+	} {
+		want := `"route":"tor"`
+		if what == "another scan" {
+			want = `"route":"direct"`
+		}
+		if !strings.Contains(body, want) {
+			t.Errorf("%s answered %s, want %s", what, body, want)
+		}
+	}
 }

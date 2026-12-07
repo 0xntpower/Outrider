@@ -80,15 +80,22 @@ func addSite(t *testing.T, d *sql.DB, name string) int64 {
 	return id
 }
 
-// enqueue queues a scan of the site by every bundled scanner, with one start
-// URL per host.
+// enqueue queues a direct scan of the site by every bundled scanner, with one
+// start URL per host.
 func enqueue(t *testing.T, s *scan.Store, siteID int64, level job.Level, session bool, hosts ...string) scan.Scan {
+	t.Helper()
+	return enqueueOn(t, s, siteID, level, scan.RouteDirect, session, hosts...)
+}
+
+// enqueueOn queues a scan of the site on route by every bundled scanner, with
+// one start URL per host.
+func enqueueOn(t *testing.T, s *scan.Store, siteID int64, level job.Level, route scan.Route, session bool, hosts ...string) scan.Scan {
 	t.Helper()
 	urls := make([]string, 0, len(hosts))
 	for _, h := range hosts {
 		urls = append(urls, "https://"+h+"/")
 	}
-	sc, err := s.Enqueue(t.Context(), siteID, level, session, urls, hosts, scanners)
+	sc, err := s.Enqueue(t.Context(), siteID, level, route, session, urls, hosts, scanners)
 	if err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
@@ -186,7 +193,7 @@ func TestEnqueueCreatesPendingRuns(t *testing.T) {
 	shop := addSite(t, d, "Shop")
 	urls := []string{"https://b.example/", "https://a.example/x", "http://b.example:8080/"}
 	before := time.Now().Add(-time.Millisecond)
-	got, err := s.Enqueue(t.Context(), shop, job.Attack, true, urls, []string{"b.example", "a.example", "b.example"}, scanners)
+	got, err := s.Enqueue(t.Context(), shop, job.Attack, scan.RouteDirect, true, urls, []string{"b.example", "a.example", "b.example"}, scanners)
 	after := time.Now()
 	if err != nil {
 		t.Fatalf("Enqueue: %v", err)
@@ -224,7 +231,7 @@ func TestEnqueueCreatesPendingRuns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
-	for _, key := range []string{`"status":"queued"`, `"level":"attack"`, `"has_session":true`, `"queued_at":"`,
+	for _, key := range []string{`"status":"queued"`, `"level":"attack"`, `"route":"direct"`, `"has_session":true`, `"queued_at":"`,
 		`"hosts":["a.example","b.example"]`, `{"scanner":"zap","state":"pending"}`} {
 		if !strings.Contains(string(raw), key) {
 			t.Errorf("scan JSON %s has no %s", raw, key)
@@ -237,7 +244,7 @@ func TestEnqueueCreatesPendingRuns(t *testing.T) {
 	}
 
 	// A scan with no URLs, hosts or scanners has empty lists, never nil.
-	bare, err := s.Enqueue(t.Context(), shop, job.Safe, false, nil, nil, nil)
+	bare, err := s.Enqueue(t.Context(), shop, job.Safe, scan.RouteDirect, false, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("Enqueue with no lists: %v", err)
 	}
@@ -257,14 +264,16 @@ func TestEnqueueIsAtomic(t *testing.T) {
 		name     string
 		siteID   int64
 		level    job.Level
+		route    scan.Route
 		scanners []string
 	}{
-		{"a scanner named twice", shop, job.Safe, []string{zap.Name, nuclei.Name, zap.Name}},
-		{"an unset level", shop, 0, scanners},
-		{"a site that does not exist", shop + 100, job.Safe, scanners},
+		{"a scanner named twice", shop, job.Safe, scan.RouteDirect, []string{zap.Name, nuclei.Name, zap.Name}},
+		{"an unset level", shop, 0, scan.RouteDirect, scanners},
+		{"an unset route", shop, job.Safe, 0, scanners},
+		{"a site that does not exist", shop + 100, job.Safe, scan.RouteDirect, scanners},
 	}
 	for _, tc := range cases {
-		if _, err := s.Enqueue(t.Context(), tc.siteID, tc.level, false, urls, hosts, tc.scanners); err == nil {
+		if _, err := s.Enqueue(t.Context(), tc.siteID, tc.level, tc.route, false, urls, hosts, tc.scanners); err == nil {
 			t.Errorf("Enqueue with %s succeeded", tc.name)
 		}
 	}
@@ -787,9 +796,9 @@ func TestRefusalsRoundTrip(t *testing.T) {
 	}
 }
 
-// TestStatesRoundTripThroughTheDatabase puts every level, status and run
-// state through its CHECKed column and reads it back, so the CHECK lists in
-// 0001_init.sql cannot drift from the Go text forms unseen.
+// TestStatesRoundTripThroughTheDatabase puts every level, route, status and
+// run state through its CHECKed column and reads it back, so the CHECK lists
+// in the migrations cannot drift from the Go text forms unseen.
 func TestStatesRoundTripThroughTheDatabase(t *testing.T) {
 	s, d := newStore(t)
 	shop := addSite(t, d, "Shop")
@@ -804,6 +813,21 @@ func TestStatesRoundTripThroughTheDatabase(t *testing.T) {
 		sc := enqueue(t, s, shop, level, false, "a.example")
 		if got := get(t, s, sc.ID).Level; got != level {
 			t.Fatalf("level %v came back as %v", level, got)
+		}
+	}
+
+	routes := upFrom(scan.RouteDirect)
+	if !slices.Contains(routes, scan.RouteTor) {
+		t.Fatalf("the walk found the routes %v", routes)
+	}
+	for _, route := range routes {
+		sc := enqueueOn(t, s, shop, job.Safe, route, false, "a.example")
+		if got := get(t, s, sc.ID).Route; got != route {
+			t.Fatalf("route %v came back as %v", route, got)
+		}
+		var text string
+		if err := d.QueryRowContext(t.Context(), `SELECT route FROM scans WHERE id = ?`, sc.ID).Scan(&text); err != nil || text != route.String() {
+			t.Fatalf("route %v is stored as %q, %v", route, text, err)
 		}
 	}
 
@@ -870,17 +894,95 @@ func TestStatesRoundTripThroughTheDatabase(t *testing.T) {
 	}
 }
 
-func TestLimitsCoverEveryScannerAndLevel(t *testing.T) {
+func TestLimitsCoverEveryScannerLevelAndRoute(t *testing.T) {
+	routes := upFrom(scan.RouteDirect)
 	for _, name := range scanners {
 		for _, level := range upFrom(job.Safe) {
-			l := scan.LimitsFor(name, level)
-			// Above 1000 a second ZAP reads the rate as no limit at all.
-			if l.Deadline <= 0 || l.Rate.RequestsPerSecond < 1 || l.Rate.RequestsPerSecond > 1000 || l.Rate.Concurrency < 1 {
-				t.Errorf("LimitsFor(%s, %v) = %+v", name, level, l)
+			for _, route := range routes {
+				l := scan.LimitsFor(name, level, route)
+				// Above 1000 a second ZAP reads the rate as no limit at all.
+				if l.Deadline <= 0 || l.Rate.RequestsPerSecond < 1 || l.Rate.RequestsPerSecond > 1000 || l.Rate.Concurrency < 1 {
+					t.Errorf("LimitsFor(%s, %v, %v) = %+v", name, level, route, l)
+				}
+				// Only direct rows grow with the start URLs, and of them not
+				// feroxbuster's Attack row, whose 4 hours are the whole job's.
+				perURL := route == scan.RouteDirect && (name != feroxbuster.Name || level != job.Attack)
+				if l.PerStartURL != perURL {
+					t.Errorf("LimitsFor(%s, %v, %v).PerStartURL = %v, want %v", name, level, route, l.PerStartURL, perURL)
+				}
+				want := l.Deadline
+				if perURL {
+					want *= 3
+				}
+				if got := l.JobDeadline(3); got != want {
+					t.Errorf("LimitsFor(%s, %v, %v).JobDeadline(3) = %v, want %v", name, level, route, got, want)
+				}
 			}
 		}
 	}
-	if l := scan.LimitsFor("w3af", job.Safe); l != (scan.Limits{}) {
-		t.Fatalf("LimitsFor of an unknown scanner = %+v, want none", l)
+	for _, l := range []scan.Limits{scan.LimitsFor("w3af", job.Safe, scan.RouteDirect), scan.LimitsFor(zap.Name, job.Safe, 0)} {
+		if l != (scan.Limits{}) {
+			t.Fatalf("LimitsFor of an unknown scanner or route = %+v, want none", l)
+		}
+	}
+}
+
+func TestEnqueueStoresTheRoute(t *testing.T) {
+	s, d := newStore(t)
+	shop := addSite(t, d, "Shop")
+	got, err := s.Enqueue(t.Context(), shop, job.Attack, scan.RouteTor, false, []string{"https://a.example/"},
+		[]string{"a.example"}, scanners)
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	if got.Route != scan.RouteTor {
+		t.Fatalf("Enqueue = %+v, want a Tor scan", got)
+	}
+	if read := get(t, s, got.ID); !reflect.DeepEqual(read, got) {
+		t.Fatalf("Get = %+v, want what Enqueue returned, %+v", read, got)
+	}
+	if n := count(t, d, `SELECT count(*) FROM scans WHERE id = ? AND route = 'tor'`, got.ID); n != 1 {
+		t.Fatal("the route column does not hold tor")
+	}
+	raw, err := json.Marshal(got)
+	if err != nil || !strings.Contains(string(raw), `"route":"tor"`) {
+		t.Fatalf("scan JSON = %s, %v, want its route", raw, err)
+	}
+}
+
+// New and fixed compare a scan only with an earlier scan of its own route, so
+// a site that blocks Tor never makes its direct findings read as fixed.
+func TestBaselineComparesOneRoute(t *testing.T) {
+	s, d := newStore(t)
+	shop := addSite(t, d, "Shop")
+	endedOn := func(route scan.Route) scan.Scan {
+		t.Helper()
+		sc := enqueueOn(t, s, shop, job.Safe, route, false, "a.example")
+		markRunning(t, s, sc.ID)
+		finish(t, s, sc.ID, scan.Completed, "")
+		return get(t, s, sc.ID)
+	}
+	baseline := func(sc scan.Scan) (int64, bool) {
+		t.Helper()
+		got, ok, err := s.Baseline(t.Context(), sc)
+		if err != nil {
+			t.Fatalf("Baseline(%d): %v", sc.ID, err)
+		}
+		return got.ID, ok
+	}
+	firstDirect := endedOn(scan.RouteDirect)
+	firstTor := endedOn(scan.RouteTor)
+	if id, ok := baseline(firstTor); ok {
+		t.Fatalf("the first Tor scan's baseline = %d, want none, as the only earlier scan is direct", id)
+	}
+	// Each later scan comes after a scan of the other route, which the
+	// route missing from the filter would pick.
+	laterDirect := endedOn(scan.RouteDirect)
+	laterTor := endedOn(scan.RouteTor)
+	if id, ok := baseline(laterDirect); !ok || id != firstDirect.ID {
+		t.Fatalf("the later direct scan's baseline = %d, %v, want %d", id, ok, firstDirect.ID)
+	}
+	if id, ok := baseline(laterTor); !ok || id != firstTor.ID {
+		t.Fatalf("the later Tor scan's baseline = %d, %v, want %d", id, ok, firstTor.ID)
 	}
 }

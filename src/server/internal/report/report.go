@@ -32,16 +32,17 @@ import (
 // export route sends it as a header too.
 const ContentSecurityPolicy = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
 
-// Report is what one scan's report says. Level, Status and each Run's State
-// are in the text form job and scan give them: safe or attack, queued,
-// running, completed, failed or cancelled, and pending, running, completed,
-// failed, cancelled or timed_out. HasSession records only that the scan had a
-// session. The times are UTC, and StartedAt and FinishedAt are zero until the
-// scan starts and ends.
+// Report is what one scan's report says. Level, Route, Status and each Run's
+// State are in the text form job and scan give them: safe or attack, direct
+// or tor, queued, running, completed, failed or cancelled, and pending,
+// running, completed, failed, cancelled or timed_out. HasSession records only
+// that the scan had a session. The times are UTC, and StartedAt and
+// FinishedAt are zero until the scan starts and ends.
 type Report struct {
 	SiteName   string
 	URLs       []string
 	Level      string
+	Route      string
 	HasSession bool
 	Status     string
 	StartedAt  time.Time
