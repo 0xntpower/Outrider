@@ -213,10 +213,16 @@ function ScanForm(props: { site: Site }) {
                 title={levelNames.safe}
                 description="Crawling, passive checks, the nuclei templates not tagged intrusive, the TLS setup, and common paths guessed from a wordlist."
               />
+              {/* Through Tor feroxbuster keeps Safe's wordlist at Attack too
+                  (scan/limits.go), so only the direct route gets the larger one. */}
               <Choice
                 value="attack"
                 title={levelNames.attack}
-                description="Everything in Safe, plus attack payloads such as injection and XSS, and a larger wordlist that also searches each directory it finds."
+                description={
+                  route() === "tor"
+                    ? "Everything in Safe, plus attack payloads such as injection and XSS. Through Tor, feroxbuster keeps Safe's wordlist and searches each directory it finds."
+                    : "Everything in Safe, plus attack payloads such as injection and XSS, and a larger wordlist that also searches each directory it finds."
+                }
               />
             </RadioGroup>
           </div>

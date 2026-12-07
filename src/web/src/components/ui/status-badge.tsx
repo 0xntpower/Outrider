@@ -51,15 +51,20 @@ const marks: Record<FindingMark, { label: string; tone: Tone }> = {
   unknown: { label: "Unknown", tone: "muted" },
 }
 
-/** A scan's status as a chip in its tone. */
-export function ScanStatusBadge(props: { status: ScanStatus }) {
-  return <Badge variant={scanStatuses[props.status].tone}>{scanStatuses[props.status].label}</Badge>
+/** A scan's status as a chip in its tone. A completed scan that was blocked
+ *  or could not reach the site is muted rather than ok, so with the Blocked
+ *  chip beside it the scan never reads as plainly done. A blocked scan of
+ *  any other status keeps its tone. */
+export function ScanStatusBadge(props: { status: ScanStatus; blocked?: boolean }) {
+  const tone = () =>
+    props.blocked && props.status === "completed" ? "muted" : scanStatuses[props.status].tone
+  return <Badge variant={tone()}>{scanStatuses[props.status].label}</Badge>
 }
 
 /** That a scan was blocked or could not reach the site, as a chip beside its
- *  status, which reads Completed for a scan blocked part of the way. Neutral,
- *  as New is: amber is high severity's, and the findings under the scans list
- *  carry severities. */
+ *  status, which reads Completed, muted, for a scan blocked part of the way.
+ *  Neutral, as New is: amber is high severity's, and the findings under the
+ *  scans list carry severities. */
 export function ScanBlockedBadge() {
   return <Badge variant="neutral">Blocked</Badge>
 }

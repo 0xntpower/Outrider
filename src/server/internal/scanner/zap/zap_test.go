@@ -846,10 +846,11 @@ func TestObserveCountsOnlyTheJobsHosts(t *testing.T) {
 }
 
 // A site that answers every path, its start URL included, with one
-// challenge page leaves feroxbuster nothing to count, since its wildcard
-// filter learns the page as the site's answer to a missing path (the
-// feroxbuster adapter's TestObserveOfASiteThatChallengesEveryPath). ZAP
-// filters no answer, so its counts show the block. The fixture is what the
+// challenge page leaves feroxbuster no answer kept, since its wildcard filter
+// learns the page as the site's answer to a missing path, so feroxbuster
+// counts every answer blocked from its statistics instead (the feroxbuster
+// adapter's TestObserveOfASiteThatChallengesEveryPath). ZAP filters no
+// answer, so its own counts show the block too. The fixture is what the
 // statistics script wrote at the end of a Safe plan the pinned ZAP image ran
 // at a throwaway site that answered every request with a 403 and the body of
 // Cloudflare's managed challenge.

@@ -1085,7 +1085,7 @@ func TestSetBlockedOnlyWhileRunning(t *testing.T) {
 	if got := get(t, s, sc.ID); !got.BlockedWarning || got.BlockedReason != reason {
 		t.Fatalf("after SetBlocked the scan is blocked %v with %q, want %q", got.BlockedWarning, got.BlockedReason, reason)
 	}
-	const more = reason + " zap met a challenge or a block in 70% of its 1000 answers."
+	const more = reason + " zap met a challenge or a wall status in 70% of its 1000 answers."
 	if err := s.SetBlocked(t.Context(), sc.ID, more); err != nil {
 		t.Fatalf("SetBlocked again: %v", err)
 	}
