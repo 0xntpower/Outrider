@@ -95,6 +95,20 @@
 # ARG TOR_KEYRING_SHA256, and `make.py pins` holds both to this table. A Tor
 # client below the protocol versions the network requires stops working, so a
 # Tor security release ships as a patch release of its own.
+#
+# The pin breaks every image build, all seven images and not only
+# outrider-tor's, at each Tor release, since the repository then drops the
+# pinned package, and whenever the Tor Project republishes the key file to
+# extend a subkey's expiry, since its SHA-256 then changes. A Tor release
+# shows as apt's
+#
+#   E: Version '<package>' for 'tor' was not found
+#
+# and a republished key as the key's ADD failing its --checksum with
+#
+#   digest mismatch sha256:<new hash>: sha256:<keyring_sha256>
+#
+# Either way, run /scanner-upgrade, which moves the pin.
 
 # nuclei's images are on Docker Hub, tagged by release. The templates are the
 # newest nuclei-templates release when nuclei moves, and templates_sha256 is
@@ -166,9 +180,8 @@ wordlist_safe_sha256 = "47fb86ca6fb3f97e5491161581900d6d99851fb16764eacddf16aa85
 wordlist_attack_sha256 = "1aadf7dafde5ca68f5e5160c9206f7be6f6fc701775cdea30ba01bbb6d8db8ad"
 
 # Tor's Debian package for trixie, from the repository's trixie suite. The
-# signing key's subkey has an expiry date, and the Tor Project extends it by
-# publishing the key file again, so keyring_sha256 moves whenever the file
-# does, even when tor does not.
+# key's signing subkey expires on 2027-11-01, so expect the key file to be
+# republished before then.
 [tor]
 releases = "deb:http://deb.torproject.org/torproject.org"
 channel = "stable"
