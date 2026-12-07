@@ -223,7 +223,7 @@ When Tor stops in the middle of a scan, nothing falls back to your host's addres
 
 On both routes, ZAP and feroxbuster count how many of their answers were walls: a 403, 429 or 503, and for feroxbuster also each answer in a run of 50 or more that are all the same page, as a wall served with a 200 gives. When walls make half or more of at least 50 answers, or of fewer than 50 when every answer was a wall and a probe found a start URL answering with a 403, 429 or 503, the scan gets the warning too.
 
-feroxbuster also counts the requests that got no answer at all, a timeout or a refused connection, as a site that stopped answering or an egress that went down leaves. When they make half or more of at least 50 requests, the scan gets the warning, which says so, for example "feroxbuster got no answer to 97% of its 1200 requests." It counts them only in a run that finished, since a run stopped at its time limit or by a cancel writes no totals.
+feroxbuster also counts the requests that got no answer at all, a timeout or a refused connection, as a site that stopped answering or an egress that went down leaves. When they make half or more of at least 50 requests, the scan gets the warning, which says so, for example "feroxbuster got no answer to 97% of its 1200 requests." It counts them only in a run that finished, since a run stopped at its time limit or by a cancel writes no totals. A feroxbuster run that got no answer at all, as one whose route was down from its first request does, fails with "feroxbuster got no answer from the site", however few requests it sent, so the paths an earlier scan found never read as fixed.
 
 What this cannot catch, on either route unless it says otherwise:
 

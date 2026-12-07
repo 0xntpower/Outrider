@@ -506,6 +506,11 @@ func (s *Service) sampleExits(ctx context.Context, r *running) {
 // again, so a single failed ask never ends a scan. A scan the owner cancelled
 // is left to end cancelled. A stop of the worker, before the ask or during
 // it, is errStopping, never Tor not ready.
+//
+// The ask is torReady's, a control socket that cannot answer being Tor not
+// ready, without its line per failed ask: an outage is logged once as it
+// starts, with the first ask's error, and once as it ends, here when Tor is
+// ready again and in endTor when the scan ends first.
 func (s *Service) watchTor(ctx context.Context, r *running) error {
 	if r.cancelled {
 		return nil
@@ -513,13 +518,13 @@ func (s *Service) watchTor(ctx context.Context, r *running) error {
 	if ctx.Err() != nil {
 		return errStopping
 	}
-	ready := s.torReady(ctx, "scan_id", r.scan.ID)
+	ready, err := s.tor.Ready(ctx)
 	if ctx.Err() != nil {
 		return errStopping
 	}
 	now := time.Now()
 	switch {
-	case ready:
+	case err == nil && ready:
 		if !r.torDown.IsZero() {
 			slog.InfoContext(ctx, "Tor is ready again", "scan_id", r.scan.ID, "down_for", now.Sub(r.torDown))
 			r.torDown = time.Time{}
@@ -527,8 +532,11 @@ func (s *Service) watchTor(ctx context.Context, r *running) error {
 		return nil
 	case r.torDown.IsZero():
 		r.torDown = now
-		slog.WarnContext(ctx, "Tor is not ready mid-scan, and the scan fails if it stays so", "scan_id", r.scan.ID,
-			"limit", torDownLimit)
+		attrs := []any{"scan_id", r.scan.ID, "limit", torDownLimit}
+		if err != nil {
+			attrs = append(attrs, "error", err)
+		}
+		slog.WarnContext(ctx, "Tor is not ready mid-scan, and the scan fails if it stays so", attrs...)
 		return nil
 	case now.Sub(r.torDown) < torDownLimit:
 		return nil
@@ -785,9 +793,14 @@ func (s *Service) end(ctx context.Context, r *running, cause error) {
 // also clears Tor's DNS cache, so the next scan meets nothing of this one's.
 // Both run under a context the worker's stop does not end, so a scan
 // abandoned at the stop gets them too, each bounded by the Tor client's own
-// timeout.
+// timeout. A scan that ends during an outage watchTor saw logs the outage's
+// end here.
 func (s *Service) endTor(ctx context.Context, r *running, vanished bool) {
 	ctx = context.WithoutCancel(ctx)
+	if !r.torDown.IsZero() {
+		slog.WarnContext(ctx, "Tor was still not ready when the scan ended", "scan_id", r.scan.ID,
+			"down_for", time.Since(r.torDown))
+	}
 	if r.isolation != "" && !vanished {
 		s.sampleExits(ctx, r)
 	}

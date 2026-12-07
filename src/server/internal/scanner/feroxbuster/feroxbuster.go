@@ -335,6 +335,20 @@ type output struct {
 	stats     *statistics
 }
 
+// errNoAnswer fails a finished run that sent requests and got no answer to
+// any (output.noAnswer).
+var errNoAnswer = errors.New("feroxbuster got no answer from the site")
+
+// noAnswer reports whether o is a finished run's that sent requests and got
+// no answer to any: it kept no response, and its statistics count every
+// request an error. A route dead before the first request leaves this, since
+// feroxbuster then ends at once, exit code 0, after one request and "Could
+// not connect to any target provided" on stderr, as does a site that refused
+// or timed out every request.
+func (o output) noAnswer() bool {
+	return o.stats != nil && len(o.responses) == 0 && o.stats.Requests > 0 && o.stats.Errors >= o.stats.Requests
+}
+
 // minBlockRun is the fewest answers in a row among one host's kept answers
 // that are a wall rather than paths the site has: each a 403, a 429 or a 503,
 // or each the same page (samePage). feroxbuster keeps an answer only when it
@@ -356,11 +370,17 @@ const minBlockRun = 50
 // as readResults does, and returns the findings of every line it read, with
 // an error for each line it could not read or take, an unfinished last line
 // of a run stopped as it wrote one among them, since a path the run found
-// may be lost with it.
+// may be lost with it. A finished run that got no answer at all (noAnswer) is
+// errNoAnswer with no findings, which the runner ends failed: it reached
+// nothing of the site, and a run that completed with no findings would make
+// every path an earlier scan found read as fixed.
 func (Adapter) Findings(_ context.Context, _ job.Job, work string) ([]finding.Finding, error) {
 	out, err := readResults(work, false)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
+	}
+	if out.noAnswer() {
+		return nil, errors.Join(errNoAnswer, err)
 	}
 	errs := []error{err}
 	rs := out.responses
