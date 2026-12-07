@@ -366,15 +366,18 @@ func (a *alert) finding(host string) (finding.Finding, error) {
 // passive scanner adds to them for each answer it reads from ZAP's history,
 // which holds every answer to the spiders, the Client Spider's browser
 // included, and few of the active scan's, since a plan run from the command
-// line keeps the rest out of it. Blocked counts the 403s, a Cloudflare
-// challenge among them, and the 429s. ZAP filters no answer, so a site that
+// line keeps the rest out of it. Blocked counts the walls' statuses: 403, a
+// Cloudflare challenge among them, 429, and 503, which Cloudflare's older
+// interstitial and rate limits answer with. A 502 is egress's own answer, so
+// it counts as an answer but no wall. ZAP filters no answer, so a site that
 // answers every path with one challenge page shows here as every answer
 // blocked. A site of another host, such as a third party a page's script
 // came from, is left out.
 //
-// A run the runner stopped, or a plan that ended before the script ran,
-// leaves no statistics. That, or statistics it cannot read, is an error,
-// never a run that got no answers.
+// The plan writes the statistics once its crawls and passive scan are done
+// and again at its end, so a run the runner stops in its active scan still
+// leaves the crawls' answers. A run stopped before the first write, or
+// statistics it cannot read, is an error, never a run that got no answers.
 func (Adapter) Observe(_ context.Context, j job.Job, work string) (job.Observations, error) {
 	_, hosts, err := contextURLs(j.URLs)
 	if err != nil {
@@ -411,7 +414,8 @@ func (Adapter) Observe(_ context.Context, j job.Job, work string) (job.Observati
 				return job.Observations{}, fmt.Errorf("the statistic %q of %s is not a count of a status", name, site)
 			}
 			a.Total += n
-			if status == http.StatusForbidden || status == http.StatusTooManyRequests {
+			switch status {
+			case http.StatusForbidden, http.StatusTooManyRequests, http.StatusServiceUnavailable:
 				a.Blocked += n
 			}
 		}

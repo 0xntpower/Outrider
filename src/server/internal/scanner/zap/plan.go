@@ -109,9 +109,11 @@ type replacerRule struct {
 // session, the traditional spider, at Attack the Client Spider, which crawls
 // with a browser, once from each start URL, a wait for the passive scan, a
 // script that writes how many records the passive scan has left
-// (passiveLeftJobs), the active scan at Attack, the report, and a script that
-// writes how many answers of each status ZAP got (answersJobs), the last two
-// run even when the plan stops early.
+// (passiveLeftJobs), a script that writes how many answers of each status ZAP
+// has got so far (answersJobs), the active scan at Attack, the report, and
+// the answers' script again, the last two run even when the plan stops early.
+// The first write keeps the crawls' answers for a run the runner stops in its
+// active scan, which never reaches the second.
 //
 // Every job has a time limit, and so has the plan. Together they fit in the
 // time to the job's deadline less two minutes, which are left to ZAP to start
@@ -185,6 +187,7 @@ func Plan(j job.Job, work string) ([]byte, error) {
 	}
 	p.Jobs = append(p.Jobs, planJob{Type: "passiveScan-wait", Parameters: &jobParameters{MaxDuration: t.passive}})
 	p.Jobs = append(p.Jobs, passiveLeftJobs(work)...)
+	p.Jobs = append(p.Jobs, answersJobs(work, "outrider-answers-crawled", false)...)
 	if attack {
 		// Every rule of ZAP's default policy runs, the DOM XSS rule 40026
 		// among them, which drives the image's Firefox. Firefox never
@@ -203,7 +206,7 @@ func Plan(j job.Job, work string) ([]byte, error) {
 		ReportDir:  work,
 		ReportFile: reportFile,
 	}})
-	p.Jobs = append(p.Jobs, answersJobs(work)...)
+	p.Jobs = append(p.Jobs, answersJobs(work, "outrider-answers", true)...)
 	b, err := json.Marshal(p)
 	if err != nil {
 		return nil, fmt.Errorf("encode the plan: %w", err)
@@ -229,9 +232,10 @@ func passiveLeftJobs(work string) []planJob {
 // image's Graal.js, which writes to answersFile in work ZAP's in-memory
 // statistics of each site's answers by status, as a JSON object of each site
 // (scheme://host, and a port its scheme does not imply) to an object of its
-// counters, each stats.code.<status> with its count, which Observe reads. Both
-// jobs run even when the plan stops early, as the report does.
-func answersJobs(work string) []planJob {
+// counters, each stats.code.<status> with its count, which Observe reads. The
+// script is added to ZAP as name, a name of its own for each write, and both
+// jobs run even when the plan stops early when always is set.
+func answersJobs(work, name string, always bool) []planJob {
 	script := "var stats = Java.type('org.parosproxy.paros.control.Control').getSingleton().getExtensionLoader()" +
 		".getExtension('ExtensionStats').getInMemoryStats()\n" +
 		"var sites = stats.getAllSiteStats('" + statsCodePrefix + "').entrySet().iterator()\n" +
@@ -247,7 +251,7 @@ func answersJobs(work string) []planJob {
 		"  out[site.getKey()] = codes\n" +
 		"}\n" +
 		"Java.type('java.nio.file.Files').writeString(Java.type('java.nio.file.Path').of(" + scriptPath(work, answersFile) + "), JSON.stringify(out))\n"
-	return scriptJobs("outrider-answers", script, true)
+	return scriptJobs(name, script, always)
 }
 
 // scriptJobs returns the jobs that add script, a standalone script in the

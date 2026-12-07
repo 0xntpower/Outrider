@@ -7,8 +7,8 @@
 // since the scan network resolves none. feroxbuster's own scope, each target's
 // host, keeps it to the job's hosts. It writes each response it keeps to a
 // JSONL file in the work directory as it goes, so a run that is stopped still
-// leaves what it found, and Observe counts those answers and the 403s and
-// 429s among them.
+// leaves what it found, and Observe counts those answers and the ones a
+// wall gave.
 //
 // A Safe job requests the words of SecLists' common.txt in each start URL's
 // directory alone. An Attack job adds those of raft-small-words.txt, which
@@ -292,10 +292,10 @@ func (Adapter) ExitOK(code int) bool {
 	return code == 0
 }
 
-// result is the part of one line of feroxbuster's results that Findings and
-// Observe take, and the line's number. The response's headers, which can echo
-// what the request sent, are never read, nor is the configuration line the
-// results open with, which holds the session.
+// result is the part of one response line of feroxbuster's results that
+// Findings and Observe take, and the line's number. The response's headers,
+// which can echo what the request sent, are never read, nor is the
+// configuration line the results open with, which holds the session.
 type result struct {
 	Type          string `json:"type"`
 	URL           string `json:"url"`
@@ -304,35 +304,58 @@ type result struct {
 	Status        int    `json:"status"`
 	Method        string `json:"method"`
 	ContentLength int64  `json:"content_length"`
+	WordCount     int    `json:"word_count"`
 	line          int
 }
 
-// minBlockRun is the fewest answers in a row, each a 403 or a 429, that are a
-// block rather than paths the site refused. feroxbuster learns the site's
-// answer to a missing path from its probes as each directory starts, and
-// filters it. A site that starts refusing every request after that, as a WAF
-// or a challenge does once it blocks the scan, turns each word left into a
-// 403 in the results, thousands on a real site, while the paths a site
-// refuses by a rule the probes did not learn are few and seldom all in a
-// row. feroxbuster's own auto-bail waits for 50 requests before it judges a
-// directory by its 403s.
+// statistics is the part of feroxbuster's statistics line, which only a
+// finished run writes, that Observe takes. Each count is of every request the
+// run made, its probes' included, whatever its filters then kept. requests
+// also counts the requests that got no answer, which errors counts alone.
+type statistics struct {
+	Requests   int `json:"requests"`
+	Errors     int `json:"errors"`
+	Status403s int `json:"status_403s"`
+	Status429s int `json:"status_429s"`
+	Status503s int `json:"status_503s"`
+}
+
+// output is what Findings and Observe read of the results: the responses
+// feroxbuster kept, in the order it wrote them, and the statistics of a
+// finished run, nil for a run the runner stopped.
+type output struct {
+	responses []result
+	stats     *statistics
+}
+
+// minBlockRun is the fewest answers in a row among one host's kept answers
+// that are a wall rather than paths the site has: each a 403, a 429 or a 503,
+// or each the same page (samePage). feroxbuster keeps an answer only when it
+// differs from what its probes, as each directory starts, learned as the
+// site's answer to a missing path, so the kept answers of a site that lets
+// the scan through are its real paths, few, and seldom 50 refusals, or 50 of
+// one page, with nothing else between. A site that walls the scan off after a
+// directory's probes makes each word left in that directory a kept answer of
+// one kind, thousands on a real site. 50 is a judgment, not a measured edge:
+// feroxbuster's own auto-bail judges a directory once it has made 50
+// requests, by the share of them that were 403s or 429s.
 const minBlockRun = 50
 
 // Findings reads the paths feroxbuster found from the results it left in
 // work, one finding of RuleDiscovered or RuleSensitive per response that shows
-// a path exists, merged by finding.Collapse into one a rule and host. A run of
-// minBlockRun or more answers in a row that are each a 403 or a 429 is a
-// block, and none of its answers is a finding, though Observe counts each. A
-// missing file is a run that found nothing. It reads the results as responses
-// does, and returns the findings of every line it read, with an error for
-// each line it could not read or take.
+// a path exists, merged by finding.Collapse into one a rule and host. An
+// answer of a wall (walls) is no finding, though Observe counts it as
+// blocked. A missing file is a run that found nothing. It reads the results
+// as readResults does, and returns the findings of every line it read, with
+// an error for each line it could not read or take.
 func (Adapter) Findings(_ context.Context, _ job.Job, work string) ([]finding.Finding, error) {
-	rs, err := responses(work)
+	out, err := readResults(work)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
 	errs := []error{err}
-	walled := blockRuns(rs)
+	rs := out.responses
+	walled := walls(rs)
 	var found []finding.Finding
 	for i := range rs {
 		if walled[i] {
@@ -351,64 +374,78 @@ func (Adapter) Findings(_ context.Context, _ job.Job, work string) ([]finding.Fi
 }
 
 // Observe counts the answers feroxbuster kept in its results in work, read as
-// responses reads them: each response, the start URL's own among them, and
-// of those the 403s, a Cloudflare challenge among them, and the 429s as
-// blocked. It counts the response lines alone, which a run the runner stopped
-// leaves as a finished one does, since feroxbuster writes and flushes each
-// line as it goes, while its statistics come only at the end of a finished
-// run.
+// readResults reads them: each response, the start URL's own among them, and
+// as blocked each 403, a Cloudflare challenge among them, 429 and 503, the
+// statuses a wall answers with, and each answer of a wall (walls), which a
+// wall served with a 200 makes of every word left. A 502 is egress's own
+// answer, an answer but no wall. It counts the response lines, which a run
+// the runner stopped leaves as a finished one does, since feroxbuster writes
+// and flushes each line as it goes.
 //
-// The counts leave out the answers feroxbuster's wildcard filter dropped, the
-// page its probes learned as the site's answer to a missing path, so a site
-// that answers 403 to every path it lacks, as S3 behind CloudFront does,
-// counts its real paths and few blocked answers. That filter is also the
-// counts' limit. A site that answers every path, its start URL too, with one
-// challenge page leaves no answer at all, since the probes learned the page:
-// feroxbuster 2.14.0 writes none of its wildcard decisions to its results,
-// and its statistics count each status's answers filtered or not, so the
-// results cannot tell that site from S3. Its counts are then zero, which show
-// nothing either way, and the block shows in ZAP's counts and in the scan's
-// probes of its start URLs. A block that starts after a directory's probes
-// counts each answer the rest of that directory gets, a 403 each, but a
-// directory whose probes ran during the block learns its page and leaves its
-// answers out, so a block that starts as a directory ends shows little here.
+// The counts leave out the answers feroxbuster's wildcard filter dropped,
+// the page its probes learned as the site's answer to a missing path, so a
+// site that answers 403 to every path it lacks, as S3 behind CloudFront
+// does, counts its real paths and few blocked answers. A site that answers
+// every path, its start URL too, with one page keeps no answer at all, since
+// the probes learned that page, and feroxbuster 2.14.0 writes none of its
+// wildcard decisions to its results. A finished run that kept no answer is
+// counted from its statistics instead: every request that got an answer, and
+// as blocked its 403s, 429s and 503s, filtered or not. A site that challenges
+// every path then counts every answer blocked, as does one that refuses every
+// path, its home page too, which no scan gets past either. A run the runner
+// stopped with no answer kept has no statistics, and its counts are zero,
+// which show nothing either way.
+//
+// A block that starts after a directory's probes counts each answer the rest
+// of that directory gets, but a directory whose probes ran during the block
+// learns its page and leaves its answers out, so a block that starts as a
+// directory ends shows little here.
 //
 // A missing results file, or a line it cannot read, is an error, never a run
 // that got no answers.
 func (Adapter) Observe(_ context.Context, _ job.Job, work string) (job.Observations, error) {
-	rs, err := responses(work)
+	out, err := readResults(work)
 	if err != nil {
 		return job.Observations{}, err
 	}
+	rs := out.responses
+	if len(rs) == 0 && out.stats != nil {
+		s := out.stats
+		return job.Observations{Answers: &job.Answers{
+			Total:   s.Requests - s.Errors,
+			Blocked: s.Status403s + s.Status429s + s.Status503s,
+		}}, nil
+	}
+	walled := walls(rs)
 	a := job.Answers{Total: len(rs)}
 	for i := range rs {
-		if blocked(rs[i].Status) {
+		if walled[i] || blocked(rs[i].Status) {
 			a.Blocked++
 		}
 	}
 	return job.Observations{Answers: &a}, nil
 }
 
-// responses returns the response lines of the results feroxbuster left in
-// work, in the order it wrote them, each with its line number, but those it
-// marks as its wildcard, which are no answer of the site's. Of a file larger
-// than maxResultsSize it reads the lines in the first maxResultsSize bytes,
-// and leaves out the line the limit cuts, since the step says the run ended
-// short (shortResults). Its error joins one for each line that is not JSON,
-// and one for a line over maxResultLine, which ends the read. A missing file
-// is an error that wraps fs.ErrNotExist.
-func responses(work string) ([]result, error) {
+// readResults reads the results feroxbuster left in work: each response it
+// kept, with its line number, but those it marks as its wildcard, which are no
+// answer of the site's, and its statistics. Of a file larger than
+// maxResultsSize it reads the lines in the first maxResultsSize bytes, and
+// leaves out the line the limit cuts, since the step says the run ended short
+// (shortResults). Its error joins one for each line that is not JSON or holds
+// statistics it cannot read, and one for a line over maxResultLine, which ends
+// the read. A missing file is an error that wraps fs.ErrNotExist.
+func readResults(work string) (output, error) {
 	f, err := os.Open(filepath.Join(work, resultsFile))
 	if err != nil {
-		return nil, fmt.Errorf("open the results: %w", err)
+		return output{}, fmt.Errorf("open the results: %w", err)
 	}
 	defer f.Close()
 	stat, err := f.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("stat the results: %w", err)
+		return output{}, fmt.Errorf("stat the results: %w", err)
 	}
 	var (
-		rs   []result
+		out  output
 		errs []error
 	)
 	lines := bufio.NewScanner(io.LimitReader(f, maxResultsSize))
@@ -422,19 +459,27 @@ func responses(work string) ([]result, error) {
 			errs = append(errs, fmt.Errorf("%s, line %d: not a JSON object: %w", resultsFile, n, err))
 			continue
 		}
-		if r.Type == "response" && !r.Wildcard {
+		switch {
+		case r.Type == "response" && !r.Wildcard:
 			r.line = n
-			rs = append(rs, r)
+			out.responses = append(out.responses, r)
+		case r.Type == "statistics":
+			var s statistics
+			if err := json.Unmarshal(lines.Bytes(), &s); err != nil {
+				errs = append(errs, fmt.Errorf("%s, line %d: the statistics: %w", resultsFile, n, err))
+				continue
+			}
+			out.stats = &s
 		}
 	}
 	if err := lines.Err(); err != nil {
 		errs = append(errs, fmt.Errorf("read %s: %w", resultsFile, err))
 	}
-	return rs, errors.Join(errs...)
+	return out, errors.Join(errs...)
 }
 
 // dropCutLine splits lines as bufio.ScanLines does, but drops the last line
-// when no line break ends it: the end of what responses reads of a file
+// when no line break ends it: the end of what readResults reads of a file
 // larger than maxResultsSize, where the limit cuts that line.
 func dropCutLine(data []byte, atEOF bool) (int, []byte, error) {
 	if atEOF && len(data) > 0 && bytes.IndexByte(data, '\n') < 0 {
@@ -443,30 +488,78 @@ func dropCutLine(data []byte, atEOF bool) (int, []byte, error) {
 	return bufio.ScanLines(data, atEOF)
 }
 
-// blockRuns reports which of rs, the answers in the order feroxbuster wrote
-// them, lie in a run of minBlockRun or more answers in a row that are each a
-// 403 or a 429.
-func blockRuns(rs []result) []bool {
-	in := make([]bool, len(rs))
-	start := 0
-	for i := range len(rs) + 1 {
-		if i < len(rs) && blocked(rs[i].Status) {
-			continue
+// walls reports which of rs, the answers in the order feroxbuster wrote
+// them, stand in a wall: minBlockRun or more answers in a row among one
+// host's, each a 403, a 429 or a 503, or each the same page (samePage). Each
+// host's answers are taken alone, so another host's between them never break
+// up a run. Answers whose URL does not parse, which finding reports, go
+// together.
+func walls(rs []result) []bool {
+	walled := make([]bool, len(rs))
+	byHost := make(map[string][]int)
+	for i := range rs {
+		host := ""
+		if u, err := url.Parse(rs[i].URL); err == nil {
+			host = finding.NormalizeHost(u.Hostname())
 		}
-		if i-start >= minBlockRun {
-			for k := start; k < i; k++ {
-				in[k] = true
-			}
-		}
-		start = i + 1
+		byHost[host] = append(byHost[host], i)
 	}
-	return in
+	for _, at := range byHost {
+		markRuns(rs, at, refusals, walled)
+		markRuns(rs, at, samePage, walled)
+	}
+	return walled
 }
 
-// blocked reports whether status is an answer that refused the request: a
-// 403, as a Cloudflare challenge is, or a 429.
+// markRuns sets walled for each answer of rs at at, one host's in the order
+// they were written, that stands in a run of minBlockRun or more in which
+// each answer is alike to the run's first.
+func markRuns(rs []result, at []int, alike func(first, next *result) bool, walled []bool) {
+	for start := 0; start < len(at); {
+		end := start + 1
+		for end < len(at) && alike(&rs[at[start]], &rs[at[end]]) {
+			end++
+		}
+		if end-start >= minBlockRun {
+			for _, i := range at[start:end] {
+				walled[i] = true
+			}
+		}
+		start = end
+	}
+}
+
+// refusals reports whether first and next are both answers a wall gives
+// (blocked), whatever their pages.
+func refusals(first, next *result) bool {
+	return blocked(first.Status) && blocked(next.Status)
+}
+
+// samePage reports whether next is the page first is, by the marks
+// feroxbuster's wildcard filter compares, its status, length and word count,
+// as a wall's own page served with a 200 is for every word. A redirect is
+// none: nginx answers each directory it has with one redirect page, to the
+// path with a slash, so a site of many directories would make a run of them.
+func samePage(first, next *result) bool {
+	return !redirect(first.Status) && first.Status == next.Status &&
+		first.ContentLength == next.ContentLength && first.WordCount == next.WordCount
+}
+
+// blocked reports whether status is one a wall answers with: a 403, as a
+// Cloudflare challenge is, a 429, or a 503, which Cloudflare's older
+// interstitial and rate limits answer with. A 502 is egress's own answer when
+// it cannot reach the site, and no wall.
 func blocked(status int) bool {
-	return status == http.StatusForbidden || status == http.StatusTooManyRequests
+	switch status {
+	case http.StatusForbidden, http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		return true
+	}
+	return false
+}
+
+// redirect reports whether status is a 3xx.
+func redirect(status int) bool {
+	return status >= 300 && status < 400
 }
 
 // finding returns the finding of r, and whether it is one: a response that
