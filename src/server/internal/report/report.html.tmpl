@@ -75,7 +75,8 @@ tbody th { font-weight: 600 }
 {{else}}{{with incomplete .Runs}}<p class="notice">{{.}} of {{len $.Runs}} scanners did not complete, so this report may be missing findings.</p>
 {{end}}{{end}}<dl class="facts">
 <dt>Start URLs</dt><dd><ul class="plain">{{range .URLs}}<li class="url">{{.}}</li>{{end}}</ul></dd>
-<dt>Level</dt><dd>{{if eq .Level "safe"}}Safe: crawling, passive checks, the nuclei templates not tagged intrusive, and the TLS setup.{{else if eq .Level "attack"}}Attack: everything in Safe, plus active attack payloads such as injection and XSS.{{else}}{{.Level}}{{end}}</dd>
+<dt>Level</dt><dd>{{if eq .Level "safe"}}Safe: crawling, passive checks, the nuclei templates not tagged intrusive, the TLS setup, and common paths guessed from a wordlist.{{else if and (eq .Level "attack") (eq .Route "tor")}}Attack: everything in Safe, plus active attack payloads such as injection and XSS. Through Tor, feroxbuster uses Safe's wordlist and searches each directory it finds.{{else if eq .Level "attack"}}Attack: everything in Safe, plus active attack payloads such as injection and XSS, and a larger wordlist that also searches each directory it finds.{{else}}{{.Level}}{{end}}</dd>
+<dt>Route</dt><dd>{{if eq .Route "direct"}}Direct{{else if eq .Route "tor"}}Through Tor{{else}}{{.Route}}{{end}}</dd>
 <dt>Session</dt><dd>{{if .HasSession}}Yes, the scan ran logged in. The session itself is not in this report.{{else}}No, the scan ran logged out.{{end}}</dd>
 <dt>Status</dt><dd>{{sentence .Status}}</dd>
 <dt>Started</dt><dd>{{when .StartedAt}}</dd>
@@ -89,11 +90,20 @@ tbody th { font-weight: 600 }
 <table>
 <thead><tr><th scope="col">Scanner</th><th scope="col">Version</th><th scope="col">Result</th><th scope="col">Details</th></tr></thead>
 <tbody>
-{{range .Runs}}<tr{{if not (done .)}} class="unfinished"{{end}}><th scope="row">{{.Scanner}}</th><td>{{.Version}}</td><td class="result">{{sentence .State}}</td><td>{{.Error}}</td></tr>
+{{range .Runs}}<tr{{if not (done .)}} class="unfinished"{{end}}><th scope="row">{{.Scanner}}</th><td>{{.Version}}</td><td class="result">{{sentence .State}}</td><td class="text">{{.Error}}</td></tr>
 {{end}}</tbody>
 </table>
 </section>
-{{if .CoverageWarning}}<section>
+{{if .BlockedWarning}}<section>
+<h2>Blocked</h2>
+<p class="notice">This scan was blocked or could not reach the site, so its findings may not be all the site has.</p>
+<p class="text">{{.BlockedReason}}</p>
+</section>
+{{end}}{{if .CertificateChanged}}<section>
+<h2>Certificate changed</h2>
+<p class="notice">The certificate this scan saw differs from the one the site's earlier scans saw. A renewal does this, and so can a Tor exit that intercepts the connection, so check when the site's certificate was issued.</p>
+</section>
+{{end}}{{if .Refusals}}<section>
 <h2>Coverage cut short</h2>
 <p class="notice">Outrider kept the scan to the site's own hosts, and refused or could not reach the destinations below, so what they serve was not scanned.</p>
 <table>
@@ -103,9 +113,19 @@ tbody th { font-weight: 600 }
 {{end}}</tbody>
 </table>
 </section>
+{{end}}{{with .ThirdParty}}<section>
+<h2>Not fetched from other sites</h2>
+<p>Outrider scans only the site's own hosts, so it did not fetch what the site's pages load from these other sites, such as fonts and analytics. These alone do not cut the scan's coverage. A start URL that redirects to another site does. Outrider checks for that as a scan without a session starts, and lists what it finds under Coverage cut short.</p>
+<table>
+<thead><tr><th scope="col">Host</th><th scope="col">Port</th></tr></thead>
+<tbody>
+{{range .}}<tr><td class="url">{{.Host}}</td><td>{{.Port}}</td></tr>
+{{end}}</tbody>
+</table>
+</section>
 {{end}}<section>
 <h2 id="findings">Findings</h2>
-{{with .Findings}}<p>{{len .}} {{if eq (len .) 1}}finding{{else}}findings{{end}}.</p>{{else}}<p>No findings.</p>{{end}}
+{{with .Findings}}<p>{{len .}} {{if eq (len .) 1}}finding{{else}}findings{{end}}.</p>{{else}}{{if .BlockedWarning}}<p>No findings, but this scan was blocked or could not reach the site (see Blocked).</p>{{else if .Refusals}}<p>No findings, but this scan could not reach all of the site (see Coverage cut short).</p>{{else}}<p>No findings.</p>{{end}}{{end}}
 {{with .DismissedCount}}<p>{{.}} dismissed {{if eq . 1}}finding is{{else}}findings are{{end}} not listed.</p>
 {{end}}{{range .Findings}}<article class="finding {{.Severity}}">
 <h3><span class="sev">{{sentence .Severity.String}}</span> {{.Title}}</h3>

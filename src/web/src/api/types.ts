@@ -28,6 +28,10 @@ export interface Site {
 /** How hard a scan hits the site. */
 export type Level = "safe" | "attack"
 
+/** How a scan's requests leave: from this server's own address, or through
+ *  Tor exits. */
+export type Route = "direct" | "tor"
+
 /** Where a scan stands. */
 export type ScanStatus = "queued" | "running" | "completed" | "failed" | "cancelled"
 
@@ -46,37 +50,60 @@ export interface Run {
 }
 
 /** One scan of a site. urls and hosts are the site's as they were when the
- *  scan was queued. */
+ *  scan was queued. blocked_reason says why the scan reads as blocked, in
+ *  sentences for the owner, and is empty when it does not. blocked_warning
+ *  is set whenever it is not empty, on a scan of any status. */
 export interface Scan {
   id: number
   site_id: number
   level: Level
+  route: Route
   has_session: boolean
   urls: string[]
   hosts: string[]
   status: ScanStatus
   error?: string
+  blocked_warning: boolean
+  blocked_reason: string
   queued_at: string
   started_at?: string
   finished_at?: string
   runs: Run[]
 }
 
-/** A destination egress refused or could not reach during a scan: once per
- *  host, port and reason. A start URL's host and port egress could not
- *  connect to has the reason unreachable. */
+/** A destination egress refused or could not reach during a scan, once per
+ *  host, port and reason, or a host on another site that a start URL
+ *  redirects to. A start URL's host and port egress could not connect to has
+ *  the reason unreachable, and a redirect's reason names the start URL. */
 export interface Refusal {
   host: string
   port: number
   reason: string
 }
 
-/** A scan as its page shows it. refusals are sorted by host, port and
- *  reason, and coverage_warning is set when there is any, since each one is
- *  part of what the site serves that the scanners could not reach. */
+/** A Tor exit a Tor scan's circuits used. address is empty for an exit that
+ *  had left Tor's consensus when Outrider asked for it. */
+export interface Exit {
+  fingerprint: string
+  nickname: string
+  address: string
+}
+
+/** A scan as its page shows it. refusals are the destinations that cut the
+ *  scan's coverage, each part of what the site serves that the scanners
+ *  could not reach, and coverage_warning is set when there is any.
+ *  third_party are the hosts of other sites egress refused, the fonts,
+ *  analytics and CDN files a page asks for, which never set the warning.
+ *  Both are sorted by host, port and reason. certificate_changed is set when
+ *  the site's certificate differs from the one its earlier scans saw, on
+ *  either route. exits are the Tor exits a Tor scan used, in the order first
+ *  seen, and empty for a direct scan. */
 export interface ScanView extends Scan {
   refusals: Refusal[]
+  third_party: Refusal[]
   coverage_warning: boolean
+  certificate_changed: boolean
+  exits: Exit[]
 }
 
 /** How serious a finding is, most serious first. */
@@ -128,16 +155,21 @@ export interface MarkedFinding extends Finding {
 /** A scan's findings as its page shows them, in the server's order: by
  *  severity, most severe first, then title and host. fixed holds the
  *  baseline's findings this scan no longer has, in the same order.
- *  baseline_scan_id is left out when has_baseline is false. */
+ *  baseline_scan_id is left out when has_baseline is false. coverage_warning
+ *  is the scan's: set when egress refused or could not reach part of the
+ *  site, so what the scan did not find again may only have been out of its
+ *  reach. */
 export interface FindingsView {
   has_baseline: boolean
   baseline_scan_id?: number
   findings: MarkedFinding[]
   fixed: Finding[]
   dismissed_count: number
+  coverage_warning: boolean
 }
 
 const levels: readonly string[] = ["safe", "attack"] satisfies Level[]
+const routes: readonly string[] = ["direct", "tor"] satisfies Route[]
 const severities: readonly string[] = [
   "critical",
   "high",
@@ -228,11 +260,14 @@ export function isScan(value: unknown): value is Scan {
     typeof value.id === "number" &&
     typeof value.site_id === "number" &&
     isOneOf(value.level, levels) &&
+    isOneOf(value.route, routes) &&
     typeof value.has_session === "boolean" &&
     isStringList(value.urls) &&
     isStringList(value.hosts) &&
     isOneOf(value.status, statuses) &&
     isOptionalString(value.error) &&
+    typeof value.blocked_warning === "boolean" &&
+    isString(value.blocked_reason) &&
     isString(value.queued_at) &&
     isOptionalString(value.started_at) &&
     isOptionalString(value.finished_at) &&
@@ -254,13 +289,27 @@ function isRefusal(value: unknown): value is Refusal {
   )
 }
 
+function isExit(value: unknown): value is Exit {
+  return (
+    isRecord(value) &&
+    isString(value.fingerprint) &&
+    isString(value.nickname) &&
+    isString(value.address)
+  )
+}
+
 export function isScanView(value: unknown): value is ScanView {
   return (
     isScan(value) &&
     isRecord(value) &&
     Array.isArray(value.refusals) &&
     value.refusals.every(isRefusal) &&
-    typeof value.coverage_warning === "boolean"
+    Array.isArray(value.third_party) &&
+    value.third_party.every(isRefusal) &&
+    typeof value.coverage_warning === "boolean" &&
+    typeof value.certificate_changed === "boolean" &&
+    Array.isArray(value.exits) &&
+    value.exits.every(isExit)
   )
 }
 
@@ -316,6 +365,7 @@ export function isFindingsView(value: unknown): value is FindingsView {
     value.findings.every(isMarkedFinding) &&
     Array.isArray(value.fixed) &&
     value.fixed.every(isFinding) &&
-    typeof value.dismissed_count === "number"
+    typeof value.dismissed_count === "number" &&
+    typeof value.coverage_warning === "boolean"
   )
 }

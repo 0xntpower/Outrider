@@ -4,25 +4,53 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"net/netip"
 	"slices"
 	"time"
 
+	"golang.org/x/net/publicsuffix"
+
 	"outrider/internal/egress"
 	"outrider/internal/finding"
+	"outrider/internal/platform/torcontrol"
 	"outrider/internal/report"
 )
 
 // View is a scan as its page shows it: the scan with its runs, and the
-// destinations egress refused or could not reach during it. Egress refuses
-// every host the owner did not name, a redirect's target among them, so any
-// refusal means the scanners missed part of what the site serves, as does a
-// host it could not reach, and CoverageWarning says so.
-// Refusals are ordered by host, port and reason, and empty, never nil, when
+// destinations egress refused or could not reach during it, split by whether
+// they cut the scan's coverage.
+//
+// Refusals are the ones about the site itself: every reason but out of scope
+// (a port, plain HTTP in a session scan, an address that is not public, a
+// start URL that could not be reached, a start URL that redirects to another
+// site), and an out-of-scope host on the registrable domain of one of the
+// scan's hosts, as a redirect from example.com to www.example.com gives. Each
+// means the scanners missed part of what the site serves, and
+// CoverageWarning says so.
+//
+// ThirdParty are the out-of-scope hosts of other sites, the fonts, analytics
+// and CDN files a page asks for. They are not the site's, so they never set
+// CoverageWarning on their own. A host a start URL redirects to is in
+// Refusals too, with that start URL.
+//
+// Both are ordered by host, port and reason, and empty, never nil, when
 // there are none.
+//
+// CertificateChanged is set when a certificate the scan saw on a host and port
+// differs from those of the latest earlier scan of its site that recorded one
+// there, of either route (Store.CertificateChanged), and is false when there
+// is nothing to compare. A renewal sets it, and so can a Tor exit that
+// intercepts the connection.
+//
+// Exits are the Tor exits a Tor scan's circuits used, in the order first
+// seen, and empty, never nil, for a direct scan. The export leaves them out.
 type View struct {
 	Scan
-	Refusals        []Refused `json:"refusals"`
-	CoverageWarning bool      `json:"coverage_warning"`
+	Refusals           []Refused         `json:"refusals"`
+	ThirdParty         []Refused         `json:"third_party"`
+	CoverageWarning    bool              `json:"coverage_warning"`
+	CertificateChanged bool              `json:"certificate_changed"`
+	Exits              []torcontrol.Exit `json:"exits"`
 }
 
 // MarkedFinding is one of a scan's findings, marked by the comparison with
@@ -43,39 +71,112 @@ type MarkedFinding struct {
 // in finding.Store.ForScan's order. Fixed holds the baseline's findings that
 // the scan no longer has, from scanners that completed in both scans, in the
 // same order. BaselineScanID names the baseline, and is left out of the JSON
-// when HasBaseline is false.
+// when HasBaseline is false. BlockedWarning is the scan's, and
+// CoverageWarning its View's, set when egress refused or could not reach part
+// of the site, so a client that reads this view alone never takes a blocked
+// scan's empty findings for a clean site, or what a blocked or cut-short scan
+// did not find again for fixes. An http:// site that is down is one such cut:
+// egress answers each request with its own 502, which a scanner takes for an
+// answer, and logs the start URL's host and port as unreachable.
 type FindingsView struct {
-	HasBaseline    bool             `json:"has_baseline"`
-	BaselineScanID int64            `json:"baseline_scan_id,omitzero"`
-	Findings       []MarkedFinding  `json:"findings"`
-	Fixed          []finding.Stored `json:"fixed"`
-	DismissedCount int              `json:"dismissed_count"`
+	HasBaseline     bool             `json:"has_baseline"`
+	BaselineScanID  int64            `json:"baseline_scan_id,omitzero"`
+	Findings        []MarkedFinding  `json:"findings"`
+	Fixed           []finding.Stored `json:"fixed"`
+	DismissedCount  int              `json:"dismissed_count"`
+	BlockedWarning  bool             `json:"blocked_warning"`
+	CoverageWarning bool             `json:"coverage_warning"`
 }
 
 // View returns the scan with id as its page shows it. A scan that has ended
 // has the refusals the worker stored at its end. A queued or running one has
-// those egress has logged so far, so the owner sees a refused host while the
-// scan still runs. A missing scan is ErrNotFound.
+// those the egress of its route has logged so far, and the start URLs'
+// redirects to other sites the worker stored at its start, so the owner sees
+// a refused host while the scan still runs. Its exits, and the certificates
+// its certificate check compares, are those the worker has stored so far. A
+// missing scan is ErrNotFound.
 func (s *Service) View(ctx context.Context, id int64) (View, error) {
 	sc, err := s.store.Get(ctx, id)
 	if err != nil {
 		return View{}, fmt.Errorf("view scan %d: %w", id, err)
 	}
-	var refused []Refused
-	if sc.Status.terminal() {
-		refused, err = s.store.Refusals(ctx, id)
-	} else {
-		refused, err = s.liveRefusals(id)
-	}
+	cut, thirdParty, err := s.refusalsOf(ctx, sc)
 	if err != nil {
 		return View{}, fmt.Errorf("view scan %d: %w", id, err)
 	}
-	return View{Scan: sc, Refusals: refused, CoverageWarning: len(refused) > 0}, nil
+	exits, err := s.store.Exits(ctx, id)
+	if err != nil {
+		return View{}, fmt.Errorf("view scan %d: %w", id, err)
+	}
+	changed, err := s.store.CertificateChanged(ctx, sc)
+	if err != nil {
+		return View{}, fmt.Errorf("view scan %d: %w", id, err)
+	}
+	return View{
+		Scan: sc, Refusals: cut, ThirdParty: thirdParty, CoverageWarning: len(cut) > 0, CertificateChanged: changed,
+		Exits: exits,
+	}, nil
 }
 
-// liveRefusals reads what egress has refused so far during the scan with id.
-func (s *Service) liveRefusals(id int64) ([]Refused, error) {
-	logged, err := s.scope.Refusals(id)
+// refusalsOf returns sc's refusals split as View splits them (splitRefused):
+// those the worker stored at the end of a scan that has ended, and for a
+// queued or running one those the egress of its route has logged so far as
+// well.
+func (s *Service) refusalsOf(ctx context.Context, sc Scan) (cut, thirdParty []Refused, err error) {
+	refused, err := s.store.Refusals(ctx, sc.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !sc.Status.terminal() {
+		live, err := s.liveRefusals(sc)
+		if err != nil {
+			return nil, nil, err
+		}
+		refused = sortRefused(append(refused, live...))
+	}
+	cut, thirdParty = splitRefused(refused, sc.Hosts)
+	return cut, thirdParty, nil
+}
+
+// splitRefused splits refused, a scan's, into the ones that cut its coverage
+// and the out-of-scope hosts of other sites (View), each in refused's order.
+// hosts are the scan's hosts.
+func splitRefused(refused []Refused, hosts []string) (cut, thirdParty []Refused) {
+	cut, thirdParty = make([]Refused, 0, len(refused)), make([]Refused, 0, len(refused))
+	for _, r := range refused {
+		domain := domainOf(r.Host)
+		ours := slices.ContainsFunc(hosts, func(h string) bool { return domainOf(h) == domain })
+		if r.Reason == egress.ReasonOutOfScope && !ours {
+			thirdParty = append(thirdParty, r)
+			continue
+		}
+		cut = append(cut, r)
+	}
+	return cut, thirdParty
+}
+
+// domainOf is the registrable domain of host under the public suffix list,
+// example.co.uk for img.shop.example.co.uk, which two hosts of one site
+// share. An IP address is compared whole, since the list would take its last
+// two numbers for a domain. A host the list gives no registrable domain, a
+// bare public suffix or a name with no dot, is compared whole too. Case and
+// a final dot do not count.
+func domainOf(host string) string {
+	host = finding.NormalizeHost(host)
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.String()
+	}
+	domain, err := publicsuffix.EffectiveTLDPlusOne(host)
+	if err != nil {
+		return host
+	}
+	return domain
+}
+
+// liveRefusals reads what the egress of sc's route has refused so far during
+// sc.
+func (s *Service) liveRefusals(sc Scan) ([]Refused, error) {
+	logged, err := s.lanes[sc.Route].Scope.Refusals(sc.ID)
 	if err != nil {
 		return nil, fmt.Errorf("read the refusals egress logged: %w", err)
 	}
@@ -89,6 +190,12 @@ func refusedOf(logged []egress.Refusal) []Refused {
 	for _, l := range logged {
 		refused = append(refused, Refused{Host: l.Host, Port: l.Port, Reason: l.Reason})
 	}
+	return sortRefused(refused)
+}
+
+// sortRefused is refused once per host, port and reason, in the order the
+// store gives refusals: by host, port and reason. It sorts refused in place.
+func sortRefused(refused []Refused) []Refused {
 	slices.SortFunc(refused, func(a, b Refused) int {
 		return cmp.Or(cmp.Compare(a.Host, b.Host), cmp.Compare(a.Port, b.Port), cmp.Compare(a.Reason, b.Reason))
 	})
@@ -97,9 +204,9 @@ func refusedOf(logged []egress.Refusal) []Refused {
 
 // FindingsView returns the findings of the scan with id, marked against its
 // baseline (Store.Baseline) by finding.Compare, and against its site's
-// dismissals. A scanner whose run did not complete in either scan makes its
-// findings unknown, neither new nor fixed (R2). A missing scan is
-// ErrNotFound.
+// dismissals, with the scan's blocked and coverage warnings. A scanner whose
+// run did not complete in either scan makes its findings unknown, neither new
+// nor fixed (R2). A missing scan is ErrNotFound.
 func (s *Service) FindingsView(ctx context.Context, id int64) (FindingsView, error) {
 	sc, err := s.store.Get(ctx, id)
 	if err != nil {
@@ -117,7 +224,11 @@ func (s *Service) FindingsView(ctx context.Context, id int64) (FindingsView, err
 	if err != nil {
 		return FindingsView{}, fmt.Errorf("findings of scan %d: %w", id, err)
 	}
-	v := FindingsView{Fixed: []finding.Stored{}}
+	cut, _, err := s.refusalsOf(ctx, sc)
+	if err != nil {
+		return FindingsView{}, fmt.Errorf("findings of scan %d: %w", id, err)
+	}
+	v := FindingsView{Fixed: []finding.Stored{}, BlockedWarning: sc.BlockedWarning, CoverageWarning: len(cut) > 0}
 	var compared finding.Comparison
 	if ok {
 		v.HasBaseline, v.BaselineScanID = true, base.ID
@@ -130,8 +241,9 @@ func (s *Service) FindingsView(ctx context.Context, id int64) (FindingsView, err
 }
 
 // Report returns the scan with id as its export shows it, made now by
-// Outrider at version: its View, its site's name as it is now, and the
-// findings of its FindingsView less the dismissed ones, which it counts. A
+// Outrider at version: its View less its exits, its site's name as it is now,
+// and the findings of its FindingsView less the dismissed ones, which it
+// counts. A
 // scan in any state has a report, since the report says when the scan has
 // not ended. A missing scan is ErrNotFound.
 func (s *Service) Report(ctx context.Context, id int64, version string) (report.Report, error) {
@@ -148,20 +260,24 @@ func (s *Service) Report(ctx context.Context, id int64, version string) (report.
 		return report.Report{}, fmt.Errorf("report of scan %d: %w", id, err)
 	}
 	return report.Report{
-		SiteName:        st.Name,
-		URLs:            v.URLs,
-		Level:           v.Level.String(),
-		HasSession:      v.HasSession,
-		Status:          v.Status.String(),
-		StartedAt:       v.StartedAt,
-		FinishedAt:      v.FinishedAt,
-		Runs:            reportRuns(v.Runs),
-		Findings:        undismissed(found.Findings),
-		DismissedCount:  found.DismissedCount,
-		Refusals:        reportRefusals(v.Refusals),
-		CoverageWarning: v.CoverageWarning,
-		OutriderVersion: version,
-		GeneratedAt:     time.Now().UTC(),
+		SiteName:           st.Name,
+		URLs:               v.URLs,
+		Level:              v.Level.String(),
+		Route:              v.Route.String(),
+		HasSession:         v.HasSession,
+		Status:             v.Status.String(),
+		BlockedWarning:     v.BlockedWarning,
+		BlockedReason:      v.BlockedReason,
+		CertificateChanged: v.CertificateChanged,
+		StartedAt:          v.StartedAt,
+		FinishedAt:         v.FinishedAt,
+		Runs:               reportRuns(v.Runs),
+		Findings:           undismissed(found.Findings),
+		DismissedCount:     found.DismissedCount,
+		Refusals:           reportRefusals(v.Refusals),
+		ThirdParty:         reportRefusals(v.ThirdParty),
+		OutriderVersion:    version,
+		GeneratedAt:        time.Now().UTC(),
 	}, nil
 }
 

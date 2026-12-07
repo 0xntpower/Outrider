@@ -91,6 +91,7 @@ def test_steps_for_repo_runs_pins_first_then_the_tree_checks(tmp_path: Path) -> 
         "actionlint",
         "hadolint",
         "compose config",
+        "compose invariants",
     ]
     assert gate.steps_for(tmp_path, REPO, "test") == []
 
