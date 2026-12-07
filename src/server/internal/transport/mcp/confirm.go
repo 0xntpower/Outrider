@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -121,7 +122,31 @@ func splitConfirm(args json.RawMessage) (json.RawMessage, string, error) {
 
 // signer signs and checks confirmations under the server's confirmation key,
 // which the database keeps, so a yes given before a restart counts after it.
-type signer struct{ key []byte }
+type signer struct{ key secretKey }
+
+// secretKey is the confirmation key, redacted on the type (HRG 10.3): every
+// fmt verb, slog handler and text or JSON encoding gives [redacted], so a
+// Deps printed or logged whole never carries it. hmac takes it as the []byte
+// it is. A struct that holds it in an unexported field, as signer and server
+// do, is printed by reflection that no method of the field reaches, so
+// neither is ever printed or logged whole.
+type secretKey []byte
+
+// String returns [redacted].
+func (secretKey) String() string { return "[redacted]" }
+
+// Format prints String under every verb, %#v and %x included, so no fmt
+// verb reaches the bytes.
+func (k secretKey) Format(f fmt.State, verb rune) {
+	fmt.Fprintf(f, fmt.FormatString(f, verb), k.String())
+}
+
+// LogValue logs String.
+func (k secretKey) LogValue() slog.Value { return slog.StringValue(k.String()) }
+
+// MarshalText encodes String, which slog's JSON handler reaches for a key
+// inside a Deps it logs, where LogValue is not asked.
+func (k secretKey) MarshalText() ([]byte, error) { return []byte(k.String()), nil }
 
 // callDigest names a call by its arguments and what its question bound, in
 // that order, so a bound value changes the name and an unbound call keeps the

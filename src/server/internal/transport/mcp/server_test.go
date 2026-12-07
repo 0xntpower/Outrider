@@ -1,9 +1,13 @@
 package mcptransport_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -173,5 +177,26 @@ func TestAnswerOverBudgetIsRefusedNotCut(t *testing.T) {
 	}
 	if strings.Contains(got, strings.Repeat("a", 16)) {
 		t.Fatalf("the refusal carries the value: %.100q", got)
+	}
+}
+
+func TestTheConfirmationKeyNeverPrints(t *testing.T) {
+	d := mcptransport.Deps{Key: testKey, Version: "test"}
+	var asText, asJSON bytes.Buffer
+	for _, h := range []slog.Handler{slog.NewTextHandler(&asText, nil), slog.NewJSONHandler(&asJSON, nil)} {
+		slog.New(h).InfoContext(t.Context(), "wired", "deps", d, "key", d.Key)
+	}
+	// The key is 32 sevens. These are its spellings under fmt, base64 and hex.
+	spellings := []string{"7 7 7", "0x7", base64.StdEncoding.EncodeToString(testKey)[:8], "070707"}
+	for how, got := range map[string]string{
+		"%v":                  fmt.Sprintf("%v", d),
+		"%+v":                 fmt.Sprintf("%+v", d),
+		"%#v":                 fmt.Sprintf("%#v", d),
+		"slog's text handler": asText.String(),
+		"slog's JSON handler": asJSON.String(),
+	} {
+		if !strings.Contains(got, "[redacted]") || slices.ContainsFunc(spellings, func(s string) bool { return strings.Contains(got, s) }) {
+			t.Errorf("%s prints %s, want the key as [redacted]", how, got)
+		}
 	}
 }
