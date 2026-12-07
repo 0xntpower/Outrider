@@ -411,7 +411,8 @@ func TestBlockShareWarnsOnBothRoutes(t *testing.T) {
 // runner's do not, give no warning of their own. The share is of every
 // request, never of the few answers feroxbuster keeps, so a run that kept 9
 // answers of 4,760 and lost 47 requests reads clean. Counts that cannot be
-// right are no evidence of either kind.
+// right are no evidence, and are judged apart: bad request counts leave the
+// wall counts' evidence standing, and bad wall counts the request counts'.
 func TestUnansweredShareWarnsOnBothRoutes(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -431,8 +432,12 @@ func TestUnansweredShareWarnsOnBothRoutes(t *testing.T) {
 		{"49 requests, 40 unanswered", job.Answers{Total: 9, Requests: 49, Unanswered: 40}, ""},
 		{"9 kept of 4760, 47 unanswered", job.Answers{Total: 9, Requests: 4760, Unanswered: 47}, ""},
 		{"no request counts", job.Answers{Total: 9}, ""},
-		{"more unanswered than requests", job.Answers{Total: 1000, Blocked: 700, Requests: 10, Unanswered: 20}, ""},
-		{"negative unanswered", job.Answers{Total: 1000, Blocked: 700, Requests: 1200, Unanswered: -1}, ""},
+		{"more unanswered than requests", job.Answers{Total: 1000, Blocked: 700, Requests: 10, Unanswered: 20},
+			"zap met a challenge or a wall status in 70% of its 1000 answers."},
+		{"negative unanswered", job.Answers{Total: 1000, Blocked: 700, Requests: 1200, Unanswered: -1},
+			"zap met a challenge or a wall status in 70% of its 1000 answers."},
+		{"more walls than answers", job.Answers{Total: 60, Blocked: 61, Requests: 1200, Unanswered: 1164},
+			"zap got no answer to 97% of its 1200 requests."},
 		{"too many requests to take a share of", job.Answers{Requests: math.MaxInt, Unanswered: math.MaxInt}, ""},
 	}
 	for _, route := range []scan.Route{scan.RouteDirect, scan.RouteTor} {

@@ -68,7 +68,13 @@ const completed = {
   })),
 }
 
-const noFindings = { has_baseline: false, findings: [], fixed: [], dismissed_count: 0 }
+const noFindings = {
+  has_baseline: false,
+  findings: [],
+  fixed: [],
+  dismissed_count: 0,
+  coverage_warning: false,
+}
 
 const sqlInjection = {
   id: 40,

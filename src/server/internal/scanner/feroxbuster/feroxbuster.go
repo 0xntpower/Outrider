@@ -319,6 +319,10 @@ type result struct {
 // finished run writes, that Observe takes. Each count is of every request the
 // run made, its probes' included, whatever its filters then kept. requests
 // also counts the requests that got no answer, which errors counts alone.
+// feroxbuster 2.14.0 adds a request with every error it counts, a URL it
+// could not build (url_format_errors) among them, so errors never exceeds
+// requests, and a word that makes no URL counts in both as a request that
+// got no answer. The image's wordlists make none.
 type statistics struct {
 	Requests   int `json:"requests"`
 	Errors     int `json:"errors"`

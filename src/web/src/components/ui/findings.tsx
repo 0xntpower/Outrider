@@ -131,7 +131,11 @@ export function Findings(props: ParentProps<{ scan: Scan; source?: boolean }>) {
         </Switch>
       </Section>
       <Show when={loaded() && findings.data.has_baseline}>
-        <Fixed findings={findings.data.fixed} blocked={props.scan.blocked_warning} />
+        <Fixed
+          findings={findings.data.fixed}
+          blocked={props.scan.blocked_warning}
+          cut={findings.data.coverage_warning}
+        />
       </Show>
     </>
   )
@@ -676,18 +680,23 @@ function Dismissal(props: {
  *  It names no scanner: the view holds only this scan's runs, and a scanner
  *  that failed in the baseline but completed now with nothing found leaves
  *  no trace in it, so a list would read as complete when it may not be.
- *  A blocked scan's scanner may have met the block where the finding was, so
- *  for one the section claims no fixes: its heading says the findings were
- *  not found this time, and when it lists any the caveat stands in the
+ *  A blocked scan's scanner may have met the block where the finding was, and
+ *  a scan whose coverage was cut, blocked or not, may not have reached it, as
+ *  when an http:// site went down and egress answered every request itself.
+ *  So for either the section claims no fixes: its heading says the findings
+ *  were not found this time, and when it lists any the caveat stands in the
  *  foreground under it. Its empty list claims no more than the server
  *  compares, those scanners alone. */
-function Fixed(props: { findings: Finding[]; blocked: boolean }) {
+function Fixed(props: { findings: Finding[]; blocked: boolean; cut: boolean }) {
+  const unsure = () => props.blocked || props.cut
   return (
-    <Section title={props.blocked ? "Not found this time" : "Fixed since the earlier scan"}>
+    <Section title={unsure() ? "Not found this time" : "Fixed since the earlier scan"}>
       <div class="flex flex-col gap-1">
-        <Show when={props.blocked && props.findings.length > 0}>
+        <Show when={unsure() && props.findings.length > 0}>
           <p class="font-medium text-foreground">
-            This scan was blocked or could not reach the site, so these may still be there.
+            {props.blocked
+              ? "This scan was blocked or could not reach the site, so these may still be there."
+              : "This scan could not reach all of the site, so these may still be there."}
           </p>
         </Show>
         <p class="text-muted-foreground">Covers scanners that completed in both scans.</p>
@@ -696,7 +705,7 @@ function Fixed(props: { findings: Finding[]; blocked: boolean }) {
         when={props.findings.length > 0}
         fallback={
           <EmptyState>
-            {props.blocked
+            {unsure()
               ? "Those scanners found again everything they found in the earlier scan."
               : "Nothing fixed since the earlier scan."}
           </EmptyState>

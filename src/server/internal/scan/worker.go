@@ -504,13 +504,14 @@ func (s *Service) sampleExits(ctx context.Context, r *running) {
 // clears the job directories, which stops every open job, and runs no end
 // probe through the Tor that stopped. One ready answer starts the count
 // again, so a single failed ask never ends a scan. A scan the owner cancelled
-// is left to end cancelled. A stop of the worker, before the ask or during
-// it, is errStopping, never Tor not ready.
+// is left to end cancelled, by a cancel the worker has not taken yet when the
+// limit is reached too. A stop of the worker, before the ask or during it, is
+// errStopping, never Tor not ready.
 //
 // The ask is torReady's, a control socket that cannot answer being Tor not
 // ready, without its line per failed ask: an outage is logged once as it
 // starts, with the first ask's error, and once as it ends, here when Tor is
-// ready again and in endTor when the scan ends first.
+// ready again and in end when the scan ends first.
 func (s *Service) watchTor(ctx context.Context, r *running) error {
 	if r.cancelled {
 		return nil
@@ -539,6 +540,15 @@ func (s *Service) watchTor(ctx context.Context, r *running) error {
 		slog.WarnContext(ctx, "Tor is not ready mid-scan, and the scan fails if it stays so", attrs...)
 		return nil
 	case now.Sub(r.torDown) < torDownLimit:
+		return nil
+	}
+	if s.takeCancel(r.scan.ID) {
+		// The owner cancelled after the last poll settled the cancels, maybe
+		// while this ask hung on the control socket. The cancel wins, as one
+		// taken a moment sooner would have, and the next poll cancels the
+		// jobs.
+		r.cancelled = true
+		slog.InfoContext(ctx, "cancelling the scan's jobs", "scan_id", r.scan.ID)
 		return nil
 	}
 	return &failure{reason: reasonTorDown, err: errTorDown}
@@ -775,6 +785,13 @@ func (s *Service) end(ctx context.Context, r *running, cause error) {
 		}
 	}
 	if r.scan.Route == RouteTor {
+		// watchTor asked until the end only for a scan neither cancelled nor
+		// abandoned at the worker's stop. For those Tor's state at the end is
+		// unknown, so they log no outage's end.
+		if !r.torDown.IsZero() && !r.cancelled && !stopping {
+			slog.WarnContext(ctx, "Tor was still not ready when the scan ended", "scan_id", id,
+				"down_for", time.Since(r.torDown))
+		}
 		s.endTor(ctx, r, vanished)
 	}
 	switch {
@@ -793,14 +810,9 @@ func (s *Service) end(ctx context.Context, r *running, cause error) {
 // also clears Tor's DNS cache, so the next scan meets nothing of this one's.
 // Both run under a context the worker's stop does not end, so a scan
 // abandoned at the stop gets them too, each bounded by the Tor client's own
-// timeout. A scan that ends during an outage watchTor saw logs the outage's
-// end here.
+// timeout.
 func (s *Service) endTor(ctx context.Context, r *running, vanished bool) {
 	ctx = context.WithoutCancel(ctx)
-	if !r.torDown.IsZero() {
-		slog.WarnContext(ctx, "Tor was still not ready when the scan ended", "scan_id", r.scan.ID,
-			"down_for", time.Since(r.torDown))
-	}
 	if r.isolation != "" && !vanished {
 		s.sampleExits(ctx, r)
 	}
@@ -834,7 +846,8 @@ func (s *Service) saveRefusals(ctx context.Context, r *running) (vanished bool) 
 
 // finish records the scan's end as outcome gives it, after its blocked
 // reason when it has one: what the probes found, then each run whose answers
-// were mostly walls (shareParts). A store that fails is tried again every
+// were mostly walls or that got no answer to most of its requests
+// (shareParts). A store that fails is tried again every
 // Poll, the blocked reason with the end, since the next scan must not start
 // while this one still reads as running, and a scan must never end without
 // the reason that says it was blocked. Once ctx ends, Recover fails the scan

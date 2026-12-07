@@ -106,7 +106,7 @@ type Config struct {
 	// run timed out.
 	Grace time.Duration // 4 min
 	// ExitSample is how often the worker reads the exits of a running Tor
-	// scan's circuits.
+	// scan's circuits and asks Tor whether it is still ready (watchTor).
 	ExitSample time.Duration // 15 s
 	// ProbeWait is how long the worker waits for a probe of the start URLs,
 	// at a scan's start and at a Tor scan's end. Egress probes four URLs at
@@ -205,9 +205,9 @@ type dir struct {
 //
 // A scan the site blocked never reads as clean. The worker probes a Tor
 // scan's start URLs through Tor before any job and as the scan ends
-// (startProbe, endProbe), reads each run's share of walls among its answers
-// on either route (shareParts), and records what it finds as the scan's
-// blocked reason.
+// (startProbe, endProbe), reads each run's share of walls among its answers,
+// and of requests that got no answer, on either route (shareParts), and
+// records what it finds as the scan's blocked reason.
 //
 // Safe for concurrent use. Recover runs once before Run, and Run once.
 type Service struct {

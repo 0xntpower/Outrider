@@ -460,9 +460,21 @@ type fakeTor struct {
 	// duringExits, when set, runs inside each call of Exits before it looks
 	// at its context, as a stop that lands during the read.
 	duringExits func()
+	// readyGate, when set, holds each call of Ready until it is closed or
+	// the call's context ends, as a control socket that hangs does.
+	readyGate chan struct{}
 }
 
 func (f *fakeTor) Ready(ctx context.Context) (bool, error) {
+	f.mu.Lock()
+	gate := f.readyGate
+	f.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
@@ -2571,6 +2583,51 @@ func TestCancelWhileTorIsDownEndsCancelled(t *testing.T) {
 	})
 }
 
+// R21: the ask that crosses torDownLimit hangs on the control socket, and
+// the owner's cancel arrives meanwhile. The sample's branch settles no cancel,
+// so the cancel is queued, not taken, when the ask returns. It wins, as one
+// taken a moment sooner would have: the scan's jobs are cancelled and it ends
+// cancelled, never failed.
+func TestCancelDuringTheAskThatCrossesTheLimitEndsCancelled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		sc := f.startOn(scan.RouteTor, f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+		f.tor.setReady(false, errors.New("dial tor's control socket: connection refused"))
+		// The first ask that finds Tor not ready, then every one before the
+		// ask that reaches the limit.
+		f.advance(torDownLimit)
+		wantStatus(t, f.get(sc.ID), scan.Running)
+
+		gate := make(chan struct{})
+		f.tor.mu.Lock()
+		f.tor.readyGate = gate
+		f.tor.mu.Unlock()
+		f.advance(exitSample)
+		if err := f.svc.Cancel(t.Context(), sc.ID); err != nil {
+			t.Fatalf("Cancel: %v", err)
+		}
+		f.tor.mu.Lock()
+		f.tor.readyGate = nil
+		f.tor.mu.Unlock()
+		close(gate)
+		synctest.Wait()
+
+		wantStatus(t, f.get(sc.ID), scan.Running)
+		for _, n := range names {
+			if c := f.dir(n).cancelled(); c != 1 {
+				t.Errorf("%s got %d cancels, want 1", n, c)
+			}
+		}
+		f.endAll(job.Cancelled, "")
+		f.advance(poll)
+		got := f.get(sc.ID)
+		if got.Status != scan.Cancelled || got.Error != "" {
+			t.Fatalf("scan = %v %q, want cancelled with no error", got.Status, got.Error)
+		}
+	})
+}
+
 // The worker's log lines about Tor's readiness mid-scan, word for word.
 const (
 	logTorDown      = "Tor is not ready mid-scan, and the scan fails if it stays so"
@@ -2631,6 +2688,37 @@ func TestTorDownIsLoggedOnceAnOutage(t *testing.T) {
 			f.advance(exitSample + torDownLimit)
 			wantStatus(t, f.get(sc.ID), scan.Failed)
 			logged(t, logs, map[string]int{logTorDown: 1, logTorBack: 0, logTorDownAtEnd: 1, logAskFailed: 0})
+		})
+	})
+	// After a cancel the worker stops asking, and a stop of the worker
+	// leaves the scan for Recover, so neither knows Tor's state at the end,
+	// and neither says Tor was still down.
+	t.Run("cancelled during an outage", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			logs := captureLogs(t)
+			f := newFixture(t)
+			f.runWorker()
+			sc := f.startOn(scan.RouteTor, f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+			f.tor.setReady(false, refused)
+			f.advance(time.Minute)
+			f.cancel(sc.ID)
+			f.endAll(job.Cancelled, "")
+			f.advance(poll)
+			wantStatus(t, f.get(sc.ID), scan.Cancelled)
+			logged(t, logs, map[string]int{logTorDown: 1, logTorDownAtEnd: 0})
+		})
+	})
+	t.Run("the worker stops during an outage", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			logs := captureLogs(t)
+			f := newFixture(t)
+			stop := f.runWorker()
+			sc := f.startOn(scan.RouteTor, f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+			f.tor.setReady(false, refused)
+			f.advance(time.Minute)
+			stop()
+			wantStatus(t, f.get(sc.ID), scan.Running)
+			logged(t, logs, map[string]int{logTorDown: 1, logTorDownAtEnd: 0})
 		})
 	})
 }
