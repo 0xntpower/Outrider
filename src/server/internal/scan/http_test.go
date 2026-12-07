@@ -2,9 +2,11 @@ package scan_test
 
 import (
 	"encoding/json"
+	"errors"
 	"mime"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"testing/synctest"
 
 	"outrider/internal/egress"
+	"outrider/internal/platform/torcontrol"
 	"outrider/internal/report"
 	"outrider/internal/scan"
 	"outrider/internal/scanner/job"
@@ -529,6 +532,78 @@ func TestScanJSONCarriesRoute(t *testing.T) {
 		}
 		if !strings.Contains(body, want) {
 			t.Errorf("%s answered %s, want %s", what, body, want)
+		}
+	}
+}
+
+// GET /api/v1/status answers the version and whether Tor has bootstrapped,
+// and a control socket that cannot answer is Tor not ready, a 200 all the
+// same, logged at warn.
+func TestStatusRoute(t *testing.T) {
+	logs := captureLogs(t)
+	f := newFixture(t)
+	mux := http.NewServeMux()
+	scan.Routes(mux, f.svc, "1.2.3")
+	cases := []struct {
+		name  string
+		ready bool
+		err   error
+		want  string
+	}{
+		{"ready", true, nil, `{"version":"1.2.3","tor_ready":true}`},
+		{"still bootstrapping", false, nil, `{"version":"1.2.3","tor_ready":false}`},
+		{"the control socket fails", false, errors.New("dial tor's control socket: no such file or directory"),
+			`{"version":"1.2.3","tor_ready":false}`},
+	}
+	for _, c := range cases {
+		f.tor.setReady(c.ready, c.err)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/status", nil))
+		if got := strings.TrimSpace(rec.Body.String()); rec.Code != http.StatusOK || got != c.want ||
+			rec.Header().Get("Content-Type") != "application/json" {
+			t.Errorf("%s: GET /api/v1/status = %d %s %s, want 200 with %s", c.name, rec.Code,
+				rec.Header().Get("Content-Type"), got, c.want)
+		}
+	}
+	warned := 0
+	for _, rec := range logs.records(t) {
+		if rec["level"] == "WARN" {
+			warned++
+		}
+	}
+	if warned != 1 {
+		t.Errorf("logged %d warnings, want one, for the control socket that failed", warned)
+	}
+}
+
+// The exits a Tor scan used are on its page, and never in its export.
+func TestExportNeverHoldsExits(t *testing.T) {
+	f := newFixture(t)
+	a := f.api()
+	shop := f.site("Shop", "https://shop.example/")
+	sc, err := f.store.Enqueue(t.Context(), shop.ID, job.Safe, scan.RouteTor, false, shop.URLs, shop.Hosts, names)
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	markRunning(t, f.store, sc.ID)
+	exits := []torcontrol.Exit{exitAlpha, exitBravo, exitCharlie}
+	if err := f.store.SaveExits(t.Context(), sc.ID, exits); err != nil {
+		t.Fatalf("SaveExits: %v", err)
+	}
+	finish(t, f.store, sc.ID, scan.Completed, "")
+	if got, want := a.view(sc.ID).Exits, exitsJSON(exits...); !reflect.DeepEqual(got, want) {
+		t.Fatalf("the view's exits = %+v, want %+v", got, want)
+	}
+
+	body := wantReport(t, a.do(http.MethodGet, scanPath(sc.ID)+"/export", ""))
+	if !strings.Contains(body, "<dt>Route</dt><dd>Through Tor</dd>") {
+		t.Fatalf("the export is not of the Tor scan:\n%s", body)
+	}
+	for _, e := range exits {
+		for _, v := range []string{e.Fingerprint, strings.ToLower(e.Fingerprint), e.Nickname, e.Address} {
+			if strings.Contains(body, v) {
+				t.Errorf("the export holds %q, of an exit", v)
+			}
 		}
 	}
 }

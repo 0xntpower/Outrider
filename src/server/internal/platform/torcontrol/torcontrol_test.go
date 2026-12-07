@@ -47,20 +47,28 @@ var calls = map[string]func(context.Context, torcontrol.Client) error{
 	},
 }
 
+// hangUp, at the end of an answer, makes the fake close the connection once
+// it has written the rest, as a Tor that stops mid-reply does.
+const hangUp = "\x00hang up"
+
 // fakeTor is a control socket that answers by the control-spec's reply
 // format. A connection authenticates first, with AUTHENTICATE and the cookie
 // in hex as CookieAuthentication asks, and is answered 515 and closed
-// otherwise. Each later command gets its answer from answers, or 510.
+// otherwise. Each later command gets its answer from answers, or 510. An
+// empty answer is none at all, so the client waits, and one that ends in
+// hangUp closes the connection.
 type fakeTor struct {
 	auth    string
 	answers map[string]string
 
-	mu   sync.Mutex
-	seen []string
+	mu    sync.Mutex
+	seen  []string
+	conns []net.Conn
 }
 
 // startFakeTor serves answers on a control socket in a fresh directory, and
-// returns a Client for it with the right cookie.
+// returns a Client for it with the right cookie. The test's end closes every
+// connection, so a client still waiting on one ends too.
 func startFakeTor(t *testing.T, answers map[string]string) (*fakeTor, torcontrol.Client) {
 	t.Helper()
 	dir := t.TempDir()
@@ -82,11 +90,19 @@ func startFakeTor(t *testing.T, answers map[string]string) (*fakeTor, torcontrol
 			if err != nil {
 				return
 			}
+			f.mu.Lock()
+			f.conns = append(f.conns, c)
+			f.mu.Unlock()
 			wg.Go(func() { f.serve(c) })
 		}
 	})
 	t.Cleanup(func() {
 		l.Close()
+		f.mu.Lock()
+		for _, c := range f.conns {
+			c.Close()
+		}
+		f.mu.Unlock()
 		wg.Wait()
 	})
 	return f, client
@@ -112,7 +128,11 @@ func (f *fakeTor) serve(c net.Conn) {
 		if !ok {
 			answer = "510 Unrecognized command \"" + command + "\"\r\n"
 		}
+		answer, closing := strings.CutSuffix(answer, hangUp)
 		io.WriteString(c, answer)
+		if closing {
+			return
+		}
 	}
 }
 
@@ -298,22 +318,135 @@ func TestEveryCallEndsAtItsTimeout(t *testing.T) {
 		}
 	})
 
-	const limit = 200 * time.Millisecond
-	// check calls call with client under a context that ends after ctxLimit.
-	check := func(what string, call func(context.Context, torcontrol.Client) error, client torcontrol.Client, ctxLimit time.Duration) {
-		t.Helper()
-		start := time.Now()
-		ctx, cancel := context.WithTimeout(t.Context(), ctxLimit)
-		defer cancel()
-		err := call(ctx, client)
-		elapsed := time.Since(start)
-		if !errors.Is(err, os.ErrDeadlineExceeded) || elapsed < limit || elapsed > 5*time.Second {
+	for name, call := range calls {
+		client := torcontrol.Client{Socket: socket, Cookie: cookie}
+		wantDeadline(t, name+" at its Timeout", call, client, limit, time.Minute)
+		wantDeadline(t, name+" at its context's deadline", call, client, 10*time.Second, limit)
+	}
+}
+
+// limit is the deadline the timeout tests set, and the least a call that
+// hangs must wait.
+const limit = 200 * time.Millisecond
+
+// wantDeadline calls call with client under timeout and a context that ends
+// after ctxLimit, and fails unless the call ends with a deadline error after
+// limit, within 5 s. A call still waiting then is left to the test's end,
+// which closes its connection.
+func wantDeadline(t *testing.T, what string, call func(context.Context, torcontrol.Client) error, client torcontrol.Client,
+	timeout, ctxLimit time.Duration) {
+	t.Helper()
+	client.Timeout = timeout
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(t.Context(), ctxLimit)
+	defer cancel()
+	ended := make(chan error, 1)
+	go func() { ended <- call(ctx, client) }()
+	select {
+	case err := <-ended:
+		if elapsed := time.Since(start); !errors.Is(err, os.ErrDeadlineExceeded) || elapsed < limit {
 			t.Errorf("%s ended after %v with %v, want a deadline error after %v", what, elapsed, err, limit)
 		}
+	case <-time.After(5 * time.Second):
+		t.Errorf("%s still waits after 5 s, want a deadline error after %v", what, limit)
 	}
+}
+
+// A Tor that authenticates the client, then never answers its command, holds
+// each call no longer than the deadline set before the authentication.
+func TestEveryCallEndsAtItsTimeoutAfterAuthenticating(t *testing.T) {
+	f, client := startFakeTor(t, map[string]string{
+		"GETINFO status/bootstrap-phase": "", "SIGNAL NEWNYM": "", "GETINFO circuit-status": "",
+	})
 	for name, call := range calls {
-		check(name+" at its Timeout", call, torcontrol.Client{Socket: socket, Cookie: cookie, Timeout: limit}, time.Minute)
-		check(name+" at its context's deadline", call, torcontrol.Client{Socket: socket, Cookie: cookie, Timeout: 10 * time.Second}, limit)
+		wantDeadline(t, name+" at its Timeout", call, client, limit, time.Minute)
+		wantDeadline(t, name+" at its context's deadline", call, client, 10*time.Second, limit)
+	}
+	if got := f.commands(); len(got) != 2*len(calls) {
+		t.Fatalf("Tor got %q, want each call's command twice, each after an authentication", got)
+	}
+}
+
+// A client without a positive Timeout is refused, with an error that says
+// so, before it reaches Tor.
+func TestNonPositiveTimeoutIsRefused(t *testing.T) {
+	f, client := startFakeTor(t, map[string]string{"SIGNAL NEWNYM": "250 OK\r\n"})
+	for _, timeout := range []time.Duration{0, -time.Second} {
+		client.Timeout = timeout
+		for name, call := range calls {
+			err := call(t.Context(), client)
+			if err == nil || !strings.Contains(err.Error(), "Timeout is "+timeout.String()+", and must be positive") {
+				t.Errorf("%s with Timeout %v = %v, want an error naming the Timeout", name, timeout, err)
+			}
+		}
+	}
+	if got := f.commands(); len(got) != 0 {
+		t.Fatalf("Tor got %q from a client without a positive Timeout", got)
+	}
+}
+
+// A data block's lines that start with a period were sent with one more,
+// and the reader takes it off, a line that is a period alone included.
+func TestDataBlockUndoesDotStuffing(t *testing.T) {
+	value := ".leading period\nplain\n..two periods\n.\nlast"
+	_, client := startFakeTor(t, map[string]string{"GETINFO some/key": getinfo("some/key", value)})
+	got, err := client.GetInfo(t.Context(), "some/key")
+	if want := value + "\n"; err != nil || got != want {
+		t.Fatalf("GetInfo = %q, %v, want %q", got, err, want)
+	}
+}
+
+// A Tor that closes the connection in the middle of a reply fails the call
+// at once, never with a reply cut short read as whole.
+func TestCallsFailWhenTorHangsUpMidReply(t *testing.T) {
+	status, err := os.ReadFile(filepath.Join("testdata", "circuit-status.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, _, _ := strings.Cut(string(status), "\n")
+	_, client := startFakeTor(t, map[string]string{
+		"GETINFO status/bootstrap-phase": "250-status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=100 TAG=done\r\n" + hangUp,
+		"SIGNAL NEWNYM":                  hangUp,
+		"GETINFO circuit-status":         "250+circuit-status=\r\n" + first + "\r\n" + hangUp,
+	})
+	for name, call := range calls {
+		start := time.Now()
+		if err := call(t.Context(), client); !errors.Is(err, io.ErrUnexpectedEOF) || time.Since(start) > time.Second {
+			t.Errorf("%s = %v after %v, want an unexpected end of the reply at once", name, err, time.Since(start))
+		}
+	}
+}
+
+func TestReadyRefusesABootstrapPhaseWithoutProgress(t *testing.T) {
+	for _, phase := range []string{
+		`NOTICE BOOTSTRAP TAG=done SUMMARY="Done"`,
+		`NOTICE BOOTSTRAP PROGRESS=done TAG=done SUMMARY="Done"`,
+		`NOTICE BOOTSTRAP PROGRESS= TAG=done SUMMARY="Done"`,
+		`NOTICE BOOTSTRAP PROGRESS=100 TAG=done SUMMARY="Done`,
+	} {
+		_, client := startFakeTor(t, map[string]string{
+			"GETINFO status/bootstrap-phase": getinfo("status/bootstrap-phase", phase),
+		})
+		if ready, err := client.Ready(t.Context()); ready || err == nil {
+			t.Errorf("Ready at %s = %v, %v, want false and an error", phase, ready, err)
+		}
+	}
+}
+
+// An error about the circuit status never quotes a circuit's line, which
+// holds the nonce of the scan it serves.
+func TestExitsErrorsCarryNoNonce(t *testing.T) {
+	line := "41 BUILT $5F3D2C1B0A9E8D7C6B5A49382716054F3E2D1C0B~GuardAlpha,$" + charlie +
+		"~ExitCharlie PURPOSE=GENERAL SOCKS_USERNAME=\"" + nonce + "\" SOCKS_PASSWORD=\"10.235.0.7"
+	for name, answer := range map[string]string{
+		"an unterminated quoted string": getinfo("circuit-status", line+"\n"+line),
+		"a malformed reply line":        "25x-circuit-status=" + line + "\"\r\n250 OK\r\n",
+	} {
+		_, client := startFakeTor(t, map[string]string{"GETINFO circuit-status": answer})
+		_, err := client.Exits(t.Context(), nonce)
+		if err == nil || strings.Contains(err.Error(), nonce) {
+			t.Errorf("%s: Exits = %v, want an error without the nonce", name, err)
+		}
 	}
 }
 

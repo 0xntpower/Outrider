@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"outrider/internal/platform/db"
+	"outrider/internal/platform/torcontrol"
 	"outrider/internal/scanner/job"
 )
 
@@ -46,8 +47,8 @@ var (
 	ErrConflict = errors.New("the scan's state does not allow this")
 )
 
-// Store keeps scans in the scans, scanner_runs and refusals tables, which it
-// alone writes (HRA 2.2). Every transition is one guarded write, WHERE the
+// Store keeps scans in the scans, scanner_runs, refusals and scan_exits
+// tables, which it alone writes (HRA 2.2). Every transition is one guarded write, WHERE the
 // row is in the state the transition leaves, with RowsAffected checked
 // (HRG 7.1). A write that finds the scan in another state changes nothing
 // and answers ErrConflict, and one that finds no scan answers ErrNotFound.
@@ -293,6 +294,68 @@ func (s *Store) Refusals(ctx context.Context, id int64) ([]Refused, error) {
 	return refusals, nil
 }
 
+// SaveExits stores the exits a Tor scan's circuits used, in one transaction,
+// each once per scan. An exit the scan has already keeps its nickname, its
+// first_seen and its address, unless that address is empty, as for an exit
+// Tor had no router status for at an earlier read: a later read's address
+// fills it. No exits is a no-op, and a missing scan is ErrNotFound. The scan
+// may be in any state.
+func (s *Store) SaveExits(ctx context.Context, id int64, exits []torcontrol.Exit) error {
+	if len(exits) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+	seen := time.Now().UnixMilli()
+	err := db.InTx(ctx, s.db, func(tx *sql.Tx) error {
+		if err := scanExists(ctx, tx, id); err != nil {
+			return err
+		}
+		for _, e := range exits {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO scan_exits (scan_id, fingerprint, nickname, address, first_seen)
+				VALUES (?, ?, ?, ?, ?)
+				ON CONFLICT (scan_id, fingerprint) DO UPDATE SET address = excluded.address
+				WHERE scan_exits.address = '' AND excluded.address != ''`,
+				id, e.Fingerprint, e.Nickname, e.Address, seen); err != nil {
+				return fmt.Errorf("insert the exit %s: %w", e.Fingerprint, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("save the exits of scan %d: %w", id, err)
+	}
+	return nil
+}
+
+// Exits returns the exits the scan's circuits used, in the order SaveExits
+// first saw them. None, or no scan with the id, gives an empty list, never
+// nil.
+func (s *Store) Exits(ctx context.Context, id int64) ([]torcontrol.Exit, error) {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+	// scan_exits' key is not an INTEGER PRIMARY KEY, so its rowid grows with
+	// each insert, and an upsert keeps a row's rowid.
+	rows, err := s.db.QueryContext(ctx, `SELECT fingerprint, nickname, address FROM scan_exits WHERE scan_id = ?
+		ORDER BY rowid`, id)
+	if err != nil {
+		return nil, fmt.Errorf("exits of scan %d: %w", id, err)
+	}
+	defer rows.Close()
+	exits := []torcontrol.Exit{}
+	for rows.Next() {
+		var e torcontrol.Exit
+		if err := rows.Scan(&e.Fingerprint, &e.Nickname, &e.Address); err != nil {
+			return nil, fmt.Errorf("exits of scan %d: read a row: %w", id, err)
+		}
+		exits = append(exits, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("exits of scan %d: read the rows: %w", id, err)
+	}
+	return exits, nil
+}
+
 // Recover settles, in one transaction, the scans a restart interrupted.
 // Every running scan fails with "Outrider restarted mid-scan". Every queued
 // scan with a session fails with "the session was lost in a restart, start
@@ -364,9 +427,9 @@ func (s *Store) HasActive(ctx context.Context, siteID int64) (bool, error) {
 	return active, nil
 }
 
-// Delete deletes a scan that has ended, and with it its runs, findings and
-// refusals. A queued or running scan is ErrConflict, and a missing one
-// ErrNotFound.
+// Delete deletes a scan that has ended, and with it its runs, findings,
+// refusals and exits. A queued or running scan is ErrConflict, and a missing
+// one ErrNotFound.
 func (s *Store) Delete(ctx context.Context, id int64) error {
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()

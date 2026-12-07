@@ -29,10 +29,13 @@ type Exit struct {
 
 // Client talks to Tor's control socket. Each call opens its own connection,
 // authenticates with the cookie, sends its command and closes, all within
-// Timeout, so a Client is safe for concurrent use. Socket is the socket's
+// Timeout, so a Client is safe for concurrent use. A Timeout that is not
+// positive fails every call before it reaches Tor. Socket is the socket's
 // path and Cookie the path of Tor's cookie file, which each call reads anew
 // because Tor writes a new cookie every time it starts. The cookie is a
-// secret: it reaches nothing but the socket, never an error.
+// secret: it reaches nothing but the socket, never an error. No error quotes
+// a line of circuit-status either, since each carries the isolation of the
+// scan its circuit serves.
 type Client struct {
 	Socket  string
 	Cookie  string
@@ -74,6 +77,9 @@ func (c Client) NewIdentity(ctx context.Context) error {
 // whose SOCKS_USERNAME is isolation, each once, with its address from
 // GETINFO ns/id/<fingerprint>. An exit that has left the consensus since its
 // circuit was built has no router status, and keeps an empty address.
+// isolation must be printable ASCII, as the egress's nonces are: Tor writes
+// any other byte of a SOCKS_USERNAME as a C escape, which Exits does not
+// decode, so no circuit would match.
 func (c Client) Exits(ctx context.Context, isolation string) ([]Exit, error) {
 	cn, err := c.open(ctx)
 	if err != nil {
@@ -106,6 +112,9 @@ type conn struct {
 // open dials the socket and authenticates, with the connection's deadline at
 // the earlier of ctx's and Timeout from now.
 func (c Client) open(ctx context.Context) (*conn, error) {
+	if c.Timeout <= 0 {
+		return nil, fmt.Errorf("tor control client: Timeout is %v, and must be positive", c.Timeout)
+	}
 	cookie, err := os.ReadFile(c.Cookie)
 	if err != nil {
 		return nil, fmt.Errorf("read tor's control cookie: %w", err)
@@ -129,6 +138,9 @@ func (c Client) open(ctx context.Context) (*conn, error) {
 	return cn, nil
 }
 
+// errUnterminated is a reply line that ends inside a quoted string.
+var errUnterminated = errors.New("the line ends inside a quoted string")
+
 // replyLine is one line of a reply. A data line ("250+") carries the data
 // block that follows it, the dot-stuffing of its lines undone.
 type replyLine struct {
@@ -145,7 +157,8 @@ type replyError struct {
 func (e *replyError) Error() string { return "tor answered " + e.code + " " + e.text }
 
 // command sends line and reads Tor's reply, which fails unless its status is
-// 250.
+// 250. A malformed line is named by its first four bytes alone, the status
+// code and separator, since the rest may be a circuit's.
 func (cn *conn) command(line string) ([]replyLine, error) {
 	if _, err := io.WriteString(cn, line+"\r\n"); err != nil {
 		return nil, fmt.Errorf("send the command: %w", err)
@@ -157,7 +170,7 @@ func (cn *conn) command(line string) ([]replyLine, error) {
 			return nil, err
 		}
 		if len(raw) < 4 || strings.Trim(raw[:3], "0123456789") != "" {
-			return nil, fmt.Errorf("malformed reply line %q", raw)
+			return nil, fmt.Errorf("malformed reply line starting %q", raw[:min(len(raw), 4)])
 		}
 		code, text := raw[:3], raw[4:]
 		switch raw[3] {
@@ -175,7 +188,7 @@ func (cn *conn) command(line string) ([]replyLine, error) {
 			}
 			return append(lines, replyLine{text: text}), nil
 		default:
-			return nil, fmt.Errorf("malformed reply line %q", raw)
+			return nil, fmt.Errorf("malformed reply line starting %q", raw[:4])
 		}
 	}
 }
@@ -254,14 +267,16 @@ func (cn *conn) address(fingerprint string) (string, error) {
 // isolatedExits reads circuit-status, one circuit a line as
 // "CircuitID CircStatus Path [keyword=value ...]", and returns the last hop of
 // each BUILT circuit whose SOCKS_USERNAME is isolation, each once, in the
-// order they first appear.
+// order they first appear. A line it cannot split is named by its number.
 func isolatedExits(status, isolation string) ([]Exit, error) {
 	var exits []Exit
 	seen := map[string]bool{}
+	n := 0
 	for line := range strings.Lines(status) {
+		n++
 		fields, err := splitFields(strings.TrimSuffix(line, "\n"))
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("circuit-status line %d: %w", n, err)
 		}
 		if len(fields) < 3 || fields[1] != "BUILT" || !slices.Contains(fields[3:], "SOCKS_USERNAME="+isolation) {
 			continue
@@ -297,7 +312,7 @@ func lastHop(path string) (Exit, error) {
 func bootstrapProgress(phase string) (int, error) {
 	fields, err := splitFields(phase)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("bootstrap phase %q: %w", phase, err)
 	}
 	for _, f := range fields {
 		if value, ok := strings.CutPrefix(f, "PROGRESS="); ok {
@@ -313,7 +328,8 @@ func bootstrapProgress(phase string) (int, error) {
 
 // splitFields splits a reply line at the spaces outside quoted strings and
 // unquotes those strings, in which, by the control-spec, a backslash escapes
-// the character after it. KEY="a b" becomes the one field KEY=a b.
+// the character after it. KEY="a b" becomes the one field KEY=a b. Its error
+// does not quote the line, which the caller names.
 func splitFields(line string) ([]string, error) {
 	var (
 		fields          []string
@@ -326,7 +342,7 @@ func splitFields(line string) ([]string, error) {
 		case quoted && ch == '\\':
 			i++
 			if i == len(line) {
-				return nil, fmt.Errorf("reply line ends inside a quoted string: %q", line)
+				return nil, errUnterminated
 			}
 			field.WriteByte(line[i])
 		case ch == '"':
@@ -344,7 +360,7 @@ func splitFields(line string) ([]string, error) {
 		}
 	}
 	if quoted {
-		return nil, fmt.Errorf("reply line ends inside a quoted string: %q", line)
+		return nil, errUnterminated
 	}
 	if inField {
 		fields = append(fields, field.String())

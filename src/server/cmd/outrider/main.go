@@ -23,9 +23,14 @@
 // OUTRIDER_TOR_SCOPE_FILE (default /scope-tor/scope.json),
 // OUTRIDER_EGRESS_TOR_LOG_DIR (default /egress-tor-log) and
 // OUTRIDER_EGRESS_TOR_PROXY (default http://outrider-egress-tor:3128). The
-// two routes may share no directory and no proxy. A job directory, a scope
-// file's directory or an egress log directory that is missing, or is not a
-// directory, fails the start.
+// two routes may share no directory and no proxy. A Tor scan starts only once
+// Tor has finished bootstrapping, which the server asks through Tor's control
+// socket, OUTRIDER_TOR_CONTROL_SOCKET (default
+// /run/tor-control/control.sock), with the cookie Tor writes to
+// OUTRIDER_TOR_CONTROL_COOKIE (default /run/tor-control/control.authcookie),
+// and which GET /api/v1/status reports. A job directory, a scope file's
+// directory, an egress log directory or the control socket's directory that
+// is missing, or is not a directory, fails the start.
 package main
 
 import (
@@ -55,6 +60,7 @@ import (
 	"outrider/internal/platform/httpserve"
 	"outrider/internal/platform/logging"
 	"outrider/internal/platform/safego"
+	"outrider/internal/platform/torcontrol"
 	"outrider/internal/scan"
 	"outrider/internal/scanner/feroxbuster"
 	"outrider/internal/scanner/job"
@@ -87,6 +93,13 @@ const (
 	defaultEgressTorLogDir = "/egress-tor-log"
 	egressTorProxyEnv      = "OUTRIDER_EGRESS_TOR_PROXY"
 	defaultEgressTorProxy  = "http://outrider-egress-tor:3128"
+
+	torControlSocketEnv     = "OUTRIDER_TOR_CONTROL_SOCKET"
+	defaultTorControlSocket = "/run/tor-control/control.sock"
+	torControlCookieEnv     = "OUTRIDER_TOR_CONTROL_COOKIE"
+	defaultTorControlCookie = "/run/tor-control/control.authcookie"
+	// torControlTimeout bounds each call to Tor's control socket.
+	torControlTimeout = 5 * time.Second
 	// testRateEnv replaces every job's requests a second. Only the test stacks
 	// make.py generates set it, so a scan of the local test target does not
 	// wait on the rate meant for a real site.
@@ -97,6 +110,8 @@ const (
 	workerPoll  = time.Second
 	workerStall = 4 * time.Minute
 	workerGrace = 4 * time.Minute
+	// workerExitSample is how often the worker reads a Tor scan's exits.
+	workerExitSample = 15 * time.Second
 
 	readHeaderTimeout = 10 * time.Second
 	readTimeout       = 30 * time.Second
@@ -152,6 +167,10 @@ type config struct {
 	torScopeFile    string
 	egressTorLogDir string
 	egressTorProxy  string
+	// torControlSocket is Tor's control socket, and torControlCookie the
+	// file Tor writes its cookie to.
+	torControlSocket string
+	torControlCookie string
 	// testRate, when above zero, replaces every job's requests a second
 	// (OUTRIDER_TEST_REQUESTS_PER_SECOND, test stacks only).
 	testRate int
@@ -171,6 +190,9 @@ func loadConfig(getenv func(string) string) (config, error) {
 		torScopeFile:    cmp.Or(getenv(torScopeFileEnv), defaultTorScopeFile),
 		egressTorLogDir: cmp.Or(getenv(egressTorLogDirEnv), defaultEgressTorLogDir),
 		egressTorProxy:  cmp.Or(getenv(egressTorProxyEnv), defaultEgressTorProxy),
+
+		torControlSocket: cmp.Or(getenv(torControlSocketEnv), defaultTorControlSocket),
+		torControlCookie: cmp.Or(getenv(torControlCookieEnv), defaultTorControlCookie),
 	}
 	var errs []error
 	if _, err := httpserve.ListenPort(listenEnv, cfg.listen); err != nil {
@@ -310,6 +332,7 @@ func runServer(ctx context.Context, getenv func(string) string) (code int) {
 		"tor_scope_file", cfg.torScopeFile,
 		"egress_tor_log_dir", cfg.egressTorLogDir,
 		"egress_tor_proxy", cfg.egressTorProxy,
+		"tor_control_socket", cfg.torControlSocket,
 	)
 	if cfg.testRate > 0 {
 		logger.WarnContext(ctx, "a test rate replaces every scan job's requests a second",
@@ -319,20 +342,22 @@ func runServer(ctx context.Context, getenv func(string) string) (code int) {
 }
 
 // checkDirs fails unless every directory the scan service uses is there and
-// is a directory: each scanner's job directory, and for each route its scope
-// file's directory and its egress log directory. The error names each one
-// that is not, with the setting it comes from. Recover would catch a missing
-// scope directory too, but it only logs a job directory it cannot clear, and
-// nothing at the start reads an egress log.
+// is a directory: each scanner's job directory, for each route its scope
+// file's directory and its egress log directory, and the directory of Tor's
+// control socket. The error names each one that is not, with the setting it
+// comes from. Recover would catch a missing scope directory too, but it only
+// logs a job directory it cannot clear, nothing at the start reads an egress
+// log, and the socket itself is missing until Tor starts.
 func checkDirs(cfg config) error {
 	type dir struct{ setting, path string }
-	dirs := make([]dir, 0, len(scanners)+4)
+	dirs := make([]dir, 0, len(scanners)+5)
 	for _, name := range scanners {
 		dirs = append(dirs, dir{jobsDirEnv, filepath.Join(cfg.jobsDir, name)})
 	}
 	dirs = append(dirs,
 		dir{scopeFileEnv, filepath.Dir(cfg.scopeFile)}, dir{egressLogDirEnv, cfg.egressLogDir},
-		dir{torScopeFileEnv, filepath.Dir(cfg.torScopeFile)}, dir{egressTorLogDirEnv, cfg.egressTorLogDir})
+		dir{torScopeFileEnv, filepath.Dir(cfg.torScopeFile)}, dir{egressTorLogDirEnv, cfg.egressTorLogDir},
+		dir{torControlSocketEnv, filepath.Dir(cfg.torControlSocket)})
 	var errs []error
 	for _, d := range dirs {
 		info, err := os.Stat(d.path)
@@ -397,8 +422,9 @@ func newServer(logger *slog.Logger, cfg config, database *sql.DB) (*http.Server,
 	for _, name := range scanners {
 		dirs[name] = job.NewDir(filepath.Join(cfg.jobsDir, name))
 	}
-	scans, err := scan.NewService(scanStore, sites, findings, dirs, lanes(cfg), scan.Config{
-		Poll: workerPoll, Stall: workerStall, Grace: workerGrace, TestRequestsPerSecond: cfg.testRate,
+	scans, err := scan.NewService(scanStore, sites, findings, dirs, lanes(cfg), torClient(cfg), scan.Config{
+		Poll: workerPoll, Stall: workerStall, Grace: workerGrace, ExitSample: workerExitSample,
+		TestRequestsPerSecond: cfg.testRate,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("set up the scan service: %w", err)
@@ -435,6 +461,11 @@ func lanes(cfg config) map[scan.Route]scan.Lane {
 			Proxy: cfg.egressTorProxy,
 		},
 	}
+}
+
+// torClient is the client of Tor's control socket the scan service asks.
+func torClient(cfg config) torcontrol.Client {
+	return torcontrol.Client{Socket: cfg.torControlSocket, Cookie: cfg.torControlCookie, Timeout: torControlTimeout}
 }
 
 // noSuchRoute answers a GET under /api/ that no API route takes. A GET is

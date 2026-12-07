@@ -57,6 +57,9 @@ type handler struct {
 //     named by report.Filename, never cached, under the report's
 //     Content-Security-Policy with a sandbox. version is the Outrider
 //     version the report names.
+//   - GET /api/v1/status answers the service's Readiness at version,
+//     {"version": string, "tor_ready": bool}, 200 whether or not Tor
+//     answers.
 //
 // A scan is the JSON of Scan. A refusal is httpjson's error body: 400 for a
 // body that does not decode, or a start Start refuses, with Start's message
@@ -79,6 +82,7 @@ func Routes(mux *http.ServeMux, svc *Service, version string) {
 	mux.HandleFunc("POST /api/v1/scans/{id}/cancel", h.cancel)
 	mux.HandleFunc("DELETE /api/v1/scans/{id}", h.delete)
 	mux.HandleFunc("GET /api/v1/scans/{id}/export", h.export)
+	mux.HandleFunc("GET /api/v1/status", h.status)
 }
 
 func (h handler) start(w http.ResponseWriter, r *http.Request) {
@@ -214,6 +218,10 @@ func (h handler) export(w http.ResponseWriter, r *http.Request) {
 		// The status line has gone out, so the client cannot be told.
 		slog.WarnContext(r.Context(), "scan export not written", "scan_id", id, "error", err)
 	}
+}
+
+func (h handler) status(w http.ResponseWriter, r *http.Request) {
+	httpjson.Write(r.Context(), w, http.StatusOK, h.svc.Readiness(r.Context(), h.version))
 }
 
 // writeError answers err, an error of the service, with its status and

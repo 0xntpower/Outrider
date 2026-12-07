@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"outrider/internal/platform/db"
+	"outrider/internal/platform/torcontrol"
 	"outrider/internal/scan"
 	"outrider/internal/scanner/feroxbuster"
 	"outrider/internal/scanner/job"
@@ -984,5 +985,80 @@ func TestBaselineComparesOneRoute(t *testing.T) {
 	}
 	if id, ok := baseline(laterTor); !ok || id != firstTor.ID {
 		t.Fatalf("the later Tor scan's baseline = %d, %v, want %d", id, ok, firstTor.ID)
+	}
+}
+
+// A scan keeps each exit once, in the order first seen. An exit Tor had no
+// router status for, so with no address, takes the address a later read
+// finds, and an address once known is kept. Exits go with their scan.
+func TestExitsRoundTrip(t *testing.T) {
+	s, d := newStore(t)
+	shop := addSite(t, d, "Shop")
+	sc := enqueueOn(t, s, shop, job.Safe, scan.RouteTor, false, "a.example")
+	markRunning(t, s, sc.ID)
+	exits := func(id int64) []torcontrol.Exit {
+		t.Helper()
+		got, err := s.Exits(t.Context(), id)
+		if err != nil {
+			t.Fatalf("Exits(%d): %v", id, err)
+		}
+		return got
+	}
+	if got := exits(sc.ID); got == nil || len(got) != 0 {
+		t.Fatalf("Exits of a scan with none = %#v, want an empty list", got)
+	}
+
+	const (
+		alpha   = "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678"
+		bravo   = "3C4D5E6F708192A3B4C5D6E7F8091A2B3C4D5E6F"
+		charlie = "9A8B7C6D5E4F30211203F4E5D6C7B8A9F0E1D2C3"
+	)
+	reads := [][]torcontrol.Exit{
+		{{Fingerprint: alpha, Nickname: "ExitAlpha"}, {Fingerprint: bravo, Nickname: "ExitBravo", Address: "203.0.113.41"}},
+		{
+			{Fingerprint: charlie, Nickname: "ExitCharlie", Address: "192.0.2.77"},
+			{Fingerprint: alpha, Nickname: "ExitAlpha", Address: "198.51.100.23"},
+			{Fingerprint: bravo, Nickname: "ExitBravo"},
+		},
+		{{Fingerprint: bravo, Nickname: "ExitBravo", Address: "203.0.113.99"}, {Fingerprint: alpha, Nickname: "ExitAlpha"}},
+	}
+	for _, read := range reads {
+		if err := s.SaveExits(t.Context(), sc.ID, read); err != nil {
+			t.Fatalf("SaveExits(%+v): %v", read, err)
+		}
+	}
+	want := []torcontrol.Exit{
+		{Fingerprint: alpha, Nickname: "ExitAlpha", Address: "198.51.100.23"},
+		{Fingerprint: bravo, Nickname: "ExitBravo", Address: "203.0.113.41"},
+		{Fingerprint: charlie, Nickname: "ExitCharlie", Address: "192.0.2.77"},
+	}
+	if got := exits(sc.ID); !reflect.DeepEqual(got, want) {
+		t.Fatalf("Exits = %+v, want %+v", got, want)
+	}
+
+	// No exits is a no-op, even for a scan that does not exist, and a scan
+	// that does not exist is ErrNotFound.
+	for _, es := range [][]torcontrol.Exit{nil, {}} {
+		if err := s.SaveExits(t.Context(), sc.ID+100, es); err != nil {
+			t.Fatalf("SaveExits(%#v) = %v, want nil", es, err)
+		}
+	}
+	if err := s.SaveExits(t.Context(), sc.ID+100, want); !errors.Is(err, scan.ErrNotFound) {
+		t.Fatalf("SaveExits of a missing scan = %v, want ErrNotFound", err)
+	}
+	other := enqueueOn(t, s, shop, job.Safe, scan.RouteTor, false, "a.example")
+	if got := exits(other.ID); len(got) != 0 {
+		t.Fatalf("another scan's Exits = %+v", got)
+	}
+
+	finish(t, s, sc.ID, scan.Completed, "")
+	if got := exits(sc.ID); !reflect.DeepEqual(got, want) {
+		t.Fatalf("Exits after the scan ended = %+v, want %+v", got, want)
+	}
+	if err := s.Delete(t.Context(), sc.ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if n := count(t, d, `SELECT count(*) FROM scan_exits`); n != 0 {
+		t.Fatalf("%d exits left after their scan was deleted", n)
 	}
 }

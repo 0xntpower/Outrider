@@ -20,6 +20,7 @@ import (
 	"outrider/internal/egress"
 	"outrider/internal/platform/buildinfo"
 	"outrider/internal/platform/httpserve"
+	"outrider/internal/platform/torcontrol"
 	"outrider/internal/scan"
 )
 
@@ -46,6 +47,9 @@ func TestLoadConfigDefaults(t *testing.T) {
 		cfg.egressTorProxy != "http://outrider-egress-tor:3128" {
 		t.Fatalf("cfg = %+v, want /scope-tor/scope.json, /egress-tor-log and http://outrider-egress-tor:3128", cfg)
 	}
+	if cfg.torControlSocket != "/run/tor-control/control.sock" || cfg.torControlCookie != "/run/tor-control/control.authcookie" {
+		t.Fatalf("cfg = %+v, want Tor's control socket and cookie on /run/tor-control", cfg)
+	}
 }
 
 func TestLoadConfigReadsTheEnvironment(t *testing.T) {
@@ -62,6 +66,8 @@ func TestLoadConfigReadsTheEnvironment(t *testing.T) {
 		"OUTRIDER_TOR_SCOPE_FILE":     "/srv/scope-tor/current.json",
 		"OUTRIDER_EGRESS_TOR_LOG_DIR": "/srv/refused-tor",
 		"OUTRIDER_EGRESS_TOR_PROXY":   "http://10.0.0.6:8080",
+		"OUTRIDER_TOR_CONTROL_SOCKET": "/srv/tor/control",
+		"OUTRIDER_TOR_CONTROL_COOKIE": "/srv/tor/cookie",
 	}))
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
@@ -79,6 +85,9 @@ func TestLoadConfigReadsTheEnvironment(t *testing.T) {
 	if cfg.torScopeFile != "/srv/scope-tor/current.json" || cfg.egressTorLogDir != "/srv/refused-tor" ||
 		cfg.egressTorProxy != "http://10.0.0.6:8080" {
 		t.Fatalf("cfg = %+v, want the Tor scope, egress log and proxy settings", cfg)
+	}
+	if cfg.torControlSocket != "/srv/tor/control" || cfg.torControlCookie != "/srv/tor/cookie" {
+		t.Fatalf("cfg = %+v, want the Tor control socket and cookie settings", cfg)
 	}
 }
 
@@ -140,6 +149,21 @@ func TestLanesPairEachScopeWithItsProxy(t *testing.T) {
 		if scope, ok := lane.Scope.(egress.ScopeFile); !ok || scope != w.scope || lane.Proxy != w.proxy {
 			t.Errorf("the %v lane = %+v, want %+v through %s", route, lane, w.scope, w.proxy)
 		}
+	}
+}
+
+// The scan service asks Tor through its control socket with the cookie,
+// and each call ends within 5 s.
+func TestTorClientUsesTheControlSettings(t *testing.T) {
+	cfg, err := loadConfig(env(map[string]string{
+		"OUTRIDER_TOR_CONTROL_SOCKET": "/srv/tor/control", "OUTRIDER_TOR_CONTROL_COOKIE": "/srv/tor/cookie",
+	}))
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	want := torcontrol.Client{Socket: "/srv/tor/control", Cookie: "/srv/tor/cookie", Timeout: 5 * time.Second}
+	if got := torClient(cfg); got != want {
+		t.Fatalf("torClient = %+v, want %+v", got, want)
 	}
 }
 
@@ -210,6 +234,9 @@ func TestRunServerExitsOneWhenAScanDirectoryIsMissing(t *testing.T) {
 		}},
 		{"the Tor egress log directory missing", "OUTRIDER_EGRESS_TOR_LOG_DIR", func(t *testing.T, vars map[string]string) string {
 			return remove(t, vars["OUTRIDER_EGRESS_TOR_LOG_DIR"])
+		}},
+		{"the Tor control socket's directory missing", "OUTRIDER_TOR_CONTROL_SOCKET", func(t *testing.T, vars map[string]string) string {
+			return remove(t, filepath.Dir(vars["OUTRIDER_TOR_CONTROL_SOCKET"]))
 		}},
 		{"the egress log directory a file", "OUTRIDER_EGRESS_LOG_DIR", func(t *testing.T, vars map[string]string) string {
 			path := remove(t, vars["OUTRIDER_EGRESS_LOG_DIR"])
@@ -321,6 +348,12 @@ func TestRunServerRunsScansAndStopsItsWorker(t *testing.T) {
 	if code != http.StatusOK || !strings.Contains(body, "by Outrider "+buildinfo.Version) {
 		t.Fatalf("GET %s = %d %.200s, want 200 with the report naming Outrider %s", exportURL, code, body, buildinfo.Version)
 	}
+	// The status names the same version, and Tor, whose control socket is
+	// not there, is not ready.
+	code, body = call(t, http.MethodGet, base+"/api/v1/status", "")
+	if want := `{"version":"` + buildinfo.Version + `","tor_ready":false}`; code != http.StatusOK || strings.TrimSpace(body) != want {
+		t.Fatalf("GET /api/v1/status = %d %s, want 200 with %s", code, body, want)
+	}
 
 	// The worker runs: it publishes the scope and hands each scanner its job.
 	jobs := vars["OUTRIDER_JOBS_DIR"]
@@ -404,6 +437,7 @@ func scanEnv(t *testing.T) map[string]string {
 	jobs := filepath.Join(dir, "jobs")
 	for _, d := range []string{
 		"jobs/feroxbuster", "jobs/nuclei", "jobs/testssl", "jobs/zap", "scope", "egress-log", "scope-tor", "egress-tor-log",
+		"tor-control",
 	} {
 		if err := os.MkdirAll(filepath.Join(dir, d), 0o700); err != nil {
 			t.Fatalf("make %s: %v", d, err)
@@ -418,6 +452,8 @@ func scanEnv(t *testing.T) map[string]string {
 
 		"OUTRIDER_TOR_SCOPE_FILE":     filepath.Join(dir, "scope-tor", "scope.json"),
 		"OUTRIDER_EGRESS_TOR_LOG_DIR": filepath.Join(dir, "egress-tor-log"),
+		"OUTRIDER_TOR_CONTROL_SOCKET": filepath.Join(dir, "tor-control", "control.sock"),
+		"OUTRIDER_TOR_CONTROL_COOKIE": filepath.Join(dir, "tor-control", "control.authcookie"),
 	}
 }
 
@@ -522,6 +558,9 @@ func TestServerGuardsEveryRoute(t *testing.T) {
 		{http.MethodPost, "/api/v1/scans/1/cancel", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
 		{http.MethodDelete, "/api/v1/scans/1", "127.0.0.1:8730", "", http.StatusNotFound},
 		{http.MethodDelete, "/api/v1/scans/1", "127.0.0.1:8730", "cross-site", http.StatusForbidden},
+		// And the status route, which answers whether or not Tor does.
+		{http.MethodGet, "/api/v1/status", "127.0.0.1:8730", "", http.StatusOK},
+		{http.MethodGet, "/api/v1/status", "evil.example:8730", "", http.StatusForbidden},
 		// A cross-site write is refused on every route, whatever the path
 		// cleans to.
 		{http.MethodPost, "/", "127.0.0.1:8730", "cross-site", http.StatusForbidden},

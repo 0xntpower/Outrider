@@ -11,6 +11,7 @@ import (
 
 	"outrider/internal/egress"
 	"outrider/internal/finding"
+	"outrider/internal/platform/torcontrol"
 	"outrider/internal/scan"
 	"outrider/internal/scanner/feroxbuster"
 	"outrider/internal/scanner/job"
@@ -28,12 +29,18 @@ type (
 		Port   int    `json:"port"`
 		Reason string `json:"reason"`
 	}
+	exitJSON struct {
+		Fingerprint string `json:"fingerprint"`
+		Nickname    string `json:"nickname"`
+		Address     string `json:"address"`
+	}
 	viewJSON struct {
 		ID              int64         `json:"id"`
 		Status          string        `json:"status"`
 		Refusals        []refusedJSON `json:"refusals"`
 		ThirdParty      []refusedJSON `json:"third_party"`
 		CoverageWarning bool          `json:"coverage_warning"`
+		Exits           []exitJSON    `json:"exits"`
 	}
 	markedJSON struct {
 		ID              int64  `json:"id"`
@@ -57,12 +64,21 @@ type (
 func (a api) view(id int64) viewJSON {
 	a.t.Helper()
 	rec := a.do(http.MethodGet, scanPath(id), "")
-	for _, key := range []string{`"refusals":`, `"third_party":`, `"coverage_warning":`} {
+	for _, key := range []string{`"refusals":`, `"third_party":`, `"coverage_warning":`, `"exits":`} {
 		if !strings.Contains(rec.Body.String(), key) {
 			a.t.Fatalf("scan view %s has no %s", rec.Body.String(), key)
 		}
 	}
 	return decode[viewJSON](a.t, rec, http.StatusOK)
+}
+
+// exitsJSON is exits as the view's JSON lists them.
+func exitsJSON(exits ...torcontrol.Exit) []exitJSON {
+	out := make([]exitJSON, 0, len(exits))
+	for _, e := range exits {
+		out = append(out, exitJSON{Fingerprint: e.Fingerprint, Nickname: e.Nickname, Address: e.Address})
+	}
+	return out
 }
 
 func TestScanViewWarnsWhenEgressRefused(t *testing.T) {

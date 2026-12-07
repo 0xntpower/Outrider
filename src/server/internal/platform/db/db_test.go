@@ -392,6 +392,7 @@ func TestSchemaHasEveryTable(t *testing.T) {
 		},
 		"dismissals":        {"site_id", "fingerprint", "reason", "created_at"},
 		"refusals":          {"scan_id", "host", "port", "reason"},
+		"scan_exits":        {"scan_id", "fingerprint", "nickname", "address", "first_seen"},
 		"schema_migrations": {"version", "applied_at"},
 	}
 	tables := strs(t, d, `SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite!_%' ESCAPE '!' ORDER BY name`)
@@ -443,9 +444,11 @@ func TestDeletingASiteDeletesEverythingUnderIt(t *testing.T) {
 		VALUES (1, 'f', 'zap', '10038', 'shop.example', 'CSP', 'medium', '[]', '[]', 0, 0)`)
 	exec(t, d, `INSERT INTO dismissals (site_id, fingerprint, created_at) VALUES (1, 'f', 1)`)
 	exec(t, d, `INSERT INTO refusals (scan_id, host, port, reason) VALUES (1, '10.0.0.1', 443, 'private')`)
+	exec(t, d, `INSERT INTO scan_exits (scan_id, fingerprint, nickname, address, first_seen)
+		VALUES (1, 'A1B2C3D4E5F60718293A4B5C6D7E8F9012345678', 'ExitAlpha', '198.51.100.23', 1)`)
 
 	exec(t, d, `DELETE FROM sites WHERE id = 1`)
-	for _, table := range []string{"site_urls", "scans", "scanner_runs", "findings", "dismissals", "refusals"} {
+	for _, table := range []string{"site_urls", "scans", "scanner_runs", "findings", "dismissals", "refusals", "scan_exits"} {
 		if n := count(t, d, `SELECT count(*) FROM `+table); n != 0 {
 			t.Errorf("%d rows left in %s after their site was deleted", n, table)
 		}
