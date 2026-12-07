@@ -3,15 +3,41 @@
 # recorded runs of it through egress reported them. Each comes from one of the
 # target's deliberate weaknesses:
 #
-#   10038-1  no Content-Security-Policy header.
-#   10020-1  no X-Frame-Options header.
-#   10021    no X-Content-Type-Options header.
-#   10035-1  no Strict-Transport-Security header on HTTPS.
-#   10036-2  the Server header names nginx and its version.
-#   40012    /search reflects q into the page unescaped, which only the
-#            active scan of an attack finds.
-#   40035    /.git/config is served, which ZAP finds by asking for it in the
-#            active scan alone.
+#   10038-1   no Content-Security-Policy header.
+#   10020-1   no X-Frame-Options header.
+#   10021     no X-Content-Type-Options header.
+#   10035-1   no Strict-Transport-Security header on HTTPS.
+#   10036-2   the Server header names nginx and its version.
+#   40012     /search reflects q into the page unescaped, which only the
+#             active scan of an attack finds.
+#   40035     /.git/config is served, which ZAP finds by asking for it in the
+#             active scan alone.
+#   40026     /static/app.js writes location.hash into the page, which the
+#             active scan's DOM XSS rule finds by driving Firefox.
+#   120000-1  /static/app.js writes a value into localStorage, which only a
+#             browser that runs the bundle sees, as the Client Spider's does.
+#
+# /api/js-only is a path the bundle builds at run time, so only a browser asks
+# for it. The Client Spider runs at Attack alone, since it submits every form
+# it finds, the contact form among them.
+#
+# Every contract job carries a session, so the context excludes every logout
+# path at both levels. No spider asks for the /logout or /logoff the home page
+# links to, and no post of the account page's logout form reaches the target,
+# though the spiders post the account page's other form. A request to either
+# path would fail the job.
+#
+# Each job's final status must carry ZAP's count of its answers, above zero,
+# from which a Tor scan's share of blocked answers is judged.
+#
+# Firefox runs at Attack alone, so only there must /fingerprint.html, which
+# the home page links to, send what the browser shows a page of its host: a
+# time zone of UTC (resistFingerprinting reports Atlantic/Reykjavik, a zone
+# of UTC), en-US first among its languages, and no ICE candidate, since the
+# image's policies turn WebRTC off.
+
+[observed]
+answers = true
 
 [safe]
 rules = [
@@ -31,4 +57,27 @@ rules = [
   "10036-2",
   "40012",
   "40035",
+  "40026",
+  "120000-1",
 ]
+paths = ["/api/js-only"]
+fingerprint = true
+# Attack runs at 50 a second, under the test rate, which proves what the test
+# rate cannot: that ZAP's rate limit holds the Client Spider's browser. A
+# browser's first run of the home page's bundle fires 200 requests to
+# /api/js-only at once, and the Client Spider's Firefox is the first browser
+# to run it in a job. At 50 a second with rate_burst 1.5 the check allows 75
+# in a second, room for responses nginx logs late, as it logs each one when
+# it ends. Limited, the busiest second held 51. With ZAP's rate limit turned
+# off for the Client Spider alone, in a scratch copy of the plan, its browser
+# sent all 200 within one second, and the check failed that run. At the test
+# rate of 500 the allowance of 750 would hide the browser. 50 divides 1000,
+# so ZAP's whole-millisecond limiter keeps to it exactly. The Attack job's
+# 2,682 requests took 2 min 17 s, and the whole zap contract run, both
+# levels, 3 min 6 s, beside the other scanners' runs, when last measured
+# (2026-12-07). Safe runs at the test rate of 500 with no rate check, since
+# this one proves ZAP's limit for both levels: zap.go passes the job's rate
+# as the same -config network.ratelimit.rules.rule(0).reqsPerSec at either.
+rate = 50
+rate_check = true
+rate_burst = 1.5

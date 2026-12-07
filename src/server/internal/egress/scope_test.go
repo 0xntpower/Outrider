@@ -74,7 +74,7 @@ func TestScopeAdmits(t *testing.T) {
 func TestScopeFileRoundTripAndAbsence(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "scope.json")
-	want := egress.Scope{ScanID: 7, Hosts: []string{"example.com"}, Ports: []int{8443}, AllowOOB: true, HTTPSOnly: true}
+	want := egress.Scope{ScanID: 7, Hosts: []string{"example.com"}, Ports: []int{8443}, AllowOOB: true, HTTPSOnly: true, Isolation: "6f1d0c3a9be24e57"}
 
 	if _, ok, err := egress.ReadScope(path); err != nil || ok {
 		t.Fatalf("ReadScope before a write = ok %v, %v", ok, err)

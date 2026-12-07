@@ -15,13 +15,14 @@ var (
 	made     = finished.Add(5 * time.Minute)
 )
 
-// sample is a completed Safe scan without a session, by three scanners that
-// all completed, with two findings, most severe first.
+// sample is a completed direct Safe scan without a session, by three scanners
+// that all completed, with two findings, most severe first.
 func sample() report.Report {
 	return report.Report{
 		SiteName:   "Shop",
 		URLs:       []string{"https://shop.example/", "https://shop.example/account"},
 		Level:      "safe",
+		Route:      "direct",
 		Status:     "completed",
 		StartedAt:  started,
 		FinishedAt: finished,
@@ -127,7 +128,7 @@ func TestRenderListsEveryScannerAndMarksFailures(t *testing.T) {
 	}
 	head := top(t, render(t, r))
 	want := map[string][]string{
-		"nuclei":  {"<td>3.4.10</td>", ">Failed<", "<td>nuclei exited with status 2</td>"},
+		"nuclei":  {"<td>3.4.10</td>", ">Failed<", `<td class="text">nuclei exited with status 2</td>`},
 		"testssl": {"<td>3.2.1</td>", ">Timed out<"},
 		"zap":     {"<td>2.16.1</td>", ">Completed<"},
 	}
@@ -173,7 +174,6 @@ func TestRenderShowsCoverageWarning(t *testing.T) {
 		t.Errorf("a scan egress refused nothing for warns of coverage:\n%s", out)
 	}
 	r := sample()
-	r.CoverageWarning = true
 	r.Refusals = []report.Refusal{
 		{Host: "cdn.example.net", Port: 443, Reason: "host out of scope"},
 		{Host: "shop.example", Port: 80, Reason: "unreachable"},
@@ -198,6 +198,160 @@ func TestRenderShowsCoverageWarning(t *testing.T) {
 	}
 }
 
+// A scan that reads as blocked says so ahead of its findings, at the coverage
+// warning's weight, with the reason in full. One that does not, says nothing
+// of blocks.
+func TestRenderShowsTheBlockedWarning(t *testing.T) {
+	const heading = "<h2>Blocked</h2>"
+	if out := render(t, sample()); strings.Contains(out, heading) || strings.Contains(out, "blocked") {
+		t.Errorf("a scan that was not blocked speaks of a block:\n%s", out)
+	}
+	r := sample()
+	r.Route = "tor"
+	r.BlockedWarning = true
+	r.BlockedReason = "Blocked through Tor at the start: https://shop.example/account. " +
+		"zap met a challenge or a wall status in 70% of its 1000 answers."
+	r.Refusals = []report.Refusal{{Host: "www.shop.example", Port: 443, Reason: "host out of scope"}}
+	head := top(t, render(t, r))
+	// The notice names no culprit, as the scan's page does: a Tor scan that
+	// no start URL answered, or whose Tor stopped, reads as blocked too.
+	for _, want := range []string{
+		heading,
+		`<p class="notice">This scan was blocked or could not reach the site, so its findings may not be all the site has.</p>`,
+		`<p class="text">Blocked through Tor at the start: https://shop.example/account. ` +
+			`zap met a challenge or a wall status in 70% of its 1000 answers.</p>`,
+	} {
+		if !strings.Contains(head, want) {
+			t.Errorf("the top of the report lacks %s:\n%s", want, head)
+		}
+	}
+	if blocked, coverage := strings.Index(head, heading), strings.Index(head, "<h2>Coverage cut short</h2>"); coverage < blocked {
+		t.Errorf("the report warns of coverage ahead of the block:\n%s", head)
+	}
+	r.BlockedReason = `<script>alert("x")</script>`
+	if out := render(t, r); strings.Contains(out, "<script>") {
+		t.Errorf("the blocked reason is not escaped:\n%s", out)
+	}
+}
+
+// A blocked scan with no findings never reads clean: its empty findings
+// carry the caveat, and point at the Blocked section. One that was not
+// blocked says plainly it has none.
+func TestRenderNeverReadsABlockedScanWithoutFindingsClean(t *testing.T) {
+	const (
+		plain  = "<p>No findings.</p>"
+		caveat = "<p>No findings, but this scan was blocked or could not reach the site (see Blocked).</p>"
+	)
+	r := sample()
+	r.Findings = nil
+	if out := render(t, r); !strings.Contains(out, plain) || strings.Contains(out, caveat) {
+		t.Errorf("a scan without findings that was not blocked does not say %s alone:\n%s", plain, out)
+	}
+	r.BlockedWarning, r.BlockedReason = true, "zap met a challenge or a wall status in 70% of its 1000 answers."
+	out := render(t, r)
+	if !strings.Contains(out, caveat) || strings.Contains(out, plain) {
+		t.Errorf("a blocked scan without findings does not say %s in place of %s:\n%s", caveat, plain, out)
+	}
+	// With findings, the count stands as it is, under the Blocked section.
+	r.Findings = sample().Findings
+	if out := render(t, r); !strings.Contains(out, "<p>2 findings.</p>") {
+		t.Errorf("a blocked scan with findings does not count them:\n%s", out)
+	}
+}
+
+// R22: a scan whose coverage was cut, as an http:// site that went down
+// leaves, may have no findings only because of what it could not reach, so
+// its empty findings carry their own caveat and point at Coverage cut short.
+// A scan both blocked and cut short keeps the blocked caveat, and a refusal
+// of another site's host alone cuts nothing.
+func TestRenderNeverReadsACutShortScanWithoutFindingsClean(t *testing.T) {
+	const (
+		plain   = "<p>No findings.</p>"
+		cut     = "<p>No findings, but this scan could not reach all of the site (see Coverage cut short).</p>"
+		blocked = "<p>No findings, but this scan was blocked or could not reach the site (see Blocked).</p>"
+	)
+	r := sample()
+	r.Findings = nil
+	r.ThirdParty = []report.Refusal{{Host: "fonts.example.net", Port: 443, Reason: "host out of scope"}}
+	if out := render(t, r); !strings.Contains(out, plain) || strings.Contains(out, cut) {
+		t.Errorf("a scan without findings that only another site's host was refused for does not say %s alone:\n%s", plain, out)
+	}
+	r.Refusals = []report.Refusal{{Host: "shop.example", Port: 80, Reason: "unreachable"}}
+	if out := render(t, r); !strings.Contains(out, cut) || strings.Contains(out, plain) {
+		t.Errorf("a cut-short scan without findings does not say %s in place of %s:\n%s", cut, plain, out)
+	}
+	r.BlockedWarning, r.BlockedReason = true, "zap met a challenge or a wall status in 70% of its 1000 answers."
+	if out := render(t, r); !strings.Contains(out, blocked) || strings.Contains(out, cut) {
+		t.Errorf("a scan both blocked and cut short without findings does not say %s alone:\n%s", blocked, out)
+	}
+}
+
+// A scan whose certificate differs from the site's earlier scans' says so
+// ahead of its findings, at the coverage warning's weight, with what to check.
+// One whose certificate did not change says nothing of certificates.
+func TestRenderFlagsAChangedCertificate(t *testing.T) {
+	const (
+		heading = "<h2>Certificate changed</h2>"
+		notice  = `<p class="notice">The certificate this scan saw differs from the one the site's earlier scans saw. ` +
+			"A renewal does this, and so can a Tor exit that intercepts the connection, so check when the site's " +
+			"certificate was issued.</p>"
+	)
+	if out := render(t, sample()); strings.Contains(out, heading) || strings.Contains(out, "certificate this scan saw") {
+		t.Errorf("a scan whose certificate did not change says it did:\n%s", out)
+	}
+	r := sample()
+	r.CertificateChanged = true
+	head := top(t, render(t, r))
+	for _, want := range []string{heading, notice} {
+		if !strings.Contains(head, want) {
+			t.Errorf("the top of the report lacks %s:\n%s", want, head)
+		}
+	}
+}
+
+// Another site's hosts, the fonts, analytics and CDN files a page asks for,
+// are listed under their own heading, and refusing them alone sets no
+// coverage warning. A start URL that redirects to one of them leaves that
+// site unscanned, which the coverage warning lists, as the section says.
+func TestRenderListsOtherSitesApart(t *testing.T) {
+	const heading = "<h2>Not fetched from other sites</h2>"
+	if out := render(t, sample()); strings.Contains(out, heading) {
+		t.Errorf("a scan egress refused nothing for lists other sites:\n%s", out)
+	}
+	r := sample()
+	r.ThirdParty = []report.Refusal{
+		{Host: "fonts.example.net", Port: 443, Reason: "host out of scope"},
+		{Host: "static.third-party.invalid", Port: 80, Reason: "host out of scope"},
+	}
+	head := top(t, render(t, r))
+	if !strings.Contains(head, heading) {
+		t.Errorf("the top of the report has no %s section:\n%s", heading, head)
+	}
+	for _, row := range []string{
+		"These alone do not cut the scan's coverage.",
+		"A start URL that redirects to another site does. Outrider checks for that as a scan without a session " +
+			"starts, and lists what it finds under Coverage cut short.",
+		`<td class="url">fonts.example.net</td><td>443</td>`,
+		`<td class="url">static.third-party.invalid</td><td>80</td>`,
+	} {
+		if !strings.Contains(head, row) {
+			t.Errorf("the other sites' section does not list %s:\n%s", row, head)
+		}
+	}
+	if strings.Contains(head, "<h2>Coverage cut short</h2>") || strings.Contains(head, `class="notice"`) {
+		t.Errorf("a scan that refused other sites' hosts alone warns of coverage:\n%s", head)
+	}
+
+	// With refusals that cut coverage too, both sections show, the warning
+	// first.
+	r.Refusals = []report.Refusal{{Host: "www.shop.example", Port: 443, Reason: "host out of scope"}}
+	head = top(t, render(t, r))
+	warning, other := strings.Index(head, "<h2>Coverage cut short</h2>"), strings.Index(head, heading)
+	if warning < 0 || other < warning {
+		t.Errorf("the report does not warn of coverage ahead of the other sites:\n%s", head)
+	}
+}
+
 func TestRenderPrintsLevelAndSession(t *testing.T) {
 	cases := []struct {
 		level, levelText string
@@ -205,11 +359,13 @@ func TestRenderPrintsLevelAndSession(t *testing.T) {
 		sessionText      string
 	}{
 		{
-			"safe", "Safe: crawling, passive checks, the nuclei templates not tagged intrusive, and the TLS setup.",
+			"safe", "Safe: crawling, passive checks, the nuclei templates not tagged intrusive, the TLS setup, " +
+				"and common paths guessed from a wordlist.",
 			false, "No, the scan ran logged out.",
 		},
 		{
-			"attack", "Attack: everything in Safe, plus active attack payloads such as injection and XSS.",
+			"attack", "Attack: everything in Safe, plus active attack payloads such as injection and XSS, " +
+				"and a larger wordlist that also searches each directory it finds.",
 			true, "Yes, the scan ran logged in. The session itself is not in this report.",
 		},
 	}
@@ -224,6 +380,36 @@ func TestRenderPrintsLevelAndSession(t *testing.T) {
 			if !strings.Contains(head, want) {
 				t.Errorf("a %s scan with session %v does not say %s:\n%s", tc.level, tc.hasSession, want, head)
 			}
+		}
+	}
+}
+
+// Through Tor feroxbuster takes Safe's wordlist at both levels (R21), so a
+// Tor Attack scan's level line does not promise the larger one. Safe's line
+// is the same on both routes.
+func TestRenderPrintsTheAttackLevelOfATorScan(t *testing.T) {
+	r := sample()
+	r.Level, r.Route = "attack", "tor"
+	head := top(t, render(t, r))
+	const want = "<dt>Level</dt><dd>Attack: everything in Safe, plus active attack payloads such as injection and " +
+		"XSS. Through Tor, feroxbuster uses Safe's wordlist and searches each directory it finds.</dd>"
+	if !strings.Contains(head, want) || strings.Contains(head, "larger wordlist") {
+		t.Errorf("a Tor Attack scan's report does not say %s:\n%s", want, head)
+	}
+	r.Level = "safe"
+	const safe = "<dt>Level</dt><dd>Safe: crawling, passive checks, the nuclei templates not tagged intrusive, " +
+		"the TLS setup, and common paths guessed from a wordlist.</dd>"
+	if head := top(t, render(t, r)); !strings.Contains(head, safe) {
+		t.Errorf("a Tor Safe scan's report does not say %s:\n%s", safe, head)
+	}
+}
+
+func TestRenderPrintsTheRoute(t *testing.T) {
+	for route, text := range map[string]string{"direct": "Direct", "tor": "Through Tor"} {
+		r := sample()
+		r.Route = route
+		if head := top(t, render(t, r)); !strings.Contains(head, "<dt>Route</dt><dd>"+text+"</dd>") {
+			t.Errorf("a %s scan's report does not say %s:\n%s", route, text, head)
 		}
 	}
 }

@@ -10,7 +10,58 @@
 #                                  ten headers it names stand for the rest.
 #
 # None of these templates is tagged intrusive, dos or fuzz, so both levels run
-# them.
+# them. Attack also expects two the steps after katana's crawl find:
+#
+#   stripe-access-token            /static/app.js, the home page's bundle,
+#                                  holds a made-up Stripe secret key. The key
+#                                  check fetches the pages and scripts katana
+#                                  found, and nuclei's own run asks for the
+#                                  start URL alone, whose page holds no key.
+#   reflected-xss                  /search reflects q into the page unescaped.
+#                                  The fuzzing of the parameters katana found
+#                                  reports it, a DAST template no other run
+#                                  loads.
+#
+# katana crawls the target before nuclei runs at Attack alone, in the
+# image's Chromium. /api/js-only is a path the home page's bundle builds at
+# run time, so only a browser that runs the bundle asks for it.
+# /account/settings/email is linked from /account/settings alone, which the
+# account page alone links to, after its forms. The key check fetches every
+# link katana found, but only the crawl follows the settings page's links, so
+# a crawl that stalls at the account page's forms, as katana 1.9.0's did
+# before the image patched it, never asks for the email page. Its crawl may
+# submit the account form at Attack, and the contact form in a job without a
+# session. A Safe job runs no crawl, so it asks for neither form's page, and
+# the check that no form was submitted at Safe covers both: the contact form's
+# <button type="submit"> and the account form's <input type="submit">, which a
+# browser's click submits. Chromium runs at Attack alone, so only there must
+# /fingerprint.html, which the home page links to, send what the browser
+# shows a page of its host: the time zone UTC, en-US first among its
+# languages, and no ICE candidate.
+#
+# Every contract job carries a session, so a request to a logout path fails
+# it: the /logout and /logoff the home page links to, or the /logout the
+# account page's logout form posts to. katana's own check skips a link whose
+# text or href says log out, which covers /logout ("Log out") alone. /logoff
+# ("Done") passes that check, and katana keeps off it only because -cos puts
+# every logout path out of its crawl's scope. With a session the crawl fills
+# in no form (no -aff), so it never clicks the logout form's <button>. It
+# still clicks the account form's <input type="submit">. The key check and the
+# fuzzing leave out the logout URLs katana found, and nuclei's own run leaves
+# out the templates that request a logout path.
+#
+# rate_check holds the job to its rate. nuclei's limiter, projectdiscovery's
+# ratelimit as nuclei 3.11.1 builds it, refills a bucket of rate tokens each
+# second, so one second that spans a refill can hold twice the rate: at the
+# test rate of 500 the busiest second held 751 to 874 at Safe and 693 to 824
+# at Attack. rate_burst is that bound. With no limit nuclei sent 1,632 in one
+# second at Safe and 1,983 at Attack, which the check fails at either level.
+# At Attack katana's -rl does not hold its browser, which sends a page's
+# requests as fast as the page asks. Its first run of the home page's bundle
+# fires 200 requests to /api/js-only at once, and with the page, its script
+# and the favicon 203 reached the target within 0.8 s. At the test rate they
+# stay far under the check's 1,000, and at a rate of 101 or less the browser
+# alone would fail it.
 
 [safe]
 rules = [
@@ -20,6 +71,8 @@ rules = [
   "http-missing-security-headers:content-security-policy",
   "http-missing-security-headers:x-frame-options",
 ]
+rate_check = true
+rate_burst = 2
 
 [attack]
 rules = [
@@ -28,4 +81,10 @@ rules = [
   "http-missing-security-headers:strict-transport-security",
   "http-missing-security-headers:content-security-policy",
   "http-missing-security-headers:x-frame-options",
+  "stripe-access-token",
+  "reflected-xss",
 ]
+paths = ["/api/js-only", "/account/settings/email"]
+fingerprint = true
+rate_check = true
+rate_burst = 2

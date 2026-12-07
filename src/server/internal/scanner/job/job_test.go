@@ -3,11 +3,15 @@ package job_test
 import (
 	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"outrider/internal/scanner/job"
 )
@@ -250,6 +254,181 @@ func TestParseStartURL(t *testing.T) {
 		if u, err := job.ParseStartURL(raw); err == nil {
 			t.Errorf("ParseStartURL accepted %q as %q", raw, u)
 		}
+	}
+}
+
+// LogoutPath is the one pattern every adapter keeps a session job off, so no
+// scan with a session asks for the path that ends it. It reads a path alone,
+// as feroxbuster's words and the contract's request log give one, and a whole
+// URL, as ZAP's context and katana's crawl test one.
+func TestLogoutPath(t *testing.T) {
+	for _, p := range []string{
+		"/logout",
+		"/Account/LogOut",
+		"/auth/sign-out?next=/",
+		"/logout.php",
+		"/log-out",
+		"/log_out",
+		"/logoff",
+		"/signout",
+		"/sign_out",
+		"/SIGNOFF",
+		"/logout/",
+		"/user/logout#top",
+		"//a//logout",
+		"https://site.example/logout",
+		"https://site.example:8443/a/b/Logoff.aspx?x=1",
+		// A segment that holds one of the words. The match is on any
+		// substring, by choice, so a few names that only hold one by chance
+		// match too, as /log_output and /catalogoffers do.
+		"/admin_logout",
+		"/dologout",
+		"/wiki/Special:UserLogout",
+		"/signout-oidc",
+		"/logout_redirect.do?sysparm_url=/",
+		"/lat_signout",
+		"/.bash_logout",
+		"/logouts",
+		"/log_output",
+		"/catalogoffers",
+		// A query parameter whose value is one of the words.
+		"/index.php?action=logout",
+		"/forum/ucp.php?mode=logout&sid=1",
+		"/x?a=1&do=sign-out",
+		"https://site.example?action=LogOff",
+		"https://site.example/?a=1&b=signoff#top",
+	} {
+		if !job.LogoutPath.MatchString(p) {
+			t.Errorf("LogoutPath does not match %q", p)
+		}
+	}
+	for _, p := range []string{
+		"/blog/outdoors",
+		"/catalog/offers",
+		"/signup",
+		"/",
+		"/login",
+		"/log/out",
+		"/home?next=/logout",
+		"/x?next=logout.php",
+		"/x?action=logouts",
+		"/x?logout=1",
+		"/x#logout",
+		"https://logout.example/",
+		"https://signout.example/home?a=b",
+	} {
+		if job.LogoutPath.MatchString(p) {
+			t.Errorf("LogoutPath matches %q", p)
+		}
+	}
+}
+
+// LogsOut reads a URL's path and query as the site does, percent-decoded, so
+// a logout word escaped in the URL is still one. The query decodes one
+// &-separated piece at a time, so a bad escape in one parameter leaves a
+// logout value in another a match.
+func TestLogsOut(t *testing.T) {
+	for raw, want := range map[string]bool{
+		"https://site.example/logout":                          true,
+		"https://site.example/%6Cogout":                        true,
+		"https://site.example/release-sign%6Fff/":              true,
+		"https://site.example/sign%2Dout?q=%zz":                true,
+		"https://site.example/index.php?action=log%6Fut":       true,
+		"https://site.example/index.php?action=log%6Fut&x=%zz": true,
+		"https://site.example/a?x=1":                           false,
+		"https://site.example/home?next=%2Flogout":             false,
+		"https://logout.example/":                              false,
+	} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", raw, err)
+		}
+		if got := job.LogsOut(u); got != want {
+			t.Errorf("LogsOut(%q) = %v, want %v", raw, got, want)
+		}
+	}
+}
+
+// A job's final status carries what its scanner saw of the site besides its
+// findings, under the names the server and the contract test read. A status
+// without observations carries no observed key, and observations carry only
+// what the scanner counted or saw.
+func TestStatusObservationsRoundTrip(t *testing.T) {
+	sum := strings.Repeat("0f", 32)
+	s := job.Status{
+		JobID: "7-testssl",
+		State: job.Completed,
+		Observed: &job.Observations{
+			Answers:      &job.Answers{Total: 120, Blocked: 3},
+			Certificates: []job.Certificate{{Host: "site.example", Port: 443, SHA256: sum}},
+		},
+		UpdatedAt: time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC),
+	}
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	want := `{"job_id":"7-testssl","state":"completed",` +
+		`"observed":{"answers":{"total":120,"blocked":3},"certificates":[{"host":"site.example","port":443,"sha256":"` + sum + `"}]},` +
+		`"updated_at":"2026-12-07T12:00:00Z"}`
+	if string(b) != want {
+		t.Fatalf("status JSON = %s, want %s", b, want)
+	}
+	var back job.Status
+	if err := json.Unmarshal(b, &back); err != nil || !reflect.DeepEqual(back, s) {
+		t.Fatalf("Unmarshal = %+v, %v, want %+v", back, err, s)
+	}
+
+	for what, c := range map[string]struct {
+		observed *job.Observations
+		want     string
+	}{
+		"no observations":   {nil, `{"job_id":"7-testssl","state":"completed","updated_at":"2026-12-07T12:00:00Z"}`},
+		"nothing observed":  {&job.Observations{}, `{"job_id":"7-testssl","state":"completed","observed":{},"updated_at":"2026-12-07T12:00:00Z"}`},
+		"answers alone":     {&job.Observations{Answers: &job.Answers{}}, `"observed":{"answers":{"total":0,"blocked":0}}`},
+		"certificates only": {&job.Observations{Certificates: s.Observed.Certificates}, `"observed":{"certificates":[{`},
+	} {
+		s.Observed = c.observed
+		b, err := json.Marshal(s)
+		if err != nil {
+			t.Fatalf("%s: Marshal: %v", what, err)
+		}
+		if !strings.Contains(string(b), c.want) {
+			t.Errorf("%s: status JSON = %s, want it to hold %s", what, b, c.want)
+		}
+	}
+}
+
+// A scanner that counts its requests, as feroxbuster does from its
+// statistics, carries every request and those that got no answer beside its
+// answers. A status that counts neither, ZAP's or an older runner's, writes
+// neither and reads back as counting none, so its JSON and its counts are as
+// they were before the two counts existed.
+func TestAnswersCarryTheRequestCountsWhenCounted(t *testing.T) {
+	counted := job.Answers{Total: 1, Requests: 1200, Unanswered: 1164}
+	b, err := json.Marshal(counted)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if want := `{"total":1,"blocked":0,"requests":1200,"unanswered":1164}`; string(b) != want {
+		t.Fatalf("answers JSON = %s, want %s", b, want)
+	}
+	var back job.Answers
+	if err := json.Unmarshal(b, &back); err != nil || back != counted {
+		t.Fatalf("Unmarshal = %+v, %v, want %+v", back, err, counted)
+	}
+
+	const older = `{"job_id":"7-zap","state":"completed","observed":{"answers":{"total":120,"blocked":3}},` +
+		`"updated_at":"2026-12-07T12:00:00Z"}`
+	var s job.Status
+	if err := json.Unmarshal([]byte(older), &s); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if s.Observed == nil || s.Observed.Answers == nil || *s.Observed.Answers != (job.Answers{Total: 120, Blocked: 3}) {
+		t.Fatalf("an older status reads as %+v, want 120 answers, 3 blocked and no request counts", s.Observed)
+	}
+	if b, err := json.Marshal(s); err != nil || string(b) != older {
+		t.Fatalf("an older status writes back as %s, %v, want %s", b, err, older)
 	}
 }
 

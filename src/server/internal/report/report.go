@@ -5,9 +5,11 @@
 // anything else, so it reads the same opened from disk as served.
 //
 // A report says which scanners ran, at which level, and which did not
-// complete, ahead of its findings, so a scanner that failed never makes a
-// site look clean. It says whether the scan had a session and never holds the
-// session itself: Report has no field that could carry one.
+// complete, and whether the scan was blocked or could not reach the site,
+// ahead of its findings and again in place of them when it has none, so a
+// scanner that failed or a site that blocked never makes a site look clean.
+// It says whether the scan had a session and never holds the session itself:
+// Report has no field that could carry one.
 //
 // Report, Run and Refusal are plain values. Render and Filename are safe for
 // concurrent use.
@@ -32,20 +34,31 @@ import (
 // export route sends it as a header too.
 const ContentSecurityPolicy = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
 
-// Report is what one scan's report says. Level, Status and each Run's State
-// are in the text form job and scan give them: safe or attack, queued,
-// running, completed, failed or cancelled, and pending, running, completed,
-// failed, cancelled or timed_out. HasSession records only that the scan had a
-// session. The times are UTC, and StartedAt and FinishedAt are zero until the
-// scan starts and ends.
+// Report is what one scan's report says. Level, Route, Status and each Run's
+// State are in the text form job and scan give them: safe or attack, direct
+// or tor, queued, running, completed, failed or cancelled, and pending,
+// running, completed, failed, cancelled or timed_out. HasSession records only
+// that the scan had a session. The times are UTC, and StartedAt and
+// FinishedAt are zero until the scan starts and ends.
 type Report struct {
 	SiteName   string
 	URLs       []string
 	Level      string
+	Route      string
 	HasSession bool
 	Status     string
-	StartedAt  time.Time
-	FinishedAt time.Time
+	// BlockedWarning is set when something says the scan was blocked or
+	// could not reach the site, and the report warns of it at the coverage
+	// warning's weight, with BlockedReason, the owner's account of why, and
+	// says so in place of an empty list of findings.
+	BlockedWarning bool
+	BlockedReason  string
+	// CertificateChanged is set when a certificate the scan saw differs from
+	// the one the site's earlier scans saw on the same host and port, and the
+	// report warns of it at the coverage warning's weight, with what to check.
+	CertificateChanged bool
+	StartedAt          time.Time
+	FinishedAt         time.Time
 	// Runs are the scanners' runs, in the order the report lists them.
 	Runs []Run
 	// Findings are listed in the order given. The caller leaves out the
@@ -53,10 +66,13 @@ type Report struct {
 	Findings       []finding.Stored
 	DismissedCount int
 	// Refusals are the destinations egress refused or could not reach
-	// during the scan, and CoverageWarning has the report warn that the scan
-	// missed what they serve.
-	Refusals        []Refusal
-	CoverageWarning bool
+	// during the scan that cut its coverage. When there is any, the report
+	// warns that the scan missed what they serve, and says so in place of an
+	// empty list of findings unless BlockedWarning already does. ThirdParty
+	// are the hosts of other sites egress refused, which the report lists
+	// apart and does not warn of.
+	Refusals   []Refusal
+	ThirdParty []Refusal
 	// OutriderVersion is the version of Outrider that made the report, at
 	// GeneratedAt.
 	OutriderVersion string
@@ -72,7 +88,8 @@ type Run struct {
 }
 
 // Refusal is one destination egress refused or could not reach during the
-// scan. Reason says which, in egress's words.
+// scan. Reason says which, in egress's words. The report does not print the
+// reason of another site's host, which is always out of scope.
 type Refusal struct {
 	Host   string
 	Port   int

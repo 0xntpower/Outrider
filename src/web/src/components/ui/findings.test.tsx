@@ -19,10 +19,13 @@ const completed: Scan = {
   id: 9,
   site_id: 1,
   level: "safe",
+  route: "direct",
   has_session: false,
   urls: ["https://example.com/"],
   hosts: ["example.com"],
   status: "completed",
+  blocked_warning: false,
+  blocked_reason: "",
   queued_at: "2026-12-02T09:00:00Z",
   started_at: "2026-12-02T09:00:05Z",
   finished_at: "2026-12-02T10:00:00Z",
@@ -134,6 +137,15 @@ const view: FindingsView = {
   findings: [exposedGit, xss, breach, noCsp],
   fixed: [oldCookie],
   dismissed_count: 1,
+  coverage_warning: false,
+}
+
+const noFindings: FindingsView = {
+  has_baseline: false,
+  findings: [],
+  fixed: [],
+  dismissed_count: 0,
+  coverage_warning: false,
 }
 
 const findingsPath = "GET /api/v1/scans/9/findings"
@@ -516,6 +528,7 @@ test("with no baseline the comparison line says so, and there is no Fixed since 
       findings: [{ ...xss, new: false }, breach],
       fixed: [],
       dismissed_count: 0,
+      coverage_warning: false,
     }),
   })
   expect(await screen.findByText("No earlier scan to compare with.")).toBeInTheDocument()
@@ -550,7 +563,7 @@ test("findings that cannot be loaded say so, and Retry loads them again", async 
 
 test("a scan without findings says so", async () => {
   renderFindings({
-    [findingsPath]: json({ has_baseline: false, findings: [], fixed: [], dismissed_count: 0 }),
+    [findingsPath]: json(noFindings),
   })
   const empty = await screen.findByText("No findings in this scan.")
   expect(empty.closest('[data-slot="card"]')).toBeNull()
@@ -558,12 +571,158 @@ test("a scan without findings says so", async () => {
 
 test("a scan still running without findings says when they come", async () => {
   renderFindings(
-    { [findingsPath]: json({ has_baseline: false, findings: [], fixed: [], dismissed_count: 0 }) },
+    { [findingsPath]: json(noFindings) },
     { ...completed, status: "running", runs: [{ scanner: "zap", state: "running" }] },
   )
   expect(
     await screen.findByText("No findings yet. Each scanner's findings show here when it ends."),
   ).toBeInTheDocument()
+})
+
+const blockedReason = "zap met a challenge or a wall status in 74% of its 1200 answers."
+
+// The server sets the warning on a scan of any status, while it still runs too.
+test.each<[string, Scan]>([
+  ["completed", completed],
+  ["running", { ...completed, status: "running", runs: [{ scanner: "zap", state: "running" }] }],
+])("an empty list of a blocked scan never reads clean (%s)", async (_, scan) => {
+  renderFindings(
+    { [findingsPath]: json(noFindings) },
+    { ...scan, blocked_warning: true, blocked_reason: blockedReason },
+  )
+  expect(
+    await screen.findByText(
+      "No findings, but this scan was blocked or could not reach the site, so this is not a clean result.",
+    ),
+  ).toBeInTheDocument()
+  expect(screen.queryByText(/^No findings (in this scan|yet)/)).not.toBeInTheDocument()
+})
+
+// R22: a scan that could not reach all of the site, as an http:// site that
+// went down leaves, may have no findings only because of that, so its empty
+// list never reads clean either. A scan with both warnings keeps the blocked
+// wording.
+test("an empty list of a cut-short scan never reads clean", async () => {
+  renderFindings({ [findingsPath]: json({ ...noFindings, coverage_warning: true }) })
+  expect(
+    await screen.findByText(
+      "No findings, but this scan could not reach all of the site, so this is not a clean result.",
+    ),
+  ).toBeInTheDocument()
+  expect(screen.queryByText(/^No findings (in this scan|yet)/)).not.toBeInTheDocument()
+})
+
+test("an empty list of a scan both blocked and cut short keeps the blocked wording", async () => {
+  renderFindings(
+    { [findingsPath]: json({ ...noFindings, coverage_warning: true }) },
+    { ...completed, blocked_warning: true, blocked_reason: blockedReason },
+  )
+  expect(
+    await screen.findByText(
+      "No findings, but this scan was blocked or could not reach the site, so this is not a clean result.",
+    ),
+  ).toBeInTheDocument()
+})
+
+// A finding a blocked scan did not see may only have been behind the block,
+// so the section claims no fixes.
+test("a blocked scan heads what it no longer finds Not found this time, with the caveat", async () => {
+  renderFindings({}, { ...completed, blocked_warning: true, blocked_reason: blockedReason })
+  const section = await screen.findByRole("region", { name: "Not found this time" })
+  const caveat = within(section).getByText(
+    "This scan was blocked or could not reach the site, so these may still be there.",
+  )
+  // Not a muted aside under the heading.
+  expect(caveat).not.toHaveClass("text-muted-foreground")
+  expect(caveat).toHaveClass("text-foreground")
+  expect(within(section).getByText("Cookie without HttpOnly")).toBeInTheDocument()
+  expect(screen.queryByRole("region", { name: /Fixed/ })).not.toBeInTheDocument()
+  expect(screen.queryByText(/[Ff]ixed/)).not.toBeInTheDocument()
+})
+
+// The server compares only scanners that completed in both scans, so the
+// empty list claims no more than that, and the caveat about what the list
+// holds has nothing to stand over.
+test("a blocked scan that misses nothing the earlier scan found says so without a fix", async () => {
+  renderFindings(
+    { [findingsPath]: json({ ...view, fixed: [] }) },
+    { ...completed, blocked_warning: true, blocked_reason: blockedReason },
+  )
+  const section = await screen.findByRole("region", { name: "Not found this time" })
+  expect(
+    within(section).getByText("Covers scanners that completed in both scans."),
+  ).toBeInTheDocument()
+  expect(
+    within(section).getByText(
+      "Those scanners found again everything they found in the earlier scan.",
+    ),
+  ).toBeInTheDocument()
+  expect(within(section).queryByText(/so these may still be there/)).not.toBeInTheDocument()
+  expect(within(section).queryByText(/Everything the earlier scan found/)).not.toBeInTheDocument()
+})
+
+// R21: a scan that could not reach all of the site, as an http:// site that
+// went down leaves, may only have missed what it no longer finds, so the
+// section claims no fixes for it either.
+test("a cut-short scan heads what it no longer finds Not found this time, with its caveat", async () => {
+  renderFindings({ [findingsPath]: json({ ...view, coverage_warning: true }) })
+  const section = await screen.findByRole("region", { name: "Not found this time" })
+  const caveat = within(section).getByText(
+    "This scan could not reach all of the site, so these may still be there.",
+  )
+  expect(caveat).not.toHaveClass("text-muted-foreground")
+  expect(caveat).toHaveClass("text-foreground")
+  expect(within(section).getByText("Cookie without HttpOnly")).toBeInTheDocument()
+  expect(screen.queryByRole("region", { name: /Fixed/ })).not.toBeInTheDocument()
+})
+
+test("a cut-short scan that misses nothing the earlier scan found says so without a fix", async () => {
+  renderFindings({ [findingsPath]: json({ ...view, fixed: [], coverage_warning: true }) })
+  const section = await screen.findByRole("region", { name: "Not found this time" })
+  expect(
+    within(section).getByText(
+      "Those scanners found again everything they found in the earlier scan.",
+    ),
+  ).toBeInTheDocument()
+  expect(within(section).queryByText(/so these may still be there/)).not.toBeInTheDocument()
+})
+
+test("Fixed since says nothing of blocks for a scan the site did not block", async () => {
+  renderFindings({})
+  const fixed = await screen.findByRole("region", { name: "Fixed since the earlier scan" })
+  expect(within(fixed).queryByText(/blocked/)).not.toBeInTheDocument()
+})
+
+// "No new findings" alone reads as a clean result.
+test("the New filter of a blocked scan with none new never reads clean", async () => {
+  renderFindings(
+    { [findingsPath]: json({ ...view, findings: [exposedGit, breach] }) },
+    { ...completed, blocked_warning: true, blocked_reason: blockedReason },
+  )
+  const user = userEvent.setup()
+  await findingButton("BREACH")
+  await user.click(screen.getByRole("radio", { name: "New 0" }))
+  expect(
+    await screen.findByText(
+      "No new findings since the earlier scan, but this scan was blocked or could not reach the site, so this is not a clean result.",
+    ),
+  ).toBeInTheDocument()
+  expect(screen.queryByText("No new findings since the earlier scan.")).not.toBeInTheDocument()
+})
+
+test("the New filter of a cut-short scan with none new never reads clean", async () => {
+  renderFindings({
+    [findingsPath]: json({ ...view, findings: [exposedGit, breach], coverage_warning: true }),
+  })
+  const user = userEvent.setup()
+  await findingButton("BREACH")
+  await user.click(screen.getByRole("radio", { name: "New 0" }))
+  expect(
+    await screen.findByText(
+      "No new findings since the earlier scan, but this scan could not reach all of the site, so this is not a clean result.",
+    ),
+  ).toBeInTheDocument()
+  expect(screen.queryByText("No new findings since the earlier scan.")).not.toBeInTheDocument()
 })
 
 test("a scan whose every finding is dismissed says where they are", async () => {

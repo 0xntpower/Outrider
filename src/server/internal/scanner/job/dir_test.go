@@ -67,6 +67,30 @@ func TestSubmitThenJobRoundTrips(t *testing.T) {
 	}
 }
 
+// A Tor job says so in job.json, so an adapter can run less through Tor's
+// exits. A direct job's job.json leaves the field out.
+func TestSubmitCarriesTor(t *testing.T) {
+	for _, tor := range []bool{false, true} {
+		d := job.NewDir(t.TempDir())
+		j := sampleJob()
+		j.Headers, j.Tor = nil, tor
+		if err := d.Submit(j); err != nil {
+			t.Fatalf("Submit: %v", err)
+		}
+		got, ok, err := d.Job()
+		if err != nil || !ok || got.Tor != tor {
+			t.Fatalf("Job() = Tor %v, ok %v, %v, want Tor %v", got.Tor, ok, err, tor)
+		}
+		raw, err := os.ReadFile(filepath.Join(d.Path(), "job.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(raw, []byte(`"tor"`)) != tor {
+			t.Fatalf("job.json = %s, want a tor field only for a Tor job", raw)
+		}
+	}
+}
+
 func TestSubmitRefusesWhenJobPending(t *testing.T) {
 	d := job.NewDir(t.TempDir())
 	if err := d.Submit(sampleJob()); err != nil {

@@ -33,7 +33,8 @@ RUN npx --no -- vite build
 # The server, static, embedding the dist the web stage just built. The
 # context carries no dist of its own (.dockerignore keeps a local build out).
 # The stage also makes the mount points of the data, job, scope and egress log
-# volumes, since distroless has no shell to make them in.
+# volumes of both routes, and of Tor's control socket, since distroless has no
+# shell to make them in.
 FROM ${GO_IMAGE} AS server
 ARG OUTRIDER_VERSION
 ARG OUTRIDER_COMMIT
@@ -47,8 +48,10 @@ RUN CGO_ENABLED=0 GOAMD64=v1 go build -trimpath \
         -X outrider/internal/platform/buildinfo.Commit=${OUTRIDER_COMMIT} \
         -X outrider/internal/platform/buildinfo.BuildTime=${OUTRIDER_BUILD_TIME}" \
       -o /out/outrider ./cmd/outrider \
- && mkdir -p /out/mounts/data /out/mounts/jobs/nuclei /out/mounts/jobs/testssl /out/mounts/jobs/zap \
-      /out/mounts/scope /out/mounts/egress-log
+ && mkdir -p /out/mounts/data /out/mounts/jobs/feroxbuster /out/mounts/jobs/nuclei /out/mounts/jobs/testssl \
+      /out/mounts/jobs/zap /out/mounts/scope /out/mounts/scope-tor /out/mounts/egress-log \
+      /out/mounts/egress-tor-log \
+ && install -d -m 0750 /out/run/tor-control
 
 # No shell and no package manager: `outrider healthcheck` is the image's
 # health probe.
@@ -64,12 +67,17 @@ LABEL org.opencontainers.image.title="Outrider" \
       org.opencontainers.image.licenses="Apache-2.0"
 COPY --from=server /out/outrider /outrider
 # The data volume, which holds the database, mounts at /data, each scanner's
-# job volume at /jobs/<scanner>, the scope volume at /scope and egress's
-# refusal log at /egress-log. Docker gives an empty named volume the ownership
-# of the first image that mounts it, so the mount points belong to the user
-# the server runs as. A bind-mounted OUTRIDER_DATA keeps its host ownership
-# instead (.env.example).
+# job volume at /jobs/<scanner>, the scope volumes at /scope and /scope-tor and
+# the egresses' refusal logs at /egress-log and /egress-tor-log. Docker gives
+# an empty named volume the ownership of the first image that mounts it, so
+# the mount points belong to the user the server runs as. A bind-mounted
+# OUTRIDER_DATA keeps its host ownership instead (.env.example).
 COPY --from=server --chown=65532:65532 /out/mounts/ /
+# The tor-control volume, which outrider-tor mounts too, takes the owner and
+# mode Tor's image gives it: Tor's uid, the group the server shares with it,
+# and no access for others. Copying the directory into /run keeps its mode,
+# and leaves /run itself as the base image made it.
+COPY --from=server --chown=65533:65532 /out/run/ /run/
 # distroless's nonroot user, by number: a name is resolved from the image's
 # passwd, which a host checking runAsNonRoot cannot read (hadolint DL3066).
 USER 65532:65532

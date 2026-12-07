@@ -2,15 +2,19 @@ package scan_test
 
 import (
 	"encoding/json"
+	"errors"
 	"mime"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
 
+	"outrider/internal/egress"
+	"outrider/internal/platform/torcontrol"
 	"outrider/internal/report"
 	"outrider/internal/scan"
 	"outrider/internal/scanner/job"
@@ -104,6 +108,14 @@ const (
 	deleteActive = "Cancel the scan and wait for it to end before deleting it."
 )
 
+// msgLogout is the refusal of a session for a site whose start URLs urls are
+// on a logout path.
+func msgLogout(urls string) string {
+	return "A scan with a session never requests a URL with logout, logoff, signout or signoff, or a variant such " +
+		"as log-out or sign_out, in a path segment or query value, percent-escaped or not, and the site has start " +
+		"URLs with one: " + urls + ". Change them, or start the scan without a session."
+}
+
 func sitePath(siteID int64) string {
 	return "/api/v1/sites/" + strconv.FormatInt(siteID, 10) + "/scans"
 }
@@ -117,6 +129,10 @@ func TestCreateScanValidates(t *testing.T) {
 	a := f.api()
 	secure := f.site("Shop", "https://shop.example/")
 	mixed := f.site("Blog", "https://blog.example/", "http://blog.example:8080/feed")
+	signoff := f.site("Corp", "https://corp.example/", "https://corp.example/release-signoff/")
+	// The logout word percent-escaped, which the site decodes and the stored
+	// text hides.
+	escaped := f.site("Escaped", "https://corp.example/release-sign%6Fff/", "https://corp.example/a?do=log%6Fut")
 	const secret = "s3ss10n-Value-7f3a9c"
 	const (
 		noLevel   = "Choose the scan's level, safe or attack."
@@ -148,6 +164,17 @@ func TestCreateScanValidates(t *testing.T) {
 			`{"level":"safe","headers":[{"name":"Cookie","value":"sid=` + secret + `"}]}`,
 			http.StatusBadRequest, "A scan with a session runs over HTTPS only, and the site has plain HTTP URLs: " +
 				mixed.URLs[1] + ". Change them to https, or start the scan without a session."},
+		{"a session on a site with a URL on a logout path", sitePath(signoff.ID),
+			`{"level":"safe","headers":[{"name":"Cookie","value":"sid=` + secret + `"}]}`,
+			http.StatusBadRequest, msgLogout(signoff.URLs[1])},
+		{"a session on a site with a percent-escaped logout path", sitePath(escaped.ID),
+			`{"level":"safe","headers":[{"name":"Cookie","value":"sid=` + secret + `"}]}`,
+			http.StatusBadRequest, msgLogout(escaped.URLs[0] + ", " + escaped.URLs[1])},
+		{"an unknown route", sitePath(secure.ID), `{"level":"safe","route":"onion"}`, http.StatusBadRequest,
+			msgNoRoute},
+		{"Tor with a session", sitePath(secure.ID),
+			`{"level":"safe","route":"tor","headers":[{"name":"Cookie","value":"sid=` + secret + `"}]}`,
+			http.StatusBadRequest, msgTorSession},
 		{"a body that is not JSON", sitePath(secure.ID), `{"level":`, http.StatusBadRequest,
 			"the request body is not valid JSON"},
 		{"a field the request does not take", sitePath(secure.ID), `{"level":"safe","rate":5000}`,
@@ -168,10 +195,30 @@ func TestCreateScanValidates(t *testing.T) {
 			wantError(t, rec, tc.status, tc.msg)
 		})
 	}
-	for _, st := range []int64{secure.ID, mixed.ID} {
+	for _, st := range []int64{secure.ID, mixed.ID, signoff.ID, escaped.ID} {
 		if scans, err := f.store.ListForSite(t.Context(), st); err != nil || len(scans) != 0 {
 			t.Fatalf("site %d has %d scans, %v, want none queued", st, len(scans), err)
 		}
+	}
+}
+
+// A session job never requests a URL on a logout path, so a session scan
+// whose start URL is on one would leave that URL's app out of ZAP and the
+// crawl and still read complete. Start refuses it, and takes the same site
+// without a session and a session scan of a site's root.
+func TestSessionScanOffALogoutPathOnly(t *testing.T) {
+	f := newFixture(t)
+	a := f.api()
+	signoff := f.site("Corp", "https://corp.example/release-signoff/")
+	root := f.site("Shop", "https://corp.example/")
+	session := `"headers":[{"name":"Cookie","value":"sid=1"}]`
+	wantError(t, a.do(http.MethodPost, sitePath(signoff.ID), `{"level":"safe",`+session+`}`), http.StatusBadRequest,
+		msgLogout(signoff.URLs[0]))
+	if sc := decode[scan.Scan](t, a.do(http.MethodPost, sitePath(signoff.ID), `{"level":"safe"}`), http.StatusCreated); sc.HasSession {
+		t.Fatalf("the scan without a session answered %+v", sc)
+	}
+	if sc := decode[scan.Scan](t, a.do(http.MethodPost, sitePath(root.ID), `{"level":"safe",`+session+`}`), http.StatusCreated); !sc.HasSession {
+		t.Fatalf("the session scan of the root answered %+v", sc)
 	}
 }
 
@@ -210,9 +257,10 @@ func TestScanRoutes(t *testing.T) {
 	}
 
 	// GET one, and its findings.
-	if got := decode[scan.View](t, a.do(http.MethodGet, scanPath(first.ID), ""), http.StatusOK); got.ID != first.ID ||
-		got.Status != scan.Queued || got.Refusals == nil || len(got.Refusals) != 0 || got.CoverageWarning {
-		t.Fatalf("GET %s = %+v", scanPath(first.ID), got)
+	view := decode[scan.View](t, a.do(http.MethodGet, scanPath(first.ID), ""), http.StatusOK)
+	if view.ID != first.ID || view.Status != scan.Queued || view.Refusals == nil || len(view.Refusals) != 0 ||
+		view.ThirdParty == nil || len(view.ThirdParty) != 0 || view.CoverageWarning {
+		t.Fatalf("GET %s = %+v", scanPath(first.ID), view)
 	}
 	if got := decode[scan.FindingsView](t, a.do(http.MethodGet, scanPath(first.ID)+"/findings", ""), http.StatusOK); got.HasBaseline ||
 		got.Findings == nil || len(got.Findings) != 0 || got.Fixed == nil || len(got.Fixed) != 0 || got.DismissedCount != 0 {
@@ -275,7 +323,7 @@ func TestExportRoute(t *testing.T) {
 	at := "https://shop.example/"
 	kept := fnd(zap.Name, "10038", "shop.example", at)
 	hidden := fnd(nuclei.Name, "git-config", "shop.example", at)
-	sc := running(t, f, shop, kept, hidden)
+	sc := running(t, f, shop, names, kept, hidden)
 	for _, r := range []scan.Run{
 		{Scanner: nuclei.Name, State: scan.RunFailed, Version: "3.4.10", Error: "nuclei exited with status 2"},
 		{Scanner: testssl.Name, State: scan.RunTimedOut, Version: "3.2.1"},
@@ -283,7 +331,10 @@ func TestExportRoute(t *testing.T) {
 	} {
 		updateRun(t, f.store, sc.ID, r)
 	}
-	refused := []scan.Refused{{Host: "cdn.example.net", Port: 443, Reason: "host out of scope"}}
+	refused := []scan.Refused{
+		{Host: "cdn.example.net", Port: 443, Reason: egress.ReasonOutOfScope},
+		{Host: "www.shop.example", Port: 443, Reason: egress.ReasonOutOfScope},
+	}
 	if err := f.store.SaveRefusals(t.Context(), sc.ID, refused); err != nil {
 		t.Fatalf("SaveRefusals: %v", err)
 	}
@@ -318,15 +369,18 @@ func TestExportRoute(t *testing.T) {
 		`<h1>Shop &#34;Main&#34;; v2</h1>`,
 		`<li class="url">https://shop.example/</li>`,
 		"<dt>Level</dt><dd>Safe:",
+		"<dt>Route</dt><dd>Direct</dd>",
 		"<dt>Session</dt><dd>No, the scan ran logged out.</dd>",
 		"<dt>Status</dt><dd>Completed</dd>",
 		"by Outrider " + testVersion + "</dd>",
-		`<th scope="row">nuclei</th><td>3.4.10</td><td class="result">Failed</td><td>nuclei exited with status 2</td>`,
+		`<th scope="row">nuclei</th><td>3.4.10</td><td class="result">Failed</td><td class="text">nuclei exited with status 2</td>`,
 		`<th scope="row">testssl</th><td>3.2.1</td><td class="result">Timed out</td>`,
 		`<th scope="row">zap</th><td>2.16.1</td><td class="result">Completed</td>`,
 		"2 of 3 scanners did not complete",
 		"<h2>Coverage cut short</h2>",
-		`<td class="url">cdn.example.net</td><td>443</td><td>host out of scope</td>`,
+		`<td class="url">www.shop.example</td><td>443</td><td>host out of scope</td>`,
+		"<h2>Not fetched from other sites</h2>",
+		`<td class="url">cdn.example.net</td><td>443</td>`,
 		"<p>1 finding.</p>", "10038", "1 dismissed finding is not listed.",
 	} {
 		if !strings.Contains(body, want) {
@@ -337,6 +391,9 @@ func TestExportRoute(t *testing.T) {
 		if strings.Contains(body, absent) {
 			t.Errorf("the export holds %q, of the dismissed finding", absent)
 		}
+	}
+	if strings.Contains(body, `<td class="url">cdn.example.net</td><td>443</td><td>`) {
+		t.Error("the export lists another site's host as cutting the scan's coverage")
 	}
 	if strings.Contains(body, "Not yet") {
 		t.Error("the export of a scan that ran lacks its start or end time")
@@ -424,4 +481,193 @@ func TestScanResponsesNeverContainSessionValue(t *testing.T) {
 			t.Fatal("a log line holds the session")
 		}
 	})
+}
+
+// The start body's route is optional: absent is direct, and anything but
+// direct or tor, null among them, is refused with the message that names the
+// two.
+func TestCreateScanRoute(t *testing.T) {
+	f := newFixture(t)
+	a := f.api()
+	shop := f.site("Shop", "https://shop.example/")
+	for body, want := range map[string]scan.Route{
+		`{"level":"safe"}`:                  scan.RouteDirect,
+		`{"level":"safe","route":"direct"}`: scan.RouteDirect,
+		`{"level":"safe","route":"tor"}`:    scan.RouteTor,
+	} {
+		sc := decode[scan.Scan](t, a.do(http.MethodPost, sitePath(shop.ID), body), http.StatusCreated)
+		if sc.Route != want || get(t, f.store, sc.ID).Route != want {
+			t.Errorf("POST %s answered %+v, want a %v scan stored", body, sc, want)
+		}
+	}
+	// A route the client sent wrong, null included, is no route at all, so a
+	// scan meant for Tor never leaves from the host's own address.
+	for _, body := range []string{
+		`{"level":"safe","route":"onion"}`, `{"level":"safe","route":""}`, `{"level":"safe","route":"Tor"}`,
+		`{"level":"safe","route":null}`, `{"level":"safe","route":5}`, `{"level":"safe","route":["tor"]}`,
+	} {
+		wantError(t, a.do(http.MethodPost, sitePath(shop.ID), body), http.StatusBadRequest, msgNoRoute)
+	}
+	if scans, err := f.store.ListForSite(t.Context(), shop.ID); err != nil || len(scans) != 3 {
+		t.Fatalf("site has %d scans, %v, want the three started", len(scans), err)
+	}
+}
+
+// Every answer that carries a scan carries its route.
+func TestScanJSONCarriesRoute(t *testing.T) {
+	f := newFixture(t)
+	a := f.api()
+	shop := f.site("Shop", "https://shop.example/")
+	rec := a.do(http.MethodPost, sitePath(shop.ID), `{"level":"safe","route":"tor"}`)
+	sc := decode[scan.Scan](t, rec, http.StatusCreated)
+	for what, body := range map[string]string{
+		"the start":    rec.Body.String(),
+		"the list":     a.do(http.MethodGet, sitePath(shop.ID), "").Body.String(),
+		"the scan":     a.do(http.MethodGet, scanPath(sc.ID), "").Body.String(),
+		"another scan": a.do(http.MethodPost, sitePath(shop.ID), `{"level":"safe"}`).Body.String(),
+	} {
+		want := `"route":"tor"`
+		if what == "another scan" {
+			want = `"route":"direct"`
+		}
+		if !strings.Contains(body, want) {
+			t.Errorf("%s answered %s, want %s", what, body, want)
+		}
+	}
+}
+
+// GET /api/v1/status answers the version and whether Tor has bootstrapped,
+// and a control socket that cannot answer is Tor not ready, a 200 all the
+// same, logged at warn.
+func TestStatusRoute(t *testing.T) {
+	logs := captureLogs(t)
+	f := newFixture(t)
+	mux := http.NewServeMux()
+	scan.Routes(mux, f.svc, "1.2.3")
+	cases := []struct {
+		name  string
+		ready bool
+		err   error
+		want  string
+	}{
+		{"ready", true, nil, `{"version":"1.2.3","tor_ready":true}`},
+		{"still bootstrapping", false, nil, `{"version":"1.2.3","tor_ready":false}`},
+		{"the control socket fails", false, errors.New("dial tor's control socket: no such file or directory"),
+			`{"version":"1.2.3","tor_ready":false}`},
+	}
+	for _, c := range cases {
+		f.tor.setReady(c.ready, c.err)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/status", nil))
+		if got := strings.TrimSpace(rec.Body.String()); rec.Code != http.StatusOK || got != c.want ||
+			rec.Header().Get("Content-Type") != "application/json" {
+			t.Errorf("%s: GET /api/v1/status = %d %s %s, want 200 with %s", c.name, rec.Code,
+				rec.Header().Get("Content-Type"), got, c.want)
+		}
+	}
+	warned := 0
+	for _, rec := range logs.records(t) {
+		if rec["level"] == "WARN" {
+			warned++
+		}
+	}
+	if warned != 1 {
+		t.Errorf("logged %d warnings, want one, for the control socket that failed", warned)
+	}
+}
+
+// The UI polls the status route, so a control socket that keeps failing is
+// logged once for each change of error, and once more when it fails again
+// after an answer.
+func TestStatusWarnsOncePerChangeOfError(t *testing.T) {
+	logs := captureLogs(t)
+	f := newFixture(t)
+	mux := http.NewServeMux()
+	scan.Routes(mux, f.svc, "1.2.3")
+	gone := errors.New("dial tor's control socket: no such file or directory")
+	refused := errors.New("dial tor's control socket: connection refused")
+	steps := []struct {
+		ready  bool
+		err    error
+		warned int
+	}{
+		{false, gone, 1}, {false, gone, 1}, {false, gone, 1},
+		{false, refused, 2}, {false, refused, 2},
+		{true, nil, 2}, {false, nil, 2},
+		{false, refused, 3},
+	}
+	for i, s := range steps {
+		f.tor.setReady(s.ready, s.err)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/status", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("call %d: GET /api/v1/status = %d, want 200", i, rec.Code)
+		}
+		if n := withMessage(logs.records(t), "cannot ask Tor whether it is ready"); n != s.warned {
+			t.Fatalf("after call %d the warning was logged %d times, want %d", i, n, s.warned)
+		}
+	}
+}
+
+// Every answer that carries a scan carries its blocked warning and reason:
+// none for a scan just started, and once the worker recorded one, the list
+// and the scan's view both carry it.
+func TestScanJSONCarriesTheBlockedWarning(t *testing.T) {
+	f := newFixture(t)
+	a := f.api()
+	shop := f.site("Shop", "https://shop.example/")
+	rec := a.do(http.MethodPost, sitePath(shop.ID), `{"level":"safe","route":"tor"}`)
+	sc := decode[scan.Scan](t, rec, http.StatusCreated)
+	if !strings.Contains(rec.Body.String(), `"blocked_warning":false,"blocked_reason":""`) {
+		t.Errorf("the start answered %s, want no blocked warning and an empty reason", rec.Body.String())
+	}
+	markRunning(t, f.store, sc.ID)
+	const reason = "Blocked through Tor at the start: https://shop.example/."
+	if err := f.store.SetBlocked(t.Context(), sc.ID, reason); err != nil {
+		t.Fatalf("SetBlocked: %v", err)
+	}
+	want := `"blocked_warning":true,"blocked_reason":"` + reason + `"`
+	for what, body := range map[string]string{
+		"the list": a.do(http.MethodGet, sitePath(shop.ID), "").Body.String(),
+		"the scan": a.do(http.MethodGet, scanPath(sc.ID), "").Body.String(),
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("%s answered %s, want %s", what, body, want)
+		}
+	}
+	if v := a.view(sc.ID); !v.BlockedWarning || v.BlockedReason != reason {
+		t.Errorf("the view = %+v, want the warning and %q", v, reason)
+	}
+}
+
+// The exits a Tor scan used are on its page, and never in its export.
+func TestExportNeverHoldsExits(t *testing.T) {
+	f := newFixture(t)
+	a := f.api()
+	shop := f.site("Shop", "https://shop.example/")
+	sc, err := f.store.Enqueue(t.Context(), shop.ID, job.Safe, scan.RouteTor, false, shop.URLs, shop.Hosts, names)
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	markRunning(t, f.store, sc.ID)
+	exits := []torcontrol.Exit{exitAlpha, exitBravo, exitCharlie}
+	if err := f.store.SaveExits(t.Context(), sc.ID, exits); err != nil {
+		t.Fatalf("SaveExits: %v", err)
+	}
+	finish(t, f.store, sc.ID, scan.Completed, "")
+	if got, want := a.view(sc.ID).Exits, exitsJSON(exits...); !reflect.DeepEqual(got, want) {
+		t.Fatalf("the view's exits = %+v, want %+v", got, want)
+	}
+
+	body := wantReport(t, a.do(http.MethodGet, scanPath(sc.ID)+"/export", ""))
+	if !strings.Contains(body, "<dt>Route</dt><dd>Through Tor</dd>") {
+		t.Fatalf("the export is not of the Tor scan:\n%s", body)
+	}
+	for _, e := range exits {
+		for _, v := range []string{e.Fingerprint, strings.ToLower(e.Fingerprint), e.Nickname, e.Address} {
+			if strings.Contains(body, v) {
+				t.Errorf("the export holds %q, of an exit", v)
+			}
+		}
+	}
 }
