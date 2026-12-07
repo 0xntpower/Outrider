@@ -102,8 +102,8 @@ const (
 // GCM check-in, the autofill server, the optimization models and the search
 // page's prefetch, whatever page it loads, and its connectivity check, which
 // a contract run saw while a navigation after a form post hung. Through
-// egress each would be refused and listed against the scan. backgroundArgs
-// sends them direct and has Chromium fail each name itself, so no lookup is
+// egress each would be refused and listed against the scan. chromiumArgs
+// sends them direct, where Chromium fails each name itself, so no lookup is
 // made and no connection opened. The cost is that a page's own request to
 // one of them fails in the browser instead of being listed as refused. A
 // Chromium that adds a host shows as a refusal in the contract test.
@@ -265,7 +265,7 @@ func crawlCommand(j job.Job, work string, left time.Duration) (*exec.Cmd, error)
 		"-duc",
 		"-silent",
 		"-nc",
-	}, backgroundArgs(), crawlSessionArgs(j.Headers))
+	}, chromiumArgs(proxyHost), crawlSessionArgs(j.Headers))
 	// The arguments are this adapter's own flags and the job's values,
 	// checked above, each an argument of its own with no shell between.
 	cmd := exec.Command(crawler, args...) //nolint:gosec,noctx // gosec G204: see above. noctx: the runner owns the process and stops it itself
@@ -274,19 +274,35 @@ func crawlCommand(j job.Job, work string, left time.Duration) (*exec.Cmd, error)
 	return cmd, nil
 }
 
-// backgroundArgs returns the -ho arguments that send backgroundHosts
-// direct, and fail each inside Chromium. The bypass list keeps katana's own
-// entry, <-loopback>, which the argument replaces. katana joins a -ho value
-// it split at commas again, so each list arrives whole.
-func backgroundArgs() []string {
+// chromiumArgs returns the -ho arguments that give katana's Chromium the
+// one hardened configuration of every scan, direct or through Tor, for a job
+// whose proxy is proxyHost, with the image's managed policy
+// (deploy/scanners/nuclei/chromium-policy.json) and TZ:
+//
+//   - host-resolver-rules fails every name but proxyHost inside Chromium, so
+//     it resolves its proxy alone and looks up no other name itself, its DNS
+//     prefetcher's included. ^NOTFOUND is not a valid host, which makes
+//     Chromium fail the name before any lookup. The ~NOTFOUND of Chromium's
+//     older documentation is a host it looks up, as Chromium 150's net log
+//     shows. goflags splits a -ho value at each comma no backslash escapes,
+//     so the rules' comma is escaped and they reach Chromium as one switch.
+//   - proxy-bypass-list sends backgroundHosts direct, where those rules fail
+//     each. It keeps katana's own entry, <-loopback>, which it replaces.
+//   - lang and accept-lang give every page en-US, whatever the host's locale.
+//   - force-webrtc-ip-handling-policy keeps WebRTC to UDP a proxy carries,
+//     which no HTTP proxy does, so a page's peer connection gathers no
+//     address of the container.
+//
+// proxyHost has passed job.Job.ProxyAddress, so it holds no comma, space or
+// backslash.
+func chromiumArgs(proxyHost string) []string {
 	bypass := append([]string{"<-loopback>"}, backgroundHosts...)
-	rules := make([]string, 0, len(backgroundHosts))
-	for _, host := range backgroundHosts {
-		rules = append(rules, "MAP "+host+" ~NOTFOUND")
-	}
 	return []string{
 		"-ho", "proxy-bypass-list=" + strings.Join(bypass, ";"),
-		"-ho", "host-resolver-rules=" + strings.Join(rules, ","),
+		"-ho", `host-resolver-rules=MAP * ^NOTFOUND \, EXCLUDE ` + proxyHost,
+		"-ho", "lang=en-US",
+		"-ho", "accept-lang=en-US",
+		"-ho", "force-webrtc-ip-handling-policy=disable_non_proxied_udp",
 	}
 }
 
