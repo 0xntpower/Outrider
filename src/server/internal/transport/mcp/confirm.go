@@ -63,7 +63,12 @@ func (s *server) confirmed(ctx context.Context, req *mcp.CallToolRequest, questi
 	lead := "Nothing was done yet."
 	if given != "" {
 		if expires, mac, ok := s.signer.verify(given, tool, call, now); ok {
-			fresh, err := s.deps.Spent.Spend(ctx, mac, expires, now)
+			// A record goes confirmTTL after its confirmation expires, not at
+			// once. A clock that jumps forward and is put right would otherwise
+			// drop the record of a confirmation that holds again, which would
+			// then count twice. A jump of up to confirmTTL drops no record of a
+			// confirmation that still holds.
+			fresh, err := s.deps.Spent.Spend(ctx, mac, expires, now.Add(-confirmTTL))
 			if err != nil {
 				return false, nil, fmt.Errorf("record the confirmation as used: %w", err)
 			}

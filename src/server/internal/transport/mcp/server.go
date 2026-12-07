@@ -97,8 +97,8 @@ type Deps struct {
 type Spender interface {
 	// Spend records the confirmation named mac, its MAC, as used until
 	// expires, and reports whether it was unused until now. It drops every
-	// record that expired by now.
-	Spend(ctx context.Context, mac string, expires, now time.Time) (bool, error)
+	// record that expired by prune.
+	Spend(ctx context.Context, mac string, expires, prune time.Time) (bool, error)
 }
 
 // server is the MCP face.

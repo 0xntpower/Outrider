@@ -241,6 +241,26 @@ func TestConfirmedRefusesAnExpiredConfirmation(t *testing.T) {
 	}
 }
 
+// A clock that jumps forward and is put right must not let a spent
+// confirmation count again. The jump runs past its expiry, and a spend there
+// drops the expired records. Put right, the clock reads a time the
+// confirmation holds at again, so its record must still be there.
+func TestConfirmedKeepsItsRecordThroughAClockThatJumpedAndWasPutRight(t *testing.T) {
+	s := confirmServerAt(t, testKey, askedAt)
+	call := withConfirm(confirmArgs, askConfirm(t, s, confirmArgs))
+	s.now = func() time.Time { return askedAt.Add(23 * time.Hour) }
+	if ok, res := confirmOn(t, s, confirmRequest(call), confirmQuestion, confirmBind); !ok {
+		t.Fatalf("a confirmation 23 hours old = %q, want true", confirmText(t, res))
+	}
+	s.now = func() time.Time { return askedAt.Add(25 * time.Hour) }
+	other := `{"site":2,"level":"attack"}`
+	if ok, res := confirmOn(t, s, confirmRequest(withConfirm(other, askConfirm(t, s, other))), confirmQuestion, confirmBind); !ok {
+		t.Fatalf("another confirmation after the jump = %q, want true", confirmText(t, res))
+	}
+	s.now = func() time.Time { return askedAt.Add(23*time.Hour + time.Minute) }
+	refusedAgain(t, s, call, confirmQuestion, confirmBind)
+}
+
 func TestConfirmedRefusesAForgedConfirmation(t *testing.T) {
 	s := confirmServerAt(t, testKey, askedAt)
 	token := askConfirm(t, s, confirmArgs)
