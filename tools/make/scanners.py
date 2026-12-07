@@ -1,6 +1,7 @@
 """deploy/scanners/scanners.toml: the upstream scanners Outrider bundles,
 each pinned by an image's digest or a release file's SHA-256, and the tools
-baked into a scanner's image, each pinned by its image's digest.
+baked into a scanner's image, each built from its release's source archive,
+pinned by its SHA-256.
 
 The file's header defines each field. `make.py pins` holds every scanner's
 Dockerfile to its entry, and `make.py scanners test` runs the contract tests
@@ -26,8 +27,8 @@ MANIFEST = f"{DIR}/scanners.toml"
 # A scanner's name becomes its image, container, compose service and directory
 # names, so it is held to what all of them accept.
 _NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
-# A tool's name becomes the ARG its scanner's Dockerfile takes its image as,
-# <NAME>_IMAGE, which takes no hyphen.
+# A tool's name becomes the ARGs its scanner's Dockerfile takes its source
+# as, <NAME>_SOURCE_TAG and <NAME>_SOURCE_SHA256, which take no hyphen.
 _TOOL_NAME_RE = re.compile(r"[a-z][a-z0-9]*")
 # A SHA-256 as the manifest writes it, and an image's index digest.
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -37,22 +38,24 @@ _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 @dataclass(frozen=True, slots=True)
 class ToolPin:
     """One [[scanner.tool]] table: a tool baked into a scanner's image, whose
-    Dockerfile copies it out of the upstream image ref() names."""
+    Dockerfile builds it from the source archive of the release tag
+    source_tag names, checked against source_sha256."""
 
     name: str
-    image: str
     releases: str
     channel: str
     version: str
-    digest: str
+    source_tag: str
+    source_sha256: str
 
-    def ref(self) -> str:
-        """The upstream image as the scanner's Dockerfile names it."""
-        return f"{self.image}@{self.digest}"
-
-    def arg(self) -> str:
-        """The ARG the scanner's Dockerfile takes the image as."""
-        return f"{self.name.upper()}_IMAGE"
+    def args(self) -> tuple[tuple[str, str, str], ...]:
+        """The ARGs the scanner's Dockerfile takes the source as, each with
+        the field that pins it and its value."""
+        prefix = self.name.upper()
+        return (
+            (f"{prefix}_SOURCE_TAG", "source_tag", self.source_tag),
+            (f"{prefix}_SOURCE_SHA256", "source_sha256", self.source_sha256),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +105,7 @@ _SHA256_FIELDS = (
     "templates_sha256",
     "wordlist_safe_sha256",
     "wordlist_attack_sha256",
+    "source_sha256",
 )
 
 

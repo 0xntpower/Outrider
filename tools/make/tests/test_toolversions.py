@@ -342,54 +342,83 @@ def test_scanner_image_dockerfile_must_not_take_a_release_file(tmp_path: Path) -
     assert "nuclei has no release_file_sha256" in problem
 
 
-KATANA_REF = f"projectdiscovery/katana:v8.8.8@sha256:{SHA_D}"
 KATANA_TOOL = f"""
 [[scanner.tool]]
 name = "katana"
-image = "projectdiscovery/katana:v8.8.8"
 releases = "github:projectdiscovery/katana"
 channel = "stable"
 version = "8.8.8"
-digest = "sha256:{SHA_D}"
+source_tag = "v8.8.8"
+source_sha256 = "{SHA_D}"
 """
 
 
-def nuclei_dockerfile_with_katana(ref: str | None = KATANA_REF) -> str:
-    """nuclei's Dockerfile taking katana's image as ARG KATANA_IMAGE=ref, or
-    without that ARG when ref is None."""
-    arg = "" if ref is None else f"ARG KATANA_IMAGE={ref}\n"
-    return arg + nuclei_dockerfile() + "FROM ${KATANA_IMAGE} AS katana\n"
+def nuclei_dockerfile_with_katana(tag: str | None = "v8.8.8", sha256: str | None = SHA_D) -> str:
+    """nuclei's Dockerfile taking katana's source as ARG KATANA_SOURCE_TAG=tag
+    and ARG KATANA_SOURCE_SHA256=sha256, each left out when None, and
+    building it in a stage of the Go image."""
+    args = "" if tag is None else f"ARG KATANA_SOURCE_TAG={tag}\n"
+    args += "" if sha256 is None else f"ARG KATANA_SOURCE_SHA256={sha256}\n"
+    return args + nuclei_dockerfile() + "FROM ${GO_IMAGE} AS katana\n"
 
 
-def test_scanner_tool_arg_needs_no_manifest_key(tmp_path: Path) -> None:
-    # tool-versions.env has no KATANA_IMAGE: the scanner's entry pins it, as
-    # it pins SCANNER_IMAGE.
+def test_scanner_tool_args_need_no_manifest_key(tmp_path: Path) -> None:
+    # tool-versions.env has no key for katana's source: the scanner's entry
+    # pins it, as it pins SCANNER_IMAGE.
     write_scanner_tree(
         tmp_path, NUCLEI_ENTRY + KATANA_TOOL, {NUCLEI_DOCKERFILE: nuclei_dockerfile_with_katana()}
     )
     assert toolversions.check_versions(tmp_path) == []
 
 
+TAG_SAYS = f"nuclei's tool katana's source_tag in {SCANNERS_TOML} is v8.8.8"
+SHA256_SAYS = f"nuclei's tool katana's source_sha256 in {SCANNERS_TOML} is {SHA_D}"
+
+
 @pytest.mark.parametrize(
-    ("ref", "where"),
-    [(f"projectdiscovery/katana:v8.8.7@sha256:{SHA_E}", ":1"), (None, "")],
-    ids=["stale", "missing"],
+    ("tag", "sha256", "want"),
+    [
+        ("v8.8.7", SHA_D, f"{NUCLEI_DOCKERFILE}:1: ARG KATANA_SOURCE_TAG=v8.8.7, but {TAG_SAYS}"),
+        (None, SHA_D, f"{NUCLEI_DOCKERFILE} has no ARG KATANA_SOURCE_TAG, but {TAG_SAYS}"),
+        (
+            "v8.8.8",
+            SHA_E,
+            f"{NUCLEI_DOCKERFILE}:2: ARG KATANA_SOURCE_SHA256={SHA_E}, but {SHA256_SAYS}",
+        ),
+        ("v8.8.8", None, f"{NUCLEI_DOCKERFILE} has no ARG KATANA_SOURCE_SHA256, but {SHA256_SAYS}"),
+    ],
+    ids=["stale-tag", "missing-tag", "stale-sha256", "missing-sha256"],
 )
-def test_scanner_tool_arg_must_match_its_entry(tmp_path: Path, ref: str | None, where: str) -> None:
+def test_scanner_tool_args_must_match_their_entry(
+    tmp_path: Path, tag: str | None, sha256: str | None, want: str
+) -> None:
     write_scanner_tree(
         tmp_path,
         NUCLEI_ENTRY + KATANA_TOOL,
-        {NUCLEI_DOCKERFILE: nuclei_dockerfile_with_katana(ref)},
+        {NUCLEI_DOCKERFILE: nuclei_dockerfile_with_katana(tag, sha256)},
     )
-    [problem] = toolversions.check_versions(tmp_path)
-    assert f"{NUCLEI_DOCKERFILE}{where}" in problem
-    assert "ARG KATANA_IMAGE" in problem
-    assert f"nuclei's tool katana in {SCANNERS_TOML} is {KATANA_REF}" in problem
+    assert toolversions.check_versions(tmp_path) == [want]
 
 
-def test_scanner_tool_arg_without_a_tool_entry_fails(tmp_path: Path) -> None:
-    # Without a tool entry, KATANA_IMAGE is an image ARG like any other, and
-    # tool-versions.env has no key to pin it.
+def test_scanner_tool_args_without_a_tool_entry_fail(tmp_path: Path) -> None:
+    # A source ARG that no tool of the entry pins is left over from one that
+    # moved out, and would go stale unseen.
     write_scanner_tree(tmp_path, NUCLEI_ENTRY, {NUCLEI_DOCKERFILE: nuclei_dockerfile_with_katana()})
+    no_tool = f"but nuclei has no tool katana in {SCANNERS_TOML}"
+    assert toolversions.check_versions(tmp_path) == [
+        f"{NUCLEI_DOCKERFILE}:1: ARG KATANA_SOURCE_TAG=v8.8.8, {no_tool}",
+        f"{NUCLEI_DOCKERFILE}:2: ARG KATANA_SOURCE_SHA256={SHA_D}, {no_tool}",
+    ]
+
+
+def test_scanner_tool_image_arg_left_over_fails(tmp_path: Path) -> None:
+    # The ARG katana's image came in as, before the image built it from
+    # source, is an image ARG like any other now, and tool-versions.env has no
+    # key to pin it.
+    dockerfile = (
+        f"ARG KATANA_IMAGE=projectdiscovery/katana:v8.8.8@sha256:{SHA_D}\n"
+        + nuclei_dockerfile_with_katana()
+    )
+    write_scanner_tree(tmp_path, NUCLEI_ENTRY + KATANA_TOOL, {NUCLEI_DOCKERFILE: dockerfile})
     [problem] = toolversions.check_versions(tmp_path)
     assert f"{NUCLEI_DOCKERFILE}:1: ARG KATANA_IMAGE has no KATANA_IMAGE entry" in problem

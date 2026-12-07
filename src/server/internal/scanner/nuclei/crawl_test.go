@@ -84,6 +84,21 @@ func TestStepsSafe(t *testing.T) {
 		t.Fatalf("steps = %+v, want nuclei alone, scanning the start URLs with a share of 1", steps)
 	}
 	wantCommandsRun(t, j, steps[0])
+	wantPhaseKept(t, steps[0])
+}
+
+// wantPhaseKept fails t unless the progress s, a step of nuclei's own run,
+// reads from nuclei's statistics keeps its phase in front, so the job's
+// phase still says which run it is once the first statistics line shows.
+func wantPhaseKept(t *testing.T, s runner.Step) {
+	t.Helper()
+	stats := `{"percent":"34","total":"18287"}`
+	if got, want := s.Progress(stats), s.Phase+": 34% of 18287 requests"; got != want {
+		t.Errorf("Progress(%q) = %q, want %q", stats, got, want)
+	}
+	if got := s.Progress("[INF] Templates loaded"); got != "" {
+		t.Errorf("Progress of a log line = %q, want none", got)
+	}
 }
 
 // An Attack job crawls the site with katana on a fifth of its time, checks
@@ -91,9 +106,9 @@ func TestStepsSafe(t *testing.T) {
 // parameters on a quarter of what is left then, and runs nuclei's templates
 // over the start URLs to the deadline, last, so they get the fuzzing's time
 // when the crawl found nothing to fuzz. Each step of nuclei has a phase of
-// its own, which its errors name. The crawl alone only gathers input, so a
-// crawl stopped at its share leaves the job's findings whole, and any other
-// step stopped at its share times the job out.
+// its own, which its errors name. None is a crawl to the runner: katana's own
+// crawl duration ends its crawl before its share, and a crawl the runner
+// stops there times the job out, as any other step does.
 func TestStepsAttack(t *testing.T) {
 	j := testJob(job.Attack, "https://site.example/")
 	j.Headers = fixtureSession
@@ -104,22 +119,22 @@ func TestStepsAttack(t *testing.T) {
 	type step struct {
 		name, phase string
 		share       float64
-		crawl       bool
 	}
 	want := []step{
-		{"katana", "crawling", 0.2, true},
-		{"nuclei", "checking crawled pages for keys", 0.1, false},
-		{"nuclei", "fuzzing crawled parameters", 0.25, false},
-		{"nuclei", "scanning the start URLs", 1, false},
+		{"katana", "crawling", 0.2},
+		{"nuclei", "checking crawled pages for keys", 0.1},
+		{"nuclei", "fuzzing crawled parameters", 0.25},
+		{"nuclei", "scanning the start URLs", 1},
 	}
 	got := make([]step, 0, len(steps))
 	for _, s := range steps {
-		got = append(got, step{s.Name, s.Phase, s.Share, s.Crawl})
+		got = append(got, step{s.Name, s.Phase, s.Share})
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("steps %+v, want %+v", got, want)
 	}
 	wantCommandsRun(t, j, steps[3])
+	wantPhaseKept(t, steps[3])
 }
 
 // wantCommandsRun fails t unless s, a step of j, runs the nuclei run Command
@@ -306,15 +321,19 @@ func TestCrawlCommandWithASessionKeepsOffLogout(t *testing.T) {
 // the key check and the fuzzing of a session job leave out every crawled URL
 // whose path and query job.LogoutPath matches, its percent-encoded spelling
 // included. The path and the query are decoded apart, so a query that does
-// not decode leaves a decoded logout path a match. A job without a session
-// takes them.
+// not decode leaves a decoded logout path a match, and the query one
+// &-separated piece at a time, so a bad escape in one parameter leaves a
+// logout value in another a match. A job without a session takes them but
+// the last, whose path and parameter names, of which url.Query reads action
+// alone, are the earlier index.php's.
 func TestCrawledLogoutLeftOutWithASession(t *testing.T) {
 	crawled := crawlLine(t, "GET", "https://site.example/a?x=1") +
 		crawlLine(t, "GET", "https://site.example/logout?next=/") +
 		crawlLine(t, "GET", "https://site.example/%6Cogout") +
 		crawlLine(t, "GET", "https://site.example/Account/LogOff.aspx") +
 		crawlLine(t, "GET", "https://site.example/index.php?action=log%6Fut") +
-		crawlLine(t, "GET", "https://site.example/sign%2Dout?q=%zz")
+		crawlLine(t, "GET", "https://site.example/sign%2Dout?q=%zz") +
+		crawlLine(t, "GET", "https://site.example/index.php?action=log%6Fut&x=%zz")
 	lists := map[int]string{keysStep: "keys.txt", dastStep: "dast.txt"}
 	for _, c := range []struct {
 		session bool

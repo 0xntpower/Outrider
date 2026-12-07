@@ -68,15 +68,11 @@ type Step struct {
 	Phase string
 	// Share is the part of the time left before the job's deadline, at the
 	// step's start, that the step may run: above 0 and at most 1. The last
-	// step's is 1.
+	// step's is 1. A step stopped at its share may leave findings unreached,
+	// a crawl's included, since a later step finds nothing on a page the
+	// crawl never reached: the later steps still run, and the job then ends
+	// timed out with every finding partial, as at the deadline.
 	Share float64
-	// Crawl marks a step that only gathers input for later steps, such as a
-	// crawl. One stopped at its share counts as done, as its own crawl
-	// duration would end it the same way, and the job ends as its later steps
-	// end. Any other step stopped at its share may leave findings unreached:
-	// the later steps still run, and the job then ends timed out with every
-	// finding partial, as at the deadline.
-	Crawl bool
 	// Command prepares the step's run once every step before it ended, and
 	// returns it unstarted, built with exec.Command, Stdout and Stderr unset.
 	// deadline is when the step must end, and ctx ends then at the latest.
@@ -86,6 +82,16 @@ type Step struct {
 	Progress func(line string) string
 	// ExitOK reports whether the step's exit code means its tool finished.
 	ExitOK func(code int) bool
+	// Short reads work once the step's tool finished, and returns why what
+	// it left there covers less than the step was to cover, or nil when it
+	// covers it all: a limit of the tool's own cut its run short, such as
+	// ZAP's on its active scan, or the tool wrote more than the adapter
+	// reads. A finding the step never reached may then be missing, so the
+	// job ends timed out with every finding partial, as when a step runs out
+	// of its share, and the error names the step. A limit that only bounds
+	// a crawl, such as katana's crawl duration, is no cut. An error that
+	// leaves it unknown is a cut too. nil for a step with no such limit.
+	Short func(work string) error
 }
 
 // Adapter is one scanner's tools behind the runner: the variation points of
@@ -113,10 +119,12 @@ type Adapter interface {
 // The server owns the job's clock: it sets the deadline in job.json, and the
 // runner holds the steps to it, each to its share of the time left. A step
 // that fails or outlives its share does not stop the job, and the next step
-// runs. A step that outlives its share and is no crawl (Step.Crawl) may have
-// left findings unreached, so the job then ends timed out with every finding
-// partial, as at the deadline. A cancel, the deadline, the runner's shutdown
-// or the job's abandonment stops the running step and runs no further one.
+// runs. A step that outlives its share, or whose tool ended its run short
+// (Step.Short), may have left findings unreached, so the job then ends timed
+// out with every finding partial, as at the deadline, and a comparison never
+// takes a finding the run did not reach as fixed. A cancel, the deadline, the
+// runner's shutdown or the job's abandonment stops the running step and runs
+// no further one.
 // The runner never retries a job. A job ends once, in a fixed order:
 // findings.json, then the final status, then job.json and work/ are removed.
 // A job.json whose status.json is already its own ran before, so the runner
@@ -182,8 +190,8 @@ func (s stopReason) endsJob() bool {
 }
 
 // result is how a job ended. An abandoned job has nothing else to report.
-// partial is set when the runner stopped the job, or a step that is no crawl
-// at its share, so its findings may be incomplete.
+// partial is set when the runner stopped the job or a step at its share, or a
+// step's tool ended its run short, so its findings may be incomplete.
 type result struct {
 	abandoned bool
 	partial   bool
@@ -361,21 +369,21 @@ func validate(steps []Step) error {
 // runSteps runs steps in turn in work, each to its share of the job's time.
 // A step that fails adds its error and the next one still runs, since a later
 // step may still find something, and the job then fails with every step's
-// error. A step that is no crawl and runs out of its share adds an error
-// that names it, the next one still runs, and the job then times out with
-// its findings partial. A stop of the whole job stops the running step and
-// runs no further one.
+// error. A step that runs out of its share, or ends short (Step.Short), adds
+// an error that names it, the next one still runs, and the job then times out
+// with its findings partial. A stop of the whole job stops the running step
+// and runs no further one.
 func (r *Runner) runSteps(ctx context.Context, logger *slog.Logger, j job.Job, steps []Step, work string, redact *strings.Replacer) result {
 	res := result{state: job.Completed}
 	for _, s := range steps {
 		stop := r.interrupted(ctx, logger, j)
 		if stop == 0 {
-			stop = r.runStep(ctx, logger.With("step", s.Name), j, s, work, redact, &res)
+			stop = r.runStep(ctx, logger.With("step", s.label()), j, s, work, redact, &res)
 		}
 		if stop.endsJob() {
 			return stopped(stop, res)
 		}
-		if stop == stopStep && !s.Crawl {
+		if stop == stopStep {
 			res.err = errors.Join(res.err, outOfShare(s))
 			res.partial = true
 		}
@@ -389,8 +397,7 @@ func (r *Runner) runSteps(ctx context.Context, logger *slog.Logger, j job.Job, s
 	return res
 }
 
-// outOfShare is the error of s, a step that is no crawl and ran out of its
-// share.
+// outOfShare is the error of s, a step that ran out of its share.
 func outOfShare(s Step) error {
 	return fmt.Errorf("%s ran out of its share of the job's time", s.label())
 }
@@ -422,8 +429,9 @@ func (r *Runner) interrupted(ctx context.Context, logger *slog.Logger, j job.Job
 
 // runStep runs s, one step of j, in work until its tool exits or the runner
 // stops it, and returns why the runner stopped it, zero when it exited by
-// itself. The step's error joins res.err, and the last phase its tool showed
-// becomes res.phase. A step skipped leaves res as it was.
+// itself. The step's error joins res.err, a step that ended short sets
+// res.partial, and the last phase its tool showed becomes res.phase. A step
+// skipped leaves res as it was.
 func (r *Runner) runStep(ctx context.Context, logger *slog.Logger, j job.Job, s Step, work string, redact *strings.Replacer, res *result) stopReason {
 	deadline := stepDeadline(time.Now(), j.Deadline, s.Share)
 	cmd, err := prepare(ctx, s, work, deadline)
@@ -451,9 +459,26 @@ func (r *Runner) runStep(ctx context.Context, logger *slog.Logger, j job.Job, s 
 	res.phase = t.phase()
 	if stop == 0 {
 		// The exit was received from t.exited, so Wait has set ProcessState.
-		res.err = errors.Join(res.err, exitErr(s, t.cmd.ProcessState, waitErr))
+		endStep(s, t.cmd.ProcessState, waitErr, work, res)
 	}
 	return stop
+}
+
+// endStep adds to res how s ended, whose tool exited by itself as ps and
+// waitErr show: the exit's error, or once the tool finished, why it ended
+// short, which leaves the job's findings partial.
+func endStep(s Step, ps *os.ProcessState, waitErr error, work string, res *result) {
+	if err := exitErr(s, ps, waitErr); err != nil {
+		res.err = errors.Join(res.err, err)
+		return
+	}
+	if s.Short == nil {
+		return
+	}
+	if err := s.Short(work); err != nil {
+		res.err = errors.Join(res.err, fmt.Errorf("%s ended short: %w", s.label(), err))
+		res.partial = true
+	}
 }
 
 // stepDeadline returns when a step that starts at now with share must end:

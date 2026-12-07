@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -554,5 +555,139 @@ func TestFindingsRefuseAnOversizedReport(t *testing.T) {
 	}
 	if _, err := zap.New().Findings(t.Context(), testJob(job.Safe, 20*time.Minute, "https://site.example/"), work); err == nil {
 		t.Fatal("Findings read a report over 64 MiB")
+	}
+}
+
+// shortWork returns a work directory of a ZAP run of j as the step's Command
+// prepared it, with passiveLeft as what the plan's script wrote, none when
+// nil, and logs as ZAP's log, zap.log first and then its rolls.
+func shortWork(t *testing.T, j job.Job, passiveLeft *string, logs ...string) string {
+	t.Helper()
+	steps, err := zap.New().Steps(j)
+	if err != nil {
+		t.Fatalf("Steps: %v", err)
+	}
+	work := t.TempDir()
+	if _, err := steps[0].Command(t.Context(), work, j.Deadline); err != nil {
+		t.Fatalf("the step's Command: %v", err)
+	}
+	if passiveLeft != nil {
+		if err := os.WriteFile(filepath.Join(work, "passive-left.txt"), []byte(*passiveLeft), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, log := range logs {
+		name := "zap.log"
+		if i > 0 {
+			name += "." + strconv.Itoa(i)
+		}
+		if err := os.WriteFile(filepath.Join(work, "home", name), []byte(log), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return work
+}
+
+// ZAP's run ends short when its passive scan wait ran out of its time with
+// records left to scan, as the plan's script wrote them, or its active scan,
+// at Attack, ended at its maxScanDurationInMins, was stopped, or never ended,
+// as ZAP's log shows. A 40-minute Attack job's active scan has 25 minutes.
+// The runner then times the job out with every finding partial. A spider or
+// the Client Spider that ends at its own limit is a crawl its time bounds,
+// and leaves the run whole.
+func TestShortReadsWhatZAPReports(t *testing.T) {
+	ptr := func(s string) *string { return &s }
+	const (
+		started = "2026-12-07 10:00:00,000 [ZAP-ActiveScanner] INFO  Scanner - scanner with ID 0 started\n"
+		ended   = "2026-12-07 10:20:00,000 [Thread-12] INFO  Scanner - scanner with ID 0 completed in 1200.25s\n"
+		stopped = "2026-12-07 10:20:00,000 [ZAP-Automation] INFO  Scanner - scanner with ID 0 stopped\n"
+	)
+	host := func(seconds string) string {
+		return "2026-12-07 10:20:00,000 [ZAP-ActiveScanner-0] INFO  HostProcess - completed host https://site.example in " + seconds + "s with 3 alert(s) raised.\n"
+	}
+	plugin := "2026-12-07 10:10:00,000 [ZAP-ActiveScanner-0] INFO  HostProcess - completed host/plugin https://site.example | SQL Injection in 1600.5s with 12 message(s) sent and 0 alert(s) raised.\n"
+	cases := []struct {
+		name        string
+		level       job.Level
+		passiveLeft *string
+		logs        []string
+		want        string
+	}{
+		{"safe, the passive scan done", job.Safe, ptr("0"), nil, ""},
+		// The count a hand run of the testa image's ZAP wrote, through the
+		// plan's own script, when a passive scan script that slept 90 s on
+		// each message held the wait to its 1-minute maxDuration.
+		{"safe, records left", job.Safe, ptr("14"), nil, "its passive scan ran out of time with 14 records left to scan"},
+		{"safe, a line break after the count", job.Safe, ptr("12\n"), nil, "with 12 records left"},
+		{"safe, the script never ran", job.Safe, nil, nil, "the plan ended before its passive scan did"},
+		{"safe, the count unreadable", job.Safe, ptr("many"), nil, "read what the passive scan left"},
+		{"attack, whole", job.Attack, ptr("0"), []string{started + plugin + host("1499.9") + ended}, ""},
+		{"attack, a host at its limit", job.Attack, ptr("0"), []string{started + host("1500.004") + ended}, "its active scan reached its 25-minute limit before it ended"},
+		{"attack, a comma for the decimal point", job.Attack, ptr("0"), []string{started + host("1503,1") + ended}, "its active scan reached its 25-minute limit"},
+		{"attack, stopped", job.Attack, ptr("0"), []string{started + stopped + host("1200") + ended}, "its active scan was stopped before it ended"},
+		{"attack, never ended", job.Attack, ptr("0"), []string{started}, "its active scan did not run to its end"},
+		{"attack, no log", job.Attack, ptr("0"), nil, "its active scan did not run to its end"},
+		{"attack, the stop in a rolled log", job.Attack, ptr("0"), []string{ended, started + stopped}, "its active scan was stopped before it ended"},
+		{"attack, both cut", job.Attack, ptr("3"), []string{started + host("1600") + ended}, "with 3 records left"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			j := testJob(tc.level, 40*time.Minute, "https://site.example/")
+			work := shortWork(t, j, tc.passiveLeft, tc.logs...)
+			steps, err := zap.New().Steps(j)
+			if err != nil {
+				t.Fatalf("Steps: %v", err)
+			}
+			err = steps[0].Short(work)
+			switch {
+			case tc.want == "" && err != nil:
+				t.Fatalf("Short = %v, want the run whole", err)
+			case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+				t.Fatalf("Short = %v, want an error holding %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// The lines of ZAP's log Short reads, kept from two runs through the runner,
+// on the testa image, against the test target at 5 requests a second. In
+// the first, a 7-minute Attack job, whose plan gives the active scan 1
+// minute, its host process stopped itself at 60.867 s, in the SQL injection
+// rule, and logged that its host completed, then that the scan did, with no
+// stop of the whole scan. The runner ended that job timed out, "zap ended
+// short: its active scan reached its 1-minute limit before it ended", with
+// all 11 of its findings partial. The second is the Attack job of the
+// contract test, 40 minutes, whose active scan ran its course in 298 s of
+// its 25 minutes, and the job completed. In both the passive scan's wait had
+// emptied its queue, and the plan's script wrote 0.
+func TestShortReadsRecordedActiveScans(t *testing.T) {
+	for _, tc := range []struct {
+		fixture string
+		after   time.Duration
+		want    string
+	}{
+		{"zap_log_active_scan_cut.log", 7 * time.Minute, "its active scan reached its 1-minute limit before it ended"},
+		{"zap_log_active_scan_whole.log", 40 * time.Minute, ""},
+	} {
+		t.Run(tc.fixture, func(t *testing.T) {
+			b, err := os.ReadFile(filepath.Join("testdata", tc.fixture))
+			if err != nil {
+				t.Fatal(err)
+			}
+			j := testJob(job.Attack, tc.after, "https://testtarget/")
+			zero := "0"
+			work := shortWork(t, j, &zero, string(b))
+			steps, err := zap.New().Steps(j)
+			if err != nil {
+				t.Fatalf("Steps: %v", err)
+			}
+			err = steps[0].Short(work)
+			switch {
+			case tc.want == "" && err != nil:
+				t.Fatalf("Short = %v, want the run whole", err)
+			case tc.want != "" && (err == nil || err.Error() != tc.want):
+				t.Fatalf("Short = %v, want %q", err, tc.want)
+			}
+		})
 	}
 }

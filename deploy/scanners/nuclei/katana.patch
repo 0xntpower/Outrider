@@ -1,0 +1,90 @@
+katana.patch: the nuclei image builds katana from the source of the release
+deploy/scanners/scanners.toml pins, with this patch applied by git apply, and
+the build fails when it does not apply. It bounds three waits of katana's
+headless crawl that the release leaves with no deadline but the crawl's own,
+so a page whose navigation never commits costs that page a few seconds, not
+the rest of the crawl:
+
+- browser/browser.go, fetchGetResponseBody: Fetch.getResponseBody on a paused
+  response waits at most 10 s, and the response is then continued without
+  its body, as on any other error. Chrome left the call unanswered after a
+  run of history.back() calls, and the one goroutine that continues paused
+  responses waited on it, so no later response of the page went on.
+- browser/browser.go, WaitPageLoadHeurisitics: the two reads of
+  window.location.href go through the 15 s page the rest of that wait uses.
+- crawler/state.go, tryBrowserHistoryNavigation: each history.back() step
+  takes the crawler's page timeout, as its other page calls do.
+
+/scanner-upgrade re-applies it on a katana bump, and drops it once a release
+bounds these calls itself.
+
+diff --git a/pkg/engine/headless/browser/browser.go b/pkg/engine/headless/browser/browser.go
+index 455f8f1..2a5cb6c 100644
+--- a/pkg/engine/headless/browser/browser.go
++++ b/pkg/engine/headless/browser/browser.go
+@@ -389,8 +389,11 @@ func (b *BrowserPage) WaitPageLoadHeurisitics() error {
+ 		// 1. Wait for the basic load event (DOMContentLoaded / load).
+ 		_ = chained.WaitLoad()
+ 
+-		// 2. Capture the current URL so we can detect route changes.
+-		urlVal, _ := b.Eval("() => window.location.href")
++		// 2. Capture the current URL so we can detect route changes. Every
++		// call goes through chained: rod retries a script whose context a
++		// navigation tore down until its page's context ends, and a
++		// navigation that never commits would hold b's until the crawl ends.
++		urlVal, _ := chained.Eval("() => window.location.href")
+ 		startURL := ""
+ 		if urlVal != nil {
+ 			startURL = urlVal.Value.Str()
+@@ -402,7 +405,7 @@ func (b *BrowserPage) WaitPageLoadHeurisitics() error {
+ 			pollCount := int(opts.URLPollTimeout / opts.URLPollInterval)
+ 			for i := 0; i < pollCount; i++ {
+ 				time.Sleep(opts.URLPollInterval)
+-				cur, err := b.Eval("() => window.location.href")
++				cur, err := chained.Eval("() => window.location.href")
+ 				if err == nil && cur != nil && cur.Value.Str() != startURL {
+ 					urlChanged = true
+ 					break
+@@ -803,12 +806,24 @@ func fetchContinueRequest(page *rod.Page, e *proto.FetchRequestPaused) error {
+ 	}.Call(page)
+ }
+ 
+-// fetchGetResponseBody get request body.
++// responseBodyTimeout bounds the wait for a paused response's body. Chrome
++// can leave Fetch.getResponseBody unanswered, as it did for a response whose
++// navigation a run of history.back() calls replaced while it was paused.
++// The paused responses are handled one at a time, so one unanswered call
++// would leave every later response on the page paused and its navigation
++// never committed. It stays under the 15 s WaitPageLoadHeurisitics allows,
++// so the page commits before that wait gives up.
++const responseBodyTimeout = 10 * time.Second
++
++// fetchGetResponseBody get request body. On an error, a timeout included,
++// the caller continues the response without its body.
+ func fetchGetResponseBody(page *rod.Page, e *proto.FetchRequestPaused) ([]byte, error) {
+ 	m := proto.FetchGetResponseBody{
+ 		RequestID: e.RequestID,
+ 	}
+-	r, err := m.Call(page)
++	bounded := page.Timeout(responseBodyTimeout)
++	defer bounded.CancelTimeout()
++	r, err := m.Call(bounded)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/pkg/engine/headless/crawler/state.go b/pkg/engine/headless/crawler/state.go
+index 8444300..318f709 100644
+--- a/pkg/engine/headless/crawler/state.go
++++ b/pkg/engine/headless/crawler/state.go
+@@ -260,7 +260,10 @@ func (c *Crawler) tryBrowserHistoryNavigation(page *browser.BrowserPage, originP
+ 
+ 	var navigatedSuccessfully bool
+ 	for i := 0; i < stepsBack; i++ {
+-		err := runWithNavigateBackHook(c.options.Hooks, page, page.NavigateBack)
++		// history.back() runs as script, and rod retries a script whose
++		// context a navigation tore down until its page's context ends, so
++		// the step gets the same timeout as the crawler's other page calls.
++		err := runWithNavigateBackHook(c.options.Hooks, page, page.Timeout(c.options.PageMaxTimeout).NavigateBack)
+ 		if err != nil {
+ 			return "", err
+ 		}

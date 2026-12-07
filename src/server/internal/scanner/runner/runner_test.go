@@ -174,13 +174,15 @@ func toolFindings() []finding.Finding {
 // fakeStep is one step of the fake adapter: its name, phase and share, and
 // the fake tool's mode it starts. The mode skip gives the step no command,
 // unprepared fails its preparation and missing names no executable. before,
-// when set, runs in the step's Command, once the call is recorded.
+// when set, runs in the step's Command, once the call is recorded. short,
+// when set, is why the step's Short says its tool ended short, and the step
+// has no Short without it.
 type fakeStep struct {
 	name   string
 	mode   string
 	share  float64
 	phase  string
-	crawl  bool
+	short  string
 	before func()
 }
 
@@ -216,6 +218,9 @@ type fakeAdapter struct {
 	calls               []commandCall
 	findingsCalls       int
 	findingsHasDeadline bool
+	// shortAsked names the steps whose Short was called, with what work/
+	// held then.
+	shortAsked []commandCall
 }
 
 func (a *fakeAdapter) Steps(j job.Job) ([]runner.Step, error) {
@@ -229,22 +234,33 @@ func (a *fakeAdapter) Steps(j job.Job) ([]runner.Step, error) {
 	}
 	steps := make([]runner.Step, 0, len(plan))
 	for _, s := range plan {
-		steps = append(steps, runner.Step{
+		step := runner.Step{
 			Name:  s.name,
 			Phase: s.phase,
 			Share: s.share,
-			Crawl: s.crawl,
 			Command: func(ctx context.Context, work string, deadline time.Time) (*exec.Cmd, error) {
 				return a.command(ctx, j, s, work, deadline)
 			},
 			Progress: fakeProgress,
 			ExitOK:   func(code int) bool { return code == 0 },
-		})
+		}
+		if s.short != "" {
+			step.Short = func(work string) error {
+				files, err := workFiles(work)
+				if err != nil {
+					return err
+				}
+				a.shortAsked = append(a.shortAsked, commandCall{step: s.name, at: time.Now(), files: files})
+				return errors.New(s.short)
+			}
+		}
+		steps = append(steps, step)
 	}
 	return steps, nil
 }
 
-func (a *fakeAdapter) command(ctx context.Context, j job.Job, s fakeStep, work string, deadline time.Time) (*exec.Cmd, error) {
+// workFiles returns the names work holds.
+func workFiles(work string) ([]string, error) {
 	entries, err := os.ReadDir(work)
 	if err != nil {
 		return nil, err
@@ -252,6 +268,14 @@ func (a *fakeAdapter) command(ctx context.Context, j job.Job, s fakeStep, work s
 	files := make([]string, 0, len(entries))
 	for _, e := range entries {
 		files = append(files, e.Name())
+	}
+	return files, nil
+}
+
+func (a *fakeAdapter) command(ctx context.Context, j job.Job, s fakeStep, work string, deadline time.Time) (*exec.Cmd, error) {
+	files, err := workFiles(work)
+	if err != nil {
+		return nil, err
 	}
 	a.calls = append(a.calls, commandCall{step: s.name, at: time.Now(), deadline: deadline, files: files})
 	if s.before != nil {
@@ -746,21 +770,23 @@ func TestRunnerGivesEachStepItsShare(t *testing.T) {
 	}
 }
 
-// A crawl step that hangs past its share is stopped there, and the job goes
-// on to the next step without counting as timed out or partial: the crawl
-// only gathers what the later steps use, and its own crawl duration would end
-// it the same way.
+// A step that hangs past its share, such as a crawl that stalls, is stopped
+// there, and the job goes on to the next step. A step stopped at its share
+// may have left findings unreached, a crawl's included, since a later step
+// finds nothing on a page the crawl never reached, so the job then ends timed
+// out with every finding partial, as at the deadline, and with an error that
+// names the step, so a comparison never takes an unreached finding as fixed.
 func TestRunnerStopsAStepAtItsShareAndGoesOn(t *testing.T) {
 	h := newHarness(t)
 	a := &fakeAdapter{steps: []fakeStep{
-		{name: "first", mode: "wait", share: 0.2, crawl: true},
+		{name: "first", mode: "wait", share: 0.2, phase: "crawling"},
 		{name: "second", mode: "ok", share: 1},
 	}}
 	h.start(a)
 	start := time.Now()
 	h.submit(10 * time.Second)
 
-	wantState(t, h.finished(), job.Completed, "")
+	wantState(t, h.finished(), job.TimedOut, "first (crawling) ran out of its share of the job's time")
 	wantCalls(t, a, "first", "second")
 	first, second := a.calls[0], a.calls[1]
 	if d := first.deadline.Sub(start); d < 2*time.Second || d > 3*time.Second {
@@ -769,31 +795,73 @@ func TestRunnerStopsAStepAtItsShareAndGoesOn(t *testing.T) {
 	if d := second.at.Sub(first.deadline); d < 0 || d > 2*time.Second {
 		t.Fatalf("the second step started %v after the first's deadline, want it to start once the first was stopped there", d)
 	}
-	if got := h.findings(); !reflect.DeepEqual(got, toolFindings()) {
-		t.Fatalf("findings = %+v, want %+v, none partial", got, toolFindings())
+	if got := h.findings(); !reflect.DeepEqual(got, partial(toolFindings())) {
+		t.Fatalf("findings = %+v, want %+v, every one partial", got, partial(toolFindings()))
 	}
 	if log := h.log.String(); !strings.Contains(log, stepStopMsg) || strings.Contains(log, killedMsg) {
 		t.Fatalf("the runner did not log the step's stop at warn, or killed a tool that ends on SIGTERM:\n%s", log)
 	}
+	// The log names the step as the job's errors do, its phase included,
+	// since several steps can run one tool.
+	if log := h.log.String(); !strings.Contains(log, `"step":"first (crawling)"`) {
+		t.Fatalf("the runner's log does not name the step first (crawling):\n%s", log)
+	}
 }
 
-// Any other step stopped at its share may have left findings unreached. The
-// next step still runs, and the job then ends timed out with every finding
-// partial, as at the deadline, and with an error that names the step, so a
-// comparison never takes an unreached finding as fixed.
-func TestRunnerTimesOutAJobWhoseStepRanOutOfItsShare(t *testing.T) {
-	h := newHarness(t)
-	a := &fakeAdapter{steps: []fakeStep{
-		{name: "first", mode: "wait", share: 0.2, phase: "checking"},
-		{name: "second", mode: "ok", share: 1},
-	}}
-	h.start(a)
-	h.submit(10 * time.Second)
+// A step whose tool finished but ended its run short, as its Short reads
+// what the tool left in work/, may have left findings unreached too. The
+// next step still runs, and the job ends timed out with every finding
+// partial and an error that names the step and why. A step whose tool failed
+// or ran out of its share is never asked, since its state says so already.
+func TestRunnerTimesOutAJobWhoseStepEndedShort(t *testing.T) {
+	cases := []struct {
+		name  string
+		first string
+		state job.State
+		errs  []string
+		asked bool
+	}{
+		{
+			name:  "finished",
+			first: "ok",
+			state: job.TimedOut,
+			errs:  []string{"first (checking) ended short: the active scan reached its limit"},
+			asked: true,
+		},
+		{name: "failed", first: "fail", state: job.Failed, errs: []string{"first (checking) exited with code 1"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			a := &fakeAdapter{steps: []fakeStep{
+				{name: "first", mode: tc.first, share: 0.5, phase: "checking", short: "the active scan reached its limit"},
+				{name: "second", mode: "ok", share: 1},
+			}}
+			h.start(a)
+			h.submit(time.Minute)
 
-	wantState(t, h.finished(), job.TimedOut, "first (checking) ran out of its share of the job's time")
-	wantCalls(t, a, "first", "second")
-	if got := h.findings(); !reflect.DeepEqual(got, partial(toolFindings())) {
-		t.Fatalf("findings = %+v, want %+v, every one partial", got, partial(toolFindings()))
+			s := h.finished()
+			for _, e := range tc.errs {
+				wantState(t, s, tc.state, e)
+			}
+			if !tc.asked && strings.Contains(s.Error, "ended short") {
+				t.Fatalf("status error = %q, want no step ended short", s.Error)
+			}
+			wantCalls(t, a, "first", "second")
+			if tc.asked != (len(a.shortAsked) == 1) {
+				t.Fatalf("Short was called %d times, want it called once: %v", len(a.shortAsked), tc.asked)
+			}
+			if tc.asked && !slices.Contains(a.shortAsked[0].files, outFile) {
+				t.Fatalf("work/ held %q when Short was called, want what the step's tool left there", a.shortAsked[0].files)
+			}
+			want := toolFindings()
+			if tc.asked {
+				want = partial(want)
+			}
+			if got := h.findings(); !reflect.DeepEqual(got, want) {
+				t.Fatalf("findings = %+v, want %+v", got, want)
+			}
+		})
 	}
 }
 

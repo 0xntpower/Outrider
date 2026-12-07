@@ -110,15 +110,16 @@ var backgroundHosts = []string{
 
 // crawlStep is an Attack job's first step: katana crawls the job's URLs in
 // the image's Chromium through the job's proxy and writes the requests it
-// made and found to crawlFile, which the key check and the fuzzing read. It
-// finds nothing itself, so it is a crawl to the runner: one stopped at its
-// share leaves the job's findings whole.
+// made and found to crawlFile, which the key check and the fuzzing read.
+// katana's own crawl duration, crawlStop before the step's deadline, ends a
+// crawl that has more to crawl. A crawl the runner stops at its share times
+// the job out, since the steps after it find nothing on a page it never
+// reached.
 func crawlStep(j job.Job) runner.Step {
 	return runner.Step{
 		Name:  crawler,
 		Phase: "crawling",
 		Share: crawlShare,
-		Crawl: true,
 		Command: func(_ context.Context, work string, deadline time.Time) (*exec.Cmd, error) {
 			return crawlCommand(j, work, time.Until(deadline))
 		},
@@ -309,13 +310,20 @@ func dastStep(j job.Job) runner.Step {
 			return scanCommand(j, work, list, dastFile,
 				"-t", templatesDir, "-pt", "http", "-dast", "-etags", "dos", "-sj", "-si", statsInterval)
 		},
-		Progress: func(line string) string {
-			if progress := a.Progress(line); progress != "" {
-				return dastPhase + ": " + progress
-			}
-			return ""
-		},
-		ExitOK: a.ExitOK,
+		Progress: phased(dastPhase),
+		ExitOK:   a.ExitOK,
+	}
+}
+
+// phased returns the progress of a nuclei run whose phase is phase: how far
+// the run is through its requests, as Adapter.Progress reads it, after the
+// phase, so the job's phase still says which run it is.
+func phased(phase string) func(line string) string {
+	return func(line string) string {
+		if progress := (Adapter{}).Progress(line); progress != "" {
+			return phase + ": " + progress
+		}
+		return ""
 	}
 }
 
@@ -372,16 +380,19 @@ func firstCrawled(crawl string, j job.Job, limit int, key func(*url.URL) (string
 
 // logsOut reports whether job.LogoutPath matches u's path and query, each
 // percent-decoded as the site reads it. url.Parse has decoded the path. The
-// query is decoded apart, and stays as it stands when it does not decode, so
-// a bad escape in the query never hides a logout path.
+// query is decoded one &-separated piece at a time, and a piece stays as it
+// stands only when its own decode fails, so a bad escape in one parameter
+// never hides a logout value in another.
 func logsOut(u *url.URL) bool {
 	target := u.Path
 	if u.RawQuery != "" {
-		query := u.RawQuery
-		if decoded, err := url.PathUnescape(query); err == nil {
-			query = decoded
+		pieces := strings.Split(u.RawQuery, "&")
+		for i, piece := range pieces {
+			if decoded, err := url.PathUnescape(piece); err == nil {
+				pieces[i] = decoded
+			}
 		}
-		target += "?" + query
+		target += "?" + strings.Join(pieces, "&")
 	}
 	return job.LogoutPath.MatchString(target)
 }

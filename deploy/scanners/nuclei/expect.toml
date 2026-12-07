@@ -24,7 +24,12 @@
 #
 # katana crawls the target before nuclei runs at Attack alone, in the
 # image's Chromium. /api/js-only is a path the home page's bundle builds at
-# run time, so only a browser that runs the bundle asks for it. Its crawl may
+# run time, so only a browser that runs the bundle asks for it.
+# /account/settings/email is linked from /account/settings alone, which the
+# account page alone links to, after its forms. The key check fetches every
+# link katana found, but only the crawl follows the settings page's links, so
+# a crawl that stalls at the account page's forms, as katana 1.9.0's did
+# before the image patched it, never asks for the email page. Its crawl may
 # submit the account form at Attack, and the contact form in a job without a
 # session. A Safe job runs no crawl, so it asks for neither form's page, and
 # the check that no form was submitted at Safe covers both: the contact form's
@@ -75,6 +80,6 @@ rules = [
   "stripe-access-token",
   "reflected-xss",
 ]
-paths = ["/api/js-only"]
+paths = ["/api/js-only", "/account/settings/email"]
 rate_check = true
 rate_burst = 2
