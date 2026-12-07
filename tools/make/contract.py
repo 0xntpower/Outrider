@@ -242,13 +242,14 @@ def run_contract(root: Path, version: str, names: Sequence[str]) -> bool:
     # take little longer than the slowest, testssl.
     stop = threading.Event()
     with ThreadPoolExecutor(max_workers=max(1, len(names))) as pool:
-        runs = [pool.submit(_run_scanner, root, version, helper, stop, name) for name in names]
         try:
+            runs = [pool.submit(_run_scanner, root, version, helper, stop, name) for name in names]
             wait(runs)
         except KeyboardInterrupt:
-            # An interrupt reaches this thread alone. Each scanner stops at
-            # its next poll and takes its stack down, and leaving the pool
-            # waits for that.
+            # An interrupt reaches this thread alone, the docker commands of
+            # each scanner running in sessions of their own (runner.run).
+            # Each scanner stops at its next poll and takes its stack down,
+            # and leaving the pool waits for that.
             stop.set()
             raise
     return _verdicts(names, runs)
