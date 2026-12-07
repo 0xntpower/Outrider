@@ -7,7 +7,6 @@ with a stand-in tor on PATH that records its arguments.
 """
 
 import os
-import socket
 import subprocess
 from pathlib import Path
 
@@ -107,27 +106,90 @@ def test_entrypoint_refuses_an_address_that_is_not_ipv4(
     assert f"{name} must be an IPv4 address" in done.stderr
 
 
-def test_healthcheck_passes_while_the_socks_port_accepts_connections(tmp_path: Path) -> None:
-    # The gate's container has a network namespace of its own, so nothing
-    # else holds the port there.
-    env = {**ADDRESSES, "OUTRIDER_TOR_SOCKS_ADDRESS": "127.0.0.1"}
-    with socket.create_server(("127.0.0.1", 9050)):
-        done, argv = start(tmp_path / "open", env, "healthcheck")
-    assert done.returncode == 0, done.stderr
+# /proc/net/tcp as Linux writes it: a header, then one socket a line, with
+# the local and remote address as little-endian hex bytes and a port, and the
+# state, 0A for a listening socket.
+TABLE_HEADER = (
+    "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt"
+    "   uid  timeout inode"
+)
+
+
+def socket_row(number: int, local: str, remote: str, state: str) -> str:
+    return (
+        f"   {number}: {local} {remote} {state} 00000000:00000000 00:00000000 00000000"
+        " 65533        0 384915 1 0000000000000000 100 0 0 10 0"
+    )
+
+
+DNS_LISTENER = socket_row(0, "0B00007F:9E57", "00000000:0000", "0A")
+
+
+@pytest.mark.parametrize(
+    ("socks", "rows", "healthy"),
+    [
+        (SOCKS, [socket_row(0, "0200EA0A:235A", "00000000:0000", "0A")], True),
+        (SOCKS, [DNS_LISTENER, socket_row(1, "0200EA0A:235A", "00000000:0000", "0A")], True),
+        # The listener a live outrider-tor container on 10.239.4.2 showed.
+        ("10.239.4.2", [socket_row(0, "0204EF0A:235A", "00000000:0000", "0A"), DNS_LISTENER], True),
+        (SOCKS, [], False),
+        (SOCKS, [DNS_LISTENER], False),
+        (SOCKS, [socket_row(0, "0200EA0A:235A", "0300EA0A:C350", "01")], False),
+        (SOCKS, [socket_row(0, "00000000:235A", "00000000:0000", "0A")], False),
+        (SOCKS, [socket_row(0, "0AEA0002:235A", "00000000:0000", "0A")], False),
+        (SOCKS, [socket_row(0, "0200EA0A:235B", "00000000:0000", "0A")], False),
+    ],
+    ids=[
+        "listening",
+        "listening-after-another-socket",
+        "live-line",
+        "no-sockets",
+        "another-listener",
+        "connection-not-listener",
+        "any-address",
+        "bytes-not-reversed",
+        "another-port",
+    ],
+)
+def test_healthcheck_passes_only_while_tor_listens_on_the_socks_address(
+    tmp_path: Path, socks: str, rows: list[str], healthy: bool
+) -> None:
+    table = tmp_path / "tcp"
+    table.write_text("\n".join([TABLE_HEADER, *rows, ""]), encoding="utf-8")
+    env = {**ADDRESSES, "OUTRIDER_TOR_SOCKS_ADDRESS": socks}
+    done, argv = start(tmp_path, env, "healthcheck", str(table))
+    assert (done.returncode == 0) is healthy, done.stderr
     assert argv is None
 
-    done, argv = start(tmp_path / "closed", env, "healthcheck")
+
+def test_healthcheck_without_a_socket_table_fails(tmp_path: Path) -> None:
+    done, argv = start(tmp_path, ADDRESSES, "healthcheck", str(tmp_path / "missing"))
     assert done.returncode != 0
     assert argv is None
 
 
-def test_torrc_leaves_the_socks_port_and_policy_to_the_entrypoint() -> None:
-    # A SocksPort line here would open a second port, with flags the tests
-    # above never see, and a SocksPolicy line would widen the policy.
-    keywords = {
-        line.split()[0].lower()
+def test_torrc_holds_exactly_these_lines() -> None:
+    # The SOCKS port and policy come from the entrypoint alone: a SocksPort
+    # line here would open a second port with flags the tests above never
+    # see. Any other port, such as ControlPort 9051 or DNSPort 53, would be a
+    # way in that the design leaves out.
+    lines = [
+        line.strip()
         for line in TORRC.read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.lstrip().startswith("#")
-    }
-    assert keywords.isdisjoint({"socksport", "sockspolicy", "prefersocksnoauth"})
-    assert {"clientonly", "safesocks", "controlport", "controlsocket"} <= keywords
+    ]
+    assert lines == [
+        "ClientOnly 1",
+        "SafeSocks 1",
+        "DNSPort 0",
+        "TransPort 0",
+        "ControlPort 0",
+        "ControlSocket /run/tor-control/control.sock GroupWritable RelaxDirModeCheck",
+        "ControlSocketsGroupWritable 1",
+        "CookieAuthentication 1",
+        "CookieAuthFile /run/tor-control/control.authcookie",
+        "CookieAuthFileGroupReadable 1",
+        "DataDirectory /var/lib/tor",
+        "SafeLogging 1",
+        "Log notice stdout",
+    ]

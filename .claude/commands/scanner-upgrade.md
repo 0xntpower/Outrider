@@ -138,6 +138,17 @@ assume a version.
   publishes the file again whenever it extends a subkey's expiry, so the hash
   can move while tor does not, and a moved hash is a move like any other.
 
+  The Tor pin breaks every image build, all seven images and not only
+  `outrider-tor`'s, at each Tor release, since the repository keeps only its
+  newest `tor` and drops the pinned package, and at each republish of the key
+  file, since its SHA-256 changes. `make.py images` then fails at
+  `deploy/tor/Dockerfile`, locally, in the release pull request's CI and in
+  `release.yml`. A Tor release shows as apt's
+  `E: Version '<package>' for 'tor' was not found`, and a republished key as
+  the key's `ADD --checksum` failing with
+  `digest mismatch sha256:<new hash>: sha256:<keyring_sha256>`. Either one
+  means this command is due: run it.
+
 ## Step 3: stop when nothing is newer
 
 If no entry or tool has a newer release, and Tor's package and key hash are
@@ -424,11 +435,14 @@ Raise `VERSION`: the patch when users would see no change in behavior, the
 minor when they would. A Tor release that fixes a security issue is a patch
 release of its own: move Tor alone, and ship it without waiting for a scanner
 or other work, since a Tor client below the protocol versions the network
-requires stops working. Add its `## X.Y.Z` section to `CHANGELOG.md`, listing
-each scanner's and each tool's old and new version, katana's among them, and
-Tor's. If
-`compose.yaml` changed, the section says so first, with the step to fetch the
-new file. Then:
+requires stops working. Every Tor move is urgent at the build too: from the
+Tor release or key republish that prompted it until the move merges, every
+image build fails, with apt's `E: Version '<package>' for 'tor' was not found`
+or the key's `digest mismatch`, as Step 2 says, so the release pull request's
+CI and `release.yml` fail with it. Add its `## X.Y.Z` section to
+`CHANGELOG.md`, listing each scanner's and each tool's old and new version,
+katana's among them, and Tor's. If `compose.yaml` changed, the section says so
+first, with the step to fetch the new file. Then:
 
 ```bash
 python make.py release-check

@@ -6,8 +6,10 @@
 # their place. Arguments go to tor after the configuration, so
 # `--verify-config` checks the configuration Tor would run.
 #
-# `entrypoint.sh healthcheck` is the image's health probe: it exits 0 when the
-# SOCKS port accepts a connection.
+# `entrypoint.sh healthcheck` is the image's health probe: it exits 0 when Tor
+# listens on the SOCKS address and port. It reads the kernel's socket table
+# (/proc/net/tcp, or the file given after it) and opens no connection, which
+# Tor would log as denied, since its SOCKS policy admits only the Tor egress.
 #
 # The SocksPort flags are exact. The Tor egress authenticates with a user name
 # and password, which Tor takes only while the port has no PreferSOCKSNoAuth.
@@ -29,12 +31,19 @@ done
 
 if [[ ${1:-} == healthcheck ]]
 then
-  # The connection opening is the whole check. Tor then closes it, since its
-  # SOCKS policy admits only the Tor egress, not this container's own address.
-  if : >"/dev/tcp/${OUTRIDER_TOR_SOCKS_ADDRESS}/${socks_port}"
-  then
-    exit 0
-  fi
+  # The table writes a local address as its four bytes in amd64's
+  # little-endian order and the port, both in upper-case hex, and a listening
+  # socket's state as 0A.
+  [[ $OUTRIDER_TOR_SOCKS_ADDRESS =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]
+  printf -v listener '%02X%02X%02X%02X:%04X' \
+    "${BASH_REMATCH[4]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[1]}" "$socks_port"
+  while read -r _ local _ state _
+  do
+    if [[ $local == "$listener" && $state == 0A ]]
+    then
+      exit 0
+    fi
+  done <"${2:-/proc/net/tcp}"
   exit 1
 fi
 
