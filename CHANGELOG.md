@@ -5,7 +5,7 @@
 This release changes `compose.yaml`. Download `compose.yaml` from this release over the one beside your `.env`, then run `docker compose up -d`. Before that last command:
 
 - If `.env` sets `OUTRIDER_VERSION`, set it to `0.3.0` or `latest`. The new containers have no image at an earlier version.
-- Run `docker compose pull`, after the new `compose.yaml` is in place, so it fetches the new containers' images.
+- Run `docker compose pull` after the new `compose.yaml` is in place. `up` alone keeps using the `latest` images it already has.
 - Check that the address range `10.234.0.0/29` is free on the host. The new file pins a network to it, and if another Docker network holds part of it, `docker compose up` stops with Docker's "Pool overlaps" error, even on an install that never scans through Tor. The README's section on the Docker version and address range shows how to move it.
 - Scans through Tor need Docker Engine 26.0.0 or later, or 25.0.5 or 23.0.11 or later in those release lines. `docker version --format '{{.Server.Version}}'` prints yours.
 
@@ -14,10 +14,10 @@ The new file adds three containers (`outrider-feroxbuster`, `outrider-egress-tor
 New in 0.3.0:
 
 - Browser crawling at Attack: ZAP's Client Spider crawls from each start URL in Firefox. katana crawls in Chromium inside nuclei's job, then nuclei checks the pages and scripts it found for leaked keys and fuzzes the query parameters it found with its DAST templates.
-- feroxbuster in every scan, which requests the words of SecLists wordlists to find paths a site serves but does not link to: `common.txt` at Safe, with `raft-small-words.txt` added at Attack, two directory levels deep. It runs at 20 requests a second like ZAP and nuclei, so a direct scan now sends a site about 60 a second, up from 40.
+- feroxbuster in every scan, which requests the words of SecLists wordlists to find paths a site serves but does not link to: `common.txt` at Safe, and at Attack two directory levels deep, with `raft-small-words.txt` added in a direct scan. It runs at 20 requests a second like ZAP and nuclei, so a direct scan now sends a site about 60 a second, up from 40.
 - Scans through Tor, a route you pick for each scan: a Tor scan leaves only through Tor, carries no session and runs at 5 requests a second per scanner. A scan the site blocked or challenged carries a blocked warning on either route and never reads as clean, and a Tor scan's page lists the Tor exits it used.
 - A certificate check on both routes: a scan whose certificate on a host and port differs from the one an earlier scan recorded there is flagged **Certificate changed**.
-- An MCP server at `/mcp`, through which an agent gets what the dashboard gives you. An Attack scan an agent starts waits for your yes.
+- An MCP server at `/mcp`, through which an agent gets what the dashboard gives you, without sessions: no tool takes or returns one. `scan_start` at Attack answers with a question the agent is told to ask you, and the README's MCP section says what that does not stop.
 - ZAP 2.17.1, nuclei 3.11.1 with nuclei-templates v10.5.3, katana 1.9.0, testssl.sh 3.2.5, feroxbuster 2.14.0 with the SecLists 2026.2 wordlists, and Tor 0.4.9.18.
 
 Changed in scans with a session:
