@@ -267,8 +267,8 @@ const notCompleted: Record<Exclude<RunState, "completed">, string> = {
 
 /** What a scan that has ended may have missed, so its findings never read as
  *  the whole site when a scanner failed or timed out, when egress refused or
- *  could not reach a destination, or when the site blocked or challenged the
- *  scan: each run that did not complete and the block, from scan, and whether
+ *  could not reach a destination, or when the scan was blocked or could not
+ *  reach the site: each run that did not complete and the block, from scan, and whether
  *  coverage was cut short, from the scan's own view, read once since the scan
  *  has ended. Nothing when it missed nothing. Then, apart, whether the scan
  *  saw another certificate than the site's earlier scans, from the view too.
@@ -292,7 +292,7 @@ function ScanGaps(props: { scan: Scan }) {
       run.state === "completed" ? [] : [`${run.scanner} ${notCompleted[run.state]}`],
     ),
     ...(cutShort() ? ["Outrider refused or could not reach some destinations"] : []),
-    ...(props.scan.blocked_warning ? ["the site blocked or challenged it"] : []),
+    ...(props.scan.blocked_warning ? ["requests were blocked or could not reach the site"] : []),
   ]
   return (
     <>

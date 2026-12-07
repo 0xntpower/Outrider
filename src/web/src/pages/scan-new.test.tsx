@@ -307,6 +307,26 @@ test.each([
   },
 )
 
+// A screen reader reads a live region's change wherever focus is, and only a
+// region already in the page, so the line's region is there before it is.
+test("announces the line about linking routes when it appears", async () => {
+  openNewScan({
+    "GET /api/v1/sites/1/scans": json([
+      { ...started, id: 5, route: "direct", status: "completed" },
+    ]),
+  })
+  const user = userEvent.setup()
+  const group = await screen.findByRole("radiogroup", { name: "Route" })
+  const region = group.nextElementSibling
+  if (region === null) throw new Error("the route group has nothing after it")
+  expect(region).toHaveAttribute("aria-live", "polite")
+  expect(region).toBeEmptyDOMElement()
+  await user.click(screen.getByRole("radio", { name: "Through Tor" }))
+  expect(await screen.findByText(linkable.direct)).toBeInTheDocument()
+  expect(region).toHaveTextContent(linkable.direct)
+  expect(group.nextElementSibling).toBe(region)
+})
+
 // A failed background read keeps the scans the form already read.
 test("keeps saying the routes can be linked when a read of the scans fails", async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true })

@@ -56,8 +56,8 @@ export function ScanStatusBadge(props: { status: ScanStatus }) {
   return <Badge variant={scanStatuses[props.status].tone}>{scanStatuses[props.status].label}</Badge>
 }
 
-/** That the site blocked or challenged a scan, as a chip beside its status,
- *  which reads Completed for a scan the site blocked part of the way. Neutral,
+/** That a scan was blocked or could not reach the site, as a chip beside its
+ *  status, which reads Completed for a scan blocked part of the way. Neutral,
  *  as New is: amber is high severity's, and the findings under the scans list
  *  carry severities. */
 export function ScanBlockedBadge() {

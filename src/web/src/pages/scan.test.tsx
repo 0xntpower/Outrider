@@ -620,7 +620,9 @@ async function findAlert(title: string): Promise<HTMLElement> {
   return alert
 }
 
-const blockedTitle = "The site blocked or challenged this scan"
+// It names no culprit: a Tor scan no start URL answered, or one whose Tor
+// stopped, reads as blocked too, and neither is the site's doing.
+const blockedTitle = "This scan was blocked or could not reach the site"
 
 const certificateSentence =
   "The certificate this scan saw differs from the one the site's earlier scans saw. A renewal does this, and so can a Tor exit that intercepts the connection, so check when the site's certificate was issued."
@@ -665,31 +667,60 @@ test("shows the blocked warning with its reason", async () => {
   ).toBeInTheDocument()
   // As the coverage warning is: a warn alert with a title over what happened.
   expect(alert).toHaveClass("border-warning/40")
-  // Its status reads Completed, so a mark beside it says the site blocked it.
+  // Its status reads Completed, so a mark beside it says it was blocked.
   const header = screen.getByRole("heading", { level: 1, name: "Attack scan" }).parentElement
   if (header === null) throw new Error("the title has no parent")
   expect(within(header).getByText("Completed")).toBeInTheDocument()
   expect(within(header).getByText("Blocked")).toHaveAttribute("data-slot", "badge")
 })
 
-// The reason the server gives a Tor scan blocked at its start ends with no
-// full stop, so the two never run together into one sentence.
-test("keeps a blocked reason apart from the sentence after it", async () => {
-  const reason = "Blocked through Tor: the site challenged or refused Tor"
+// A scanner opens its share reason, and the page keeps its name as the
+// server wrote it, as every other line of the page does.
+test("keeps a scanner's name in the blocked reason as the server wrote it", async () => {
+  const reason = "zap met a challenge or a block in 74% of its 1200 answers."
+  openScan({
+    "GET /api/v1/scans/9": json({ ...completed, blocked_warning: true, blocked_reason: reason }),
+  })
+  const alert = await findAlert(blockedTitle)
+  expect(within(alert).getByText(reason)).not.toHaveClass("first-letter:uppercase")
+})
+
+const blockedAtStart = "Blocked through Tor: the site challenged or refused Tor"
+
+const failedBlocked = {
+  ...running,
+  route: "tor",
+  status: "failed",
+  error: blockedAtStart,
+  blocked_warning: true,
+  blocked_reason: blockedAtStart,
+  runs: running.runs.map((run) => ({ ...run, state: "cancelled" })),
+}
+
+// A Tor scan blocked at its start fails with the blocked reason as its
+// error, which Scan failed already gives.
+test("a scan that failed blocked at its start gives the reason once", async () => {
+  openScan({ "GET /api/v1/scans/9": json(failedBlocked) })
+  const alert = await findAlert(blockedTitle)
+  expect(within(alert).queryByText(blockedAtStart)).not.toBeInTheDocument()
+  expect(
+    within(alert).getByText("Findings may be missing, so this is not a clean result."),
+  ).toBeInTheDocument()
+  expect(within(await findAlert("Scan failed")).getByText(blockedAtStart)).toBeInTheDocument()
+  expect(screen.getAllByText(blockedAtStart)).toHaveLength(1)
+})
+
+test("a scan that failed for another reason still gives the blocked reason", async () => {
+  const reason = "Blocked through Tor at the start: https://example.com/."
   openScan({
     "GET /api/v1/scans/9": json({
-      ...running,
-      route: "tor",
-      status: "failed",
-      error: reason,
-      blocked_warning: true,
+      ...failedBlocked,
+      error: "Outrider restarted mid-scan",
       blocked_reason: reason,
-      runs: running.runs.map((run) => ({ ...run, state: "cancelled" })),
     }),
   })
   const alert = await findAlert(blockedTitle)
   expect(within(alert).getByText(reason)).toBeInTheDocument()
-  expect(alert).not.toHaveTextContent(/Tor Findings/)
 })
 
 test("a scan the site did not block has no blocked warning", async () => {

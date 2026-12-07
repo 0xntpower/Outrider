@@ -66,7 +66,7 @@ import { Time } from "~/components/ui/time"
 type CancelMutation = UseMutationResult<undefined, Error, number>
 
 /** One scan: its progress per scanner, cancelling it while it runs, whether
- *  the site blocked it or served another certificate, the destinations
+ *  it was blocked or saw another certificate, the destinations
  *  egress refused, its findings, a Tor scan's exits, and its export. The scan
  *  is polled every 2 s until it ends. */
 export function ScanPage() {
@@ -187,7 +187,7 @@ function ScanBody(props: { scan: ScanView }) {
       </Show>
       <ScanOutcome scan={props.scan} />
       <Show when={props.scan.blocked_warning}>
-        <Blocked reason={props.scan.blocked_reason} />
+        <Blocked reason={props.scan.blocked_reason} error={props.scan.error} />
       </Show>
       <Show when={props.scan.certificate_changed}>
         <CertificateChanged />
@@ -208,18 +208,23 @@ function ScanBody(props: { scan: ScanView }) {
   )
 }
 
-/** That the site blocked or challenged the scan, on a scan of any status, so
- *  its findings never read as the whole site: the server's reason, then what
- *  that means. A warn alert with a title over what happened, as the coverage
- *  warning is, and with the scan's other verdicts at the top of the page. The
- *  reason is its own paragraph, since the server's sentence for a Tor scan
- *  blocked at its start ends without a full stop. */
-function Blocked(props: { reason: string }) {
+/** That the scan was blocked or could not reach the site, on a scan of any
+ *  status, so its findings never read as the whole site: the server's reason,
+ *  then what that means. The title names no culprit, since a Tor scan that no
+ *  start URL answered, or whose Tor stopped, reads as blocked too. A warn
+ *  alert with a title over what happened, as the coverage warning is, and with
+ *  the scan's other verdicts at the top of the page. The reason is its own
+ *  paragraph, as the server wrote it: a scanner's share reason opens with the
+ *  scanner's name in lower case. A scan that failed blocked at its start has
+ *  the reason as its error, which Scan failed gives, so it shows once. */
+function Blocked(props: { reason: string; error: string | undefined }) {
   return (
     <Alert variant="warn">
-      <AlertTitle>The site blocked or challenged this scan</AlertTitle>
+      <AlertTitle>This scan was blocked or could not reach the site</AlertTitle>
       <AlertDescription>
-        <p class="first-letter:uppercase">{props.reason}</p>
+        <Show when={props.reason !== props.error}>
+          <p>{props.reason}</p>
+        </Show>
         <p>Findings may be missing, so this is not a clean result.</p>
       </AlertDescription>
     </Alert>

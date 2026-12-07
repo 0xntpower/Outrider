@@ -466,12 +466,12 @@ test("names a blocked latest scan among what it may have missed", async () => {
   )
   if (notice === null) throw new Error("the notice is not an alert")
   expect(notice).toHaveTextContent(
-    "In this scan, the site blocked or challenged it. Open the scan to see why.",
+    "In this scan, requests were blocked or could not reach the site. Open the scan to see why.",
   )
   // Its empty list does not read as a clean site either.
   expect(
     await within(section).findByText(
-      "No findings, but the site blocked or challenged this scan, so this is not a clean result.",
+      "No findings, but this scan was blocked or could not reach the site, so this is not a clean result.",
     ),
   ).toBeInTheDocument()
   expect(within(section).queryByText("No findings in this scan.")).not.toBeInTheDocument()
@@ -488,7 +488,7 @@ test("names a blocked latest scan with the runs that did not complete", async ()
     "[role=alert]",
   )
   expect(notice).toHaveTextContent(
-    "In this scan, zap timed out and the site blocked or challenged it. Open the scan to see why.",
+    "In this scan, zap timed out and requests were blocked or could not reach the site. Open the scan to see why.",
   )
 })
 

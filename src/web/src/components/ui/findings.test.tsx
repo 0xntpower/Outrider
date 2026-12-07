@@ -582,20 +582,36 @@ test.each<[string, Scan]>([
   )
   expect(
     await screen.findByText(
-      "No findings, but the site blocked or challenged this scan, so this is not a clean result.",
+      "No findings, but this scan was blocked or could not reach the site, so this is not a clean result.",
     ),
   ).toBeInTheDocument()
   expect(screen.queryByText(/^No findings (in this scan|yet)/)).not.toBeInTheDocument()
 })
 
-// A finding a blocked scan did not see may only have been behind the block.
-test("Fixed since says a blocked scan's missing findings may not be fixed", async () => {
+// A finding a blocked scan did not see may only have been behind the block,
+// so the section claims no fixes.
+test("a blocked scan heads what it no longer finds Not found this time, with the caveat", async () => {
   renderFindings({}, { ...completed, blocked_warning: true, blocked_reason: blockedReason })
-  const fixed = await screen.findByRole("region", { name: "Fixed since the earlier scan" })
+  const section = await screen.findByRole("region", { name: "Not found this time" })
+  const caveat = within(section).getByText(
+    "This scan was blocked or could not reach the site, so these may still be there.",
+  )
+  // Not a muted aside under the heading.
+  expect(caveat).not.toHaveClass("text-muted-foreground")
+  expect(caveat).toHaveClass("text-foreground")
+  expect(within(section).getByText("Cookie without HttpOnly")).toBeInTheDocument()
+  expect(screen.queryByRole("region", { name: /Fixed/ })).not.toBeInTheDocument()
+  expect(screen.queryByText(/[Ff]ixed/)).not.toBeInTheDocument()
+})
+
+test("a blocked scan that misses nothing the earlier scan found says so without a fix", async () => {
+  renderFindings(
+    { [findingsPath]: json({ ...view, fixed: [] }) },
+    { ...completed, blocked_warning: true, blocked_reason: blockedReason },
+  )
+  const section = await screen.findByRole("region", { name: "Not found this time" })
   expect(
-    within(fixed).getByText(
-      "The site blocked or challenged this scan, so a finding it no longer shows may not be fixed.",
-    ),
+    within(section).getByText("Everything the earlier scan found, this one found too."),
   ).toBeInTheDocument()
 })
 
@@ -603,6 +619,23 @@ test("Fixed since says nothing of blocks for a scan the site did not block", asy
   renderFindings({})
   const fixed = await screen.findByRole("region", { name: "Fixed since the earlier scan" })
   expect(within(fixed).queryByText(/blocked/)).not.toBeInTheDocument()
+})
+
+// "No new findings" alone reads as a clean result.
+test("the New filter of a blocked scan with none new never reads clean", async () => {
+  renderFindings(
+    { [findingsPath]: json({ ...view, findings: [exposedGit, breach] }) },
+    { ...completed, blocked_warning: true, blocked_reason: blockedReason },
+  )
+  const user = userEvent.setup()
+  await findingButton("BREACH")
+  await user.click(screen.getByRole("radio", { name: "New 0" }))
+  expect(
+    await screen.findByText(
+      "No new findings since the earlier scan, but this scan was blocked or could not reach the site, so this is not a clean result.",
+    ),
+  ).toBeInTheDocument()
+  expect(screen.queryByText("No new findings since the earlier scan.")).not.toBeInTheDocument()
 })
 
 test("a scan whose every finding is dismissed says where they are", async () => {

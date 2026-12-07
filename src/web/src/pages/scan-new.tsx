@@ -241,35 +241,43 @@ function ScanForm(props: { site: Site }) {
             <span id={routeId} class="font-medium text-secondary-foreground">
               Route
             </span>
-            <RadioGroup
-              aria-labelledby={routeId}
-              aria-describedby={linkable() ? linkId : undefined}
-              value={route()}
-              onValueChange={(value) => {
-                setRoute(value === "tor" ? "tor" : "direct")
-                // A refusal is about the start on the route it was sent with,
-                // and Tor's says to scan directly. A start in flight keeps its
-                // busy button.
-                if (start.isError) start.reset()
-              }}
-              class="md:grid-cols-2"
-            >
-              <Choice
-                value="direct"
-                title={routeNames.direct}
-                description="From this server's own address."
-              />
-              <Choice
-                value="tor"
-                title={routeNames.tor}
-                description="From Tor exits, so the site never sees this server's address. The site sees a Tor exit and can tell a scanner from a person."
-              />
-            </RadioGroup>
-            <Show when={linkable()}>
-              <p id={linkId} class="text-muted-foreground">
-                {`${route() === "tor" ? "This site has direct scans." : "This site has scans through Tor."} A site that sees both can link them to this one by their pattern.`}
-              </p>
-            </Show>
+            {/* The line about linking routes sits in a live region that is
+                always there, since a screen reader reads a change only in a
+                region already in the page. The line's margin spaces it, not
+                the column's gap, so the empty region adds no space. */}
+            <div>
+              <RadioGroup
+                aria-labelledby={routeId}
+                aria-describedby={linkable() ? linkId : undefined}
+                value={route()}
+                onValueChange={(value) => {
+                  setRoute(value === "tor" ? "tor" : "direct")
+                  // A refusal is about the start on the route it was sent with,
+                  // and Tor's says to scan directly. A start in flight keeps its
+                  // busy button.
+                  if (start.isError) start.reset()
+                }}
+                class="md:grid-cols-2"
+              >
+                <Choice
+                  value="direct"
+                  title={routeNames.direct}
+                  description="From this server's own address."
+                />
+                <Choice
+                  value="tor"
+                  title={routeNames.tor}
+                  description="From Tor exits, so the site never sees this server's address. The site sees a Tor exit and can tell a scanner from a person."
+                />
+              </RadioGroup>
+              <div aria-live="polite">
+                <Show when={linkable()}>
+                  <p id={linkId} class="mt-2 text-muted-foreground">
+                    {`${route() === "tor" ? "This site has direct scans." : "This site has scans through Tor."} A site that sees both can link them to this one by their pattern.`}
+                  </p>
+                </Show>
+              </div>
+            </div>
             {/* The scans decide only the line above, so a failed read is a
                 quiet line with its retry, not an alert over the form. */}
             <Show when={scans.isLoadingError}>
