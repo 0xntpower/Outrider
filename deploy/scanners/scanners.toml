@@ -79,7 +79,7 @@
 # checksums file the release publishes. katana, which crawls the site in the
 # image's Chromium before nuclei runs in an Attack scan, is built from its
 # release's source with katana.patch beside nuclei's Dockerfile, which bounds
-# three waits that 1.9.0 leaves without a deadline: one of them stalled a crawl
+# four waits that 1.9.0 leaves without a deadline, each of which held a crawl
 # until its crawl duration ended. source_sha256 is the SHA-256 of GitHub's
 # source archive of source_tag.
 [[scanner]]

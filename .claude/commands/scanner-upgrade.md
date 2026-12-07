@@ -291,12 +291,15 @@ For each scanner that moves:
    two more checks. Its header names each change and why:
 
    - **Does the release carry the fix?** Read the patched functions in the
-     new release's source. When upstream bounds each call the patch bounds,
-     with a deadline of its own or the same one, delete the patch, its `COPY`
-     and its `git apply` from the Dockerfile, and the patch's mention in
-     `scanners.toml`'s comments. The contract test below must then still pass
-     five times in a row at Attack, since the stall it fixed showed in about
-     one run of three.
+     new release's source. When upstream bounds a call the patch bounds,
+     with a deadline of its own or the same one, drop that hunk's deadline,
+     but keep its `browser.OutriderDeadline` report where upstream's
+     deadline fires: the katana step's `Short` reads those reports from the
+     job's work directory, and a crawl that gives up on a page without one
+     reads as whole. Delete the patch, its `COPY` and its `git apply` only
+     once upstream reports each of them in a way the adapter reads. The
+     contract test below must then still pass five times in a row at Attack,
+     since the stall the patch fixed showed in about one run of three.
    - **Otherwise, re-apply it.** Unpack the new archive, run
      `git apply --check <tool>.patch` in it, and when a hunk no longer applies,
      make the same change by hand in the new source and write the patch again

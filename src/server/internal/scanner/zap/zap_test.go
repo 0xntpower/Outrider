@@ -605,6 +605,7 @@ func TestShortReadsWhatZAPReports(t *testing.T) {
 	host := func(seconds string) string {
 		return "2026-12-07 10:20:00,000 [ZAP-ActiveScanner-0] INFO  HostProcess - completed host https://site.example in " + seconds + "s with 3 alert(s) raised.\n"
 	}
+	ruleStopped := "2026-12-07 10:20:00,000 [ZAP-Scanner-0] INFO  HostProcess - stopped host/plugin https://site.example | SqlInjectionScanRule in 6.001s with 29 message(s) sent and 0 alert(s) raised.\n"
 	plugin := "2026-12-07 10:10:00,000 [ZAP-ActiveScanner-0] INFO  HostProcess - completed host/plugin https://site.example | SQL Injection in 1600.5s with 12 message(s) sent and 0 alert(s) raised.\n"
 	cases := []struct {
 		name        string
@@ -625,6 +626,10 @@ func TestShortReadsWhatZAPReports(t *testing.T) {
 		{"attack, a host at its limit", job.Attack, ptr("0"), []string{started + host("1500.004") + ended}, "its active scan reached its 25-minute limit before it ended"},
 		{"attack, a comma for the decimal point", job.Attack, ptr("0"), []string{started + host("1503,1") + ended}, "its active scan reached its 25-minute limit"},
 		{"attack, stopped", job.Attack, ptr("0"), []string{started + stopped + host("1200") + ended}, "its active scan was stopped before it ended"},
+		// The line the recorded cut run logged for the rule it was running at
+		// its limit, with the host's time under the limit, as it would read
+		// if ZAP changed the host line's shape.
+		{"attack, a rule stopped", job.Attack, ptr("0"), []string{started + ruleStopped + host("1200") + ended}, "its active scan stopped a rule before the rule ended"},
 		{"attack, never ended", job.Attack, ptr("0"), []string{started}, "its active scan did not run to its end"},
 		{"attack, no log", job.Attack, ptr("0"), nil, "its active scan did not run to its end"},
 		{"attack, the stop in a rolled log", job.Attack, ptr("0"), []string{ended, started + stopped}, "its active scan was stopped before it ended"},

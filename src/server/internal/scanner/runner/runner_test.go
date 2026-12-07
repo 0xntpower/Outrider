@@ -815,20 +815,29 @@ func TestRunnerStopsAStepAtItsShareAndGoesOn(t *testing.T) {
 // or ran out of its share is never asked, since its state says so already.
 func TestRunnerTimesOutAJobWhoseStepEndedShort(t *testing.T) {
 	cases := []struct {
-		name  string
-		first string
-		state job.State
-		errs  []string
-		asked bool
+		name    string
+		first   string
+		state   job.State
+		errs    []string
+		asked   bool
+		partial bool
 	}{
 		{
-			name:  "finished",
-			first: "ok",
-			state: job.TimedOut,
-			errs:  []string{"first (checking) ended short: the active scan reached its limit"},
-			asked: true,
+			name:    "finished",
+			first:   "ok",
+			state:   job.TimedOut,
+			errs:    []string{"first (checking) ended short: the active scan reached its limit"},
+			asked:   true,
+			partial: true,
 		},
 		{name: "failed", first: "fail", state: job.Failed, errs: []string{"first (checking) exited with code 1"}},
+		{
+			name:    "ran out of its share",
+			first:   "wait",
+			state:   job.TimedOut,
+			errs:    []string{"first (checking) ran out of its share of the job's time"},
+			partial: true,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -838,7 +847,9 @@ func TestRunnerTimesOutAJobWhoseStepEndedShort(t *testing.T) {
 				{name: "second", mode: "ok", share: 1},
 			}}
 			h.start(a)
-			h.submit(time.Minute)
+			// 10 s gives the wait step 5 s before the runner stops it at its
+			// share, and the others far more than they take.
+			h.submit(10 * time.Second)
 
 			s := h.finished()
 			for _, e := range tc.errs {
@@ -855,7 +866,7 @@ func TestRunnerTimesOutAJobWhoseStepEndedShort(t *testing.T) {
 				t.Fatalf("work/ held %q when Short was called, want what the step's tool left there", a.shortAsked[0].files)
 			}
 			want := toolFindings()
-			if tc.asked {
+			if tc.partial {
 				want = partial(want)
 			}
 			if got := h.findings(); !reflect.DeepEqual(got, want) {
