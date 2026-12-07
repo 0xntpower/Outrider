@@ -28,6 +28,7 @@ const (
 	reasonFindings      = "Outrider could not read the scanner's findings"
 	reasonScope         = "Outrider could not publish the scan's scope to egress"
 	reasonOtherScope    = "Outrider could not clear the scope of the other route's egress"
+	reasonTorNotReady   = "Tor was not ready when the scan was to start"
 	reasonNoneCompleted = "no scanner completed its run"
 )
 
@@ -38,6 +39,10 @@ var (
 	errVanished = errors.New("the scan was deleted while it ran")
 	// errStopping means the worker's context ended while the scan ran.
 	errStopping = errors.New("the worker is stopping")
+	// errTorNotReady is the cause of a Tor scan that failed because Tor had
+	// not finished bootstrapping, or could not be asked, when it was to
+	// start.
+	errTorNotReady = errors.New("tor was not ready")
 )
 
 // failure ends the scan at once, failed with reason, the owner's account of
@@ -70,9 +75,13 @@ type running struct {
 	// cancelled is set once the owner asked to stop the scan.
 	cancelled bool
 	// isolation is a Tor scan's isolation nonce, the one its scope carries,
-	// and empty for a direct scan. It lives here and in the scope alone:
-	// never logged, stored or shown.
+	// and empty for a direct scan and for a Tor scan that Tor was not ready
+	// for. It lives here and in the scope alone: never logged, stored or
+	// shown.
 	isolation string
+	// exitErr is the text of the last failed read or store of a Tor scan's
+	// exits, empty once one works.
+	exitErr string
 }
 
 // task is one scanner's job in the running scan, as the worker follows it.
@@ -218,13 +227,19 @@ func (s *Service) run(ctx context.Context, sc Scan, headers job.Headers) bool {
 // begin clears every other route's scope, then publishes the scan's on its
 // route's lane, then hands each scanner its job, which names that lane's
 // proxy. So the egress of the other route holds no scope and refuses
-// everything the scan sends it. A Tor scope carries a fresh isolation nonce,
-// which r keeps for the scan. A run whose job cannot be handed over fails at
-// once, and the scan goes on with the others.
+// everything the scan sends it. A Tor scan first asks Tor again whether it
+// has finished bootstrapping, since Tor can stop after Start asked, and
+// fails before it clears, publishes or writes anything when it has not. A
+// Tor scope carries a fresh isolation nonce, which r keeps for the scan. A
+// run whose job cannot be handed over fails at once, and the scan goes on
+// with the others.
 func (s *Service) begin(ctx context.Context, r *running, headers job.Headers) error {
 	lane := s.lanes[r.scan.Route]
 	scope := scopeOf(r.scan)
 	if r.scan.Route == RouteTor {
+		if !s.torReady(ctx, "scan_id", r.scan.ID) {
+			return &failure{reason: reasonTorNotReady, err: errTorNotReady}
+		}
 		r.isolation = newIsolation()
 		scope.Isolation = r.isolation
 	}
@@ -350,18 +365,29 @@ func (s *Service) submit(ctx context.Context, sc Scan, name, proxy string, heade
 	}
 }
 
-// supervise follows the scan's jobs every Poll until each run has ended. When
-// the owner cancels the scan, each open job gets its cancel file, and the
-// worker waits for the scanners to hand back what they found. It returns
-// errStopping once ctx ends, errVanished when the scan was deleted, and a
-// *failure that ends the scan at once.
+// supervise follows the scan's jobs every Poll until each run has ended, and
+// a Tor scan's exits every ExitSample. When the owner cancels the scan, each
+// open job gets its cancel file, and the worker waits for the scanners to
+// hand back what they found. It returns errStopping once ctx ends,
+// errVanished when the scan was deleted, and a *failure that ends the scan
+// at once.
 func (s *Service) supervise(ctx context.Context, r *running) error {
 	tick := time.NewTicker(s.cfg.Poll)
 	defer tick.Stop()
+	// A nil channel never delivers, so a direct scan never samples.
+	var sample <-chan time.Time
+	if r.scan.Route == RouteTor {
+		exits := time.NewTicker(s.cfg.ExitSample)
+		defer exits.Stop()
+		sample = exits.C
+	}
 	for slices.ContainsFunc(r.tasks, (*task).open) {
 		select {
 		case <-ctx.Done():
 			return errStopping
+		case <-sample:
+			s.sampleExits(ctx, r)
+			continue
 		case <-s.wake:
 		case <-tick.C:
 		}
@@ -383,6 +409,24 @@ func (s *Service) supervise(ctx context.Context, r *running) error {
 		}
 	}
 	return nil
+}
+
+// sampleExits reads the exits of the running Tor scan's circuits, by its
+// nonce, and stores them. A failure is logged at warn once for each change of
+// error, since the worker samples every ExitSample, and never stops the scan.
+func (s *Service) sampleExits(ctx context.Context, r *running) {
+	exits, err := s.tor.Exits(ctx, r.isolation)
+	if err == nil {
+		err = s.store.SaveExits(ctx, r.scan.ID, exits)
+	}
+	if err == nil {
+		r.exitErr = ""
+		return
+	}
+	if msg := err.Error(); msg != r.exitErr {
+		r.exitErr = msg
+		slog.WarnContext(ctx, "cannot record the exits of the scan's circuits", "scan_id", r.scan.ID, "error", err)
+	}
 }
 
 // cancelJob writes the cancel file of a job the owner's cancel has not yet
@@ -546,9 +590,10 @@ func (s *Service) record(ctx context.Context, id int64, t *task) error {
 // ended. In order: the refusals the scan's egress logged are saved while its
 // scope still names the scan (R11), every lane's scope is cleared, so both
 // egresses refuse everything, every job directory is cleared, which also
-// stops a job still open, and the scan's end is recorded. A scan that
-// vanished (R36) gets the cleanup and no record. When ctx has ended, the
-// cleanup is all, and the store keeps the scan running for Recover.
+// stops a job still open, a Tor scan ends its use of Tor (endTor), and the
+// scan's end is recorded. A scan that vanished (R36) gets the cleanup and no
+// record. When ctx has ended, the cleanup is all, and the store keeps the
+// scan running for Recover.
 func (s *Service) end(ctx context.Context, r *running, cause error) {
 	id := r.scan.ID
 	vanished, stopping := errors.Is(cause, errVanished), errors.Is(cause, errStopping)
@@ -563,6 +608,9 @@ func (s *Service) end(ctx context.Context, r *running, cause error) {
 			slog.ErrorContext(ctx, "cannot clear the job directory", "scan_id", id, "scanner", d.name, "error", err)
 		}
 	}
+	if r.scan.Route == RouteTor {
+		s.endTor(ctx, r, vanished)
+	}
 	switch {
 	case stopping:
 		slog.WarnContext(ctx, "the worker stopped mid-scan, Recover fails the scan at the next start", "scan_id", id)
@@ -570,6 +618,23 @@ func (s *Service) end(ctx context.Context, r *running, cause error) {
 		slog.WarnContext(ctx, "the scan was deleted while it ran", "scan_id", id)
 	default:
 		s.finish(ctx, r, cause)
+	}
+}
+
+// endTor ends a Tor scan's use of Tor once its scope is cleared: it reads the
+// exits of the scan's circuits once more, unless the scan vanished or Tor was
+// not ready for it, so it has no nonce, then asks Tor for new circuits, which
+// also clears Tor's DNS cache, so the next scan meets nothing of this one's.
+// Both run under a context the worker's stop does not end, so a scan
+// abandoned at the stop gets them too, each bounded by the Tor client's own
+// timeout.
+func (s *Service) endTor(ctx context.Context, r *running, vanished bool) {
+	ctx = context.WithoutCancel(ctx)
+	if r.isolation != "" && !vanished {
+		s.sampleExits(ctx, r)
+	}
+	if err := s.tor.NewIdentity(ctx); err != nil {
+		slog.WarnContext(ctx, "cannot ask Tor for new circuits", "scan_id", r.scan.ID, "error", err)
 	}
 }
 

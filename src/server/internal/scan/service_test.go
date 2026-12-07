@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net/http"
 	"reflect"
 	"regexp"
 	"slices"
@@ -22,6 +23,7 @@ import (
 	"outrider/internal/egress"
 	"outrider/internal/finding"
 	"outrider/internal/platform/safego"
+	"outrider/internal/platform/torcontrol"
 	"outrider/internal/scan"
 	"outrider/internal/scanner/job"
 	"outrider/internal/scanner/nuclei"
@@ -37,6 +39,7 @@ const (
 	grace       = 4 * time.Minute
 	proxy       = "http://outrider-egress:3128"
 	torProxy    = "http://outrider-egress-tor:3128"
+	exitSample  = 15 * time.Second
 	toolVersion = "fake 1.0"
 	// runnerSilence is the most a well-behaved runner goes without writing a
 	// status, as Config's godoc derives it: a heartbeat (5 s) and SIGTERM's
@@ -49,7 +52,7 @@ const (
 // the order the service queues their runs.
 var names = []string{nuclei.Name, testssl.Name, zap.Name}
 
-var testConfig = scan.Config{Poll: poll, Stall: stall, Grace: grace}
+var testConfig = scan.Config{Poll: poll, Stall: stall, Grace: grace, ExitSample: exitSample}
 
 // These tests run the worker inside a synctest bubble, so its Poll, Stall and
 // Grace pass on the fake clock. The database is a real SQLite file: its calls
@@ -313,6 +316,97 @@ func (f *fakeScope) live() bool {
 	return f.isLive
 }
 
+// fakeTor is Tor's control socket in memory. Its events are "tor ready",
+// "tor exits" and "tor newnym". A call under a context that has ended fails,
+// as the real client's dial does, and its event is "tor cancelled" and the
+// call's name instead.
+type fakeTor struct {
+	rec *recorder
+
+	mu       sync.Mutex
+	ready    bool
+	readyErr error
+	// exits, or exitsErr when set, is what Exits answers.
+	exits    []torcontrol.Exit
+	exitsErr error
+	// isolations are the nonces Exits was asked for, in order.
+	isolations []string
+	calls      int
+}
+
+func (f *fakeTor) Ready(ctx context.Context) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if err := ctx.Err(); err != nil {
+		f.rec.add("tor cancelled ready")
+		return false, err
+	}
+	f.rec.add("tor ready")
+	return f.ready, f.readyErr
+}
+
+func (f *fakeTor) NewIdentity(ctx context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if err := ctx.Err(); err != nil {
+		f.rec.add("tor cancelled newnym")
+		return err
+	}
+	f.rec.add("tor newnym")
+	return nil
+}
+
+func (f *fakeTor) Exits(ctx context.Context, isolation string) ([]torcontrol.Exit, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.isolations = append(f.isolations, isolation)
+	if err := ctx.Err(); err != nil {
+		f.rec.add("tor cancelled exits")
+		return nil, err
+	}
+	f.rec.add("tor exits")
+	if f.exitsErr != nil {
+		return nil, f.exitsErr
+	}
+	return slices.Clone(f.exits), nil
+}
+
+// setReady makes Ready answer ready and err.
+func (f *fakeTor) setReady(ready bool, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ready, f.readyErr = ready, err
+}
+
+// setExits makes Exits answer exits, or err when it is not nil.
+func (f *fakeTor) setExits(exits []torcontrol.Exit, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.exits, f.exitsErr = exits, err
+}
+
+// asked returns the nonces Exits was asked for, in order.
+func (f *fakeTor) asked() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.isolations)
+}
+
+// callCount returns how many calls the service made.
+func (f *fakeTor) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+// idleTor is a ready fake Tor for a service no worker runs.
+func idleTor() *fakeTor {
+	return &fakeTor{rec: &recorder{}, ready: true}
+}
+
 // fixture is a service over a fresh database, with a fake scanner of each
 // bundled name and a fake scope on each lane: scope on the direct lane, whose
 // jobs name proxy, and torScope on the Tor lane, whose jobs name torProxy.
@@ -325,6 +419,7 @@ type fixture struct {
 	scanners map[string]*fakeScanner
 	scope    *fakeScope
 	torScope *fakeScope
+	tor      *fakeTor
 	rec      *recorder
 	svc      *scan.Service
 }
@@ -339,6 +434,7 @@ func newFixture(t *testing.T) *fixture {
 		scanners: make(map[string]*fakeScanner, len(names)),
 		scope:    newFakeScope("direct", rec),
 		torScope: newFakeScope("tor", rec),
+		tor:      &fakeTor{rec: rec, ready: true},
 		rec:      rec,
 	}
 	dirs := make(map[string]scan.Scanner, len(names))
@@ -361,7 +457,7 @@ func (f *fixture) lanes() map[scan.Route]scan.Lane {
 // newService is a service on the fixture's stores and lanes with dirs.
 func (f *fixture) newService(dirs map[string]scan.Scanner) *scan.Service {
 	f.t.Helper()
-	svc, err := scan.NewService(f.store, f.sites, f.findings, dirs, f.lanes(), testConfig)
+	svc, err := scan.NewService(f.store, f.sites, f.findings, dirs, f.lanes(), f.tor, testConfig)
 	if err != nil {
 		f.t.Fatalf("NewService: %v", err)
 	}
@@ -827,7 +923,7 @@ func TestTestRateReplacesEveryJobsRequestsPerSecond(t *testing.T) {
 		for n, s := range f.scanners {
 			dirs[n] = s
 		}
-		svc, err := scan.NewService(f.store, f.sites, f.findings, dirs, f.lanes(), cfg)
+		svc, err := scan.NewService(f.store, f.sites, f.findings, dirs, f.lanes(), f.tor, cfg)
 		if err != nil {
 			t.Fatalf("NewService: %v", err)
 		}
@@ -1427,7 +1523,7 @@ func TestNewServiceRefusesNonPositiveDurations(t *testing.T) {
 		{"negative test rate", scan.Config{Poll: poll, Stall: stall, Grace: grace, TestRequestsPerSecond: -1}, []string{"TestRequestsPerSecond"}},
 	}
 	for _, c := range cases {
-		svc, err := scan.NewService(nil, nil, nil, nil, someLanes(), c.cfg)
+		svc, err := scan.NewService(nil, nil, nil, nil, someLanes(), idleTor(), c.cfg)
 		if err == nil || svc != nil {
 			t.Errorf("%s: NewService = %v, %v, want an error and no service", c.name, svc, err)
 			continue
@@ -1438,7 +1534,7 @@ func TestNewServiceRefusesNonPositiveDurations(t *testing.T) {
 			}
 		}
 	}
-	if _, err := scan.NewService(nil, nil, nil, nil, someLanes(), testConfig); err != nil {
+	if _, err := scan.NewService(nil, nil, nil, nil, someLanes(), idleTor(), testConfig); err != nil {
 		t.Fatalf("NewService of a valid config: %v", err)
 	}
 }
@@ -1666,7 +1762,7 @@ func TestNewServiceRefusesALaneMissingOrIncomplete(t *testing.T) {
 	for _, c := range cases {
 		lanes := someLanes()
 		c.edit(lanes)
-		svc, err := scan.NewService(nil, nil, nil, nil, lanes, testConfig)
+		svc, err := scan.NewService(nil, nil, nil, nil, lanes, idleTor(), testConfig)
 		if err == nil || svc != nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: NewService = %v, %v, want an error naming %s", c.name, svc, err, c.want)
 		}
@@ -1946,6 +2042,260 @@ func TestRunningScanKeepsItsIsolation(t *testing.T) {
 		}
 		if tor := route == scan.RouteTor; isolationText.MatchString(isolation) != tor {
 			t.Errorf("the %v scan keeps %q, want a nonce only through Tor", route, isolation)
+		}
+	}
+}
+
+// msgTorNotReady is the refusal of a Tor scan while Tor has not finished
+// bootstrapping, or cannot be asked.
+const msgTorNotReady = "Tor is not ready, so a scan through it cannot start. Tor connects to the Tor network when " +
+	"Outrider starts, which takes a few minutes. Try again then, or scan directly."
+
+// Four exits, as torcontrol reads them.
+var (
+	exitAlpha   = torcontrol.Exit{Fingerprint: "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678", Nickname: "ExitAlpha", Address: "198.51.100.23"}
+	exitBravo   = torcontrol.Exit{Fingerprint: "3C4D5E6F708192A3B4C5D6E7F8091A2B3C4D5E6F", Nickname: "ExitBravo", Address: "203.0.113.41"}
+	exitCharlie = torcontrol.Exit{Fingerprint: "9A8B7C6D5E4F30211203F4E5D6C7B8A9F0E1D2C3", Nickname: "ExitCharlie", Address: "192.0.2.77"}
+	exitDelta   = torcontrol.Exit{Fingerprint: "0F1E2D3C4B5A69788796A5B4C3D2E1F00F1E2D3C", Nickname: "ExitDelta", Address: "198.51.100.99"}
+)
+
+// T12, in the gate: a Tor scan is refused while Tor has not bootstrapped, or
+// its control socket cannot answer, and nothing is queued. A direct scan does
+// not wait for Tor.
+func TestStartRefusesTorWhenTorIsNotReady(t *testing.T) {
+	f := newFixture(t)
+	a := f.api()
+	shop := f.site("Shop", "https://shop.example/")
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"still bootstrapping", nil},
+		{"the control socket fails", errors.New("dial tor's control socket: no such file or directory")},
+	}
+	for _, c := range cases {
+		f.tor.setReady(false, c.err)
+		_, err := f.svc.Start(t.Context(), shop.ID, job.Safe, scan.RouteTor, false, nil)
+		if !errors.Is(err, scan.ErrInvalid) || err.Error() != msgTorNotReady {
+			t.Errorf("%s: Start = %v, want ErrInvalid with %q", c.name, err, msgTorNotReady)
+		}
+		wantError(t, a.do(http.MethodPost, sitePath(shop.ID), `{"level":"safe","route":"tor"}`), http.StatusBadRequest,
+			msgTorNotReady)
+	}
+	if scans, err := f.store.ListForSite(t.Context(), shop.ID); err != nil || len(scans) != 0 {
+		t.Fatalf("site has %d scans, %v, want none queued", len(scans), err)
+	}
+	if _, err := f.svc.Start(t.Context(), shop.ID, job.Safe, scan.RouteDirect, false, nil); err != nil {
+		t.Fatalf("a direct scan while Tor is not ready: Start = %v, want it queued", err)
+	}
+}
+
+// Tor can stop between the start and the worker's pickup. The worker asks
+// again before it clears, publishes or writes anything, and fails the scan
+// with no job and no scope. Its end still asks Tor for new circuits.
+func TestTorScanChecksReadinessBeforeAnyJob(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"still bootstrapping", nil},
+		{"the control socket fails", errors.New("dial tor's control socket: connection refused")},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(t)
+				sc := f.startOn(scan.RouteTor, f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+				f.tor.setReady(false, c.err)
+				f.runWorker()
+				synctest.Wait()
+
+				if got := f.get(sc.ID); got.Status != scan.Failed || got.Error != "Tor was not ready when the scan was to start" {
+					t.Fatalf("scan = %v %q, want failed for Tor not ready", got.Status, got.Error)
+				}
+				if steps := f.rec.matching("publish", "submit"); len(steps) != 0 {
+					t.Fatalf("steps = %v, want no scope published and no job written", steps)
+				}
+				steps := f.rec.matching("tor ready", "clear", "publish", "submit")
+				if len(steps) < 2 || !reflect.DeepEqual(steps[:2], []string{"tor ready", "tor ready"}) {
+					t.Fatalf("steps = %v, want the start's check, then the worker's before anything it clears", steps)
+				}
+				if got := f.rec.matching("tor newnym"); len(got) != 1 {
+					t.Fatalf("Tor got %v, want one NEWNYM at the scan's end", got)
+				}
+			})
+		})
+	}
+}
+
+// Every end of a Tor scan, completed, failed, cancelled or abandoned at the
+// worker's stop, asks Tor for new circuits once, after the Tor scope is
+// cleared, and the stop does not cut the request short.
+func TestTorScanEndsWithNewIdentity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		stop := f.runWorker()
+		st := f.site("Shop", "https://shop.example/")
+		ended := 0
+		wantNewnym := func(how string) {
+			t.Helper()
+			ended++
+			if got := f.rec.matching("tor newnym", "tor cancelled newnym"); len(got) != ended || slices.Contains(got, "tor cancelled newnym") {
+				t.Fatalf("after the %s scan Tor got %v, want %d NEWNYMs, each under a live context", how, got, ended)
+			}
+			steps := f.rec.matching("clear tor scope", "tor newnym")
+			if n := len(steps); n < 2 || steps[n-2] != "clear tor scope" || steps[n-1] != "tor newnym" {
+				t.Fatalf("after the %s scan the steps are %v, want them to end with the Tor scope's clear, then NEWNYM", how, steps)
+			}
+		}
+
+		done := f.startOn(scan.RouteTor, st.ID, job.Safe, false, nil)
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+		wantStatus(t, f.get(done.ID), scan.Completed)
+		wantNewnym("completed")
+
+		failed := f.startOn(scan.RouteTor, st.ID, job.Safe, false, nil)
+		f.endAll(job.Failed, "the tool exited with status 1")
+		f.advance(poll)
+		wantStatus(t, f.get(failed.ID), scan.Failed)
+		wantNewnym("failed")
+
+		cancelled := f.startOn(scan.RouteTor, st.ID, job.Safe, false, nil)
+		f.cancel(cancelled.ID)
+		f.endAll(job.Cancelled, "")
+		f.advance(poll)
+		wantStatus(t, f.get(cancelled.ID), scan.Cancelled)
+		wantNewnym("cancelled")
+
+		abandoned := f.startOn(scan.RouteTor, st.ID, job.Safe, false, nil)
+		stop()
+		wantStatus(t, f.get(abandoned.ID), scan.Running)
+		wantNewnym("abandoned")
+	})
+}
+
+// While a Tor scan runs, the worker reads its exits every ExitSample by the
+// nonce its scope carries, and once more at its end. The view lists each exit
+// once, in the order first seen. The nonce reaches no log line and no table.
+func TestTorScanRecordsExits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logs := captureLogs(t)
+		f := newFixture(t)
+		f.runWorker()
+		a := f.api()
+		sc := f.startOn(scan.RouteTor, f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+		nonce := f.torScope.last(t).Isolation
+
+		f.tor.setExits([]torcontrol.Exit{exitAlpha, exitBravo}, nil)
+		f.advance(exitSample)
+		if got, want := a.view(sc.ID).Exits, exitsJSON(exitAlpha, exitBravo); !reflect.DeepEqual(got, want) {
+			t.Fatalf("after the first sample the exits = %+v, want %+v", got, want)
+		}
+		f.tor.setExits([]torcontrol.Exit{exitBravo, exitCharlie}, nil)
+		f.advance(exitSample)
+		if got, want := a.view(sc.ID).Exits, exitsJSON(exitAlpha, exitBravo, exitCharlie); !reflect.DeepEqual(got, want) {
+			t.Fatalf("after the second sample the exits = %+v, want %+v", got, want)
+		}
+
+		f.tor.setExits([]torcontrol.Exit{exitCharlie, exitDelta}, nil)
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+		v := a.view(sc.ID)
+		if want := exitsJSON(exitAlpha, exitBravo, exitCharlie, exitDelta); v.Status != "completed" || !reflect.DeepEqual(v.Exits, want) {
+			t.Fatalf("once ended, the view = %+v, want completed with exits %+v", v, want)
+		}
+		asked := f.tor.asked()
+		if len(asked) != 3 {
+			t.Fatalf("Exits was asked %d times, want two samples and the end's read", len(asked))
+		}
+		for _, isolation := range asked {
+			if isolation != nonce {
+				t.Errorf("Exits was asked for %q, want the scope's nonce %q", isolation, nonce)
+			}
+		}
+		if strings.Contains(logs.String(), nonce) {
+			t.Error("a log line holds the scan's nonce")
+		}
+		assertNotStored(t, f.db, nonce)
+	})
+}
+
+// A read of the exits that fails is logged once for each change of error,
+// and the scan runs on to its end.
+func TestExitSamplingFailureDoesNotStopTheScan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logs := captureLogs(t)
+		f := newFixture(t)
+		f.runWorker()
+		a := f.api()
+		sc := f.startOn(scan.RouteTor, f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+		const msg = "cannot record the exits of the scan's circuits"
+		logged := func(want int) {
+			t.Helper()
+			if n := withMessage(logs.records(t), msg); n != want {
+				t.Fatalf("%q logged %d times, want %d", msg, n, want)
+			}
+		}
+
+		gone := errors.New("dial tor's control socket: connection refused")
+		f.tor.setExits(nil, gone)
+		f.advance(3 * exitSample)
+		wantStatus(t, f.get(sc.ID), scan.Running)
+		logged(1)
+		internal := errors.New("getinfo circuit-status: tor answered 551 Internal error")
+		f.tor.setExits(nil, internal)
+		f.advance(exitSample)
+		logged(2)
+		f.tor.setExits([]torcontrol.Exit{exitAlpha}, nil)
+		f.advance(exitSample)
+		if got, want := a.view(sc.ID).Exits, exitsJSON(exitAlpha); !reflect.DeepEqual(got, want) {
+			t.Fatalf("after a read that worked the exits = %+v, want %+v", got, want)
+		}
+		// The same error after a read that worked is news again.
+		f.tor.setExits(nil, internal)
+		f.advance(exitSample)
+		logged(3)
+
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+		wantStatus(t, f.get(sc.ID), scan.Completed)
+		for _, rec := range logs.records(t) {
+			if rec["msg"] == msg && (rec["level"] != "WARN" || rec["scan_id"] != float64(sc.ID)) {
+				t.Errorf("log line %v, want a warning with the scan's id", rec)
+			}
+		}
+	})
+}
+
+// A direct scan never asks Tor anything, and its view's exits are an empty
+// list.
+func TestDirectScanNeverTouchesTor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		a := f.api()
+		sc := f.start(f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+		f.advance(2 * exitSample)
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+		wantStatus(t, f.get(sc.ID), scan.Completed)
+		if n := f.tor.callCount(); n != 0 {
+			t.Fatalf("a direct scan made %d calls to Tor, want none", n)
+		}
+		if body := a.do(http.MethodGet, scanPath(sc.ID), "").Body.String(); !strings.Contains(body, `"exits":[]`) {
+			t.Fatalf("the direct scan's view = %s, want an empty exits list", body)
+		}
+	})
+}
+
+func TestNewServiceRefusesANonPositiveExitSample(t *testing.T) {
+	for _, d := range []time.Duration{0, -exitSample} {
+		cfg := testConfig
+		cfg.ExitSample = d
+		svc, err := scan.NewService(nil, nil, nil, nil, someLanes(), idleTor(), cfg)
+		if err == nil || svc != nil || !strings.Contains(err.Error(), "ExitSample") {
+			t.Errorf("ExitSample %v: NewService = %v, %v, want an error naming ExitSample", d, svc, err)
 		}
 	}
 }

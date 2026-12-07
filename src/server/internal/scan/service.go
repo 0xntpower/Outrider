@@ -16,6 +16,7 @@ import (
 
 	"outrider/internal/egress"
 	"outrider/internal/finding"
+	"outrider/internal/platform/torcontrol"
 	"outrider/internal/scanner/job"
 	"outrider/internal/site"
 )
@@ -55,8 +56,21 @@ type Scope interface {
 	Refusals(scanID int64) ([]egress.Refusal, error)
 }
 
+// Tor is the Tor client's control socket. Start and the worker ask it whether
+// Tor has finished bootstrapping before a Tor scan starts, the worker reads
+// from it the exits of a running Tor scan's circuits, by the scan's nonce,
+// and asks it for new circuits at the scan's end. A direct scan never calls
+// it. torcontrol.Client implements it, and cmd/outrider wires it in
+// (HRA 5.2). Each call ends within the implementation's own timeout, so the
+// worker can make the end's calls under a context its stop does not end.
+type Tor interface {
+	Ready(ctx context.Context) (bool, error)
+	NewIdentity(ctx context.Context) error
+	Exits(ctx context.Context, isolation string) ([]torcontrol.Exit, error)
+}
+
 // Config sets how the worker drives the scanners. NewService refuses a Poll,
-// Stall or Grace that is not positive.
+// Stall, Grace or ExitSample that is not positive.
 //
 // Stall and Grace must outlast the longest a well-behaved runner writes no
 // status, or the worker stops a job whose runner is still reporting in its
@@ -79,6 +93,9 @@ type Config struct {
 	// scanner to end the job before it stops the job itself and records the
 	// run timed out.
 	Grace time.Duration // 4 min
+	// ExitSample is how often the worker reads the exits of a running Tor
+	// scan's circuits.
+	ExitSample time.Duration // 15 s
 	// TestRequestsPerSecond, when above zero, replaces the requests a second
 	// of every job's rate (concurrency stays). Only the test stacks make.py
 	// generates set it: the rate that keeps a real site comfortable makes a
@@ -93,7 +110,7 @@ func (c Config) validate() error {
 	durations := []struct {
 		name string
 		d    time.Duration
-	}{{"Poll", c.Poll}, {"Stall", c.Stall}, {"Grace", c.Grace}}
+	}{{"Poll", c.Poll}, {"Stall", c.Stall}, {"Grace", c.Grace}, {"ExitSample", c.ExitSample}}
 	var errs []error
 	for _, v := range durations {
 		if v.d <= 0 {
@@ -123,6 +140,11 @@ func (e invalid) Error() string {
 func (invalid) Is(target error) bool {
 	return target == ErrInvalid
 }
+
+// torNotReady is Start's refusal of a Tor scan while Tor has not finished
+// bootstrapping, or its control socket cannot answer.
+const torNotReady invalid = "Tor is not ready, so a scan through it cannot start. Tor connects to the Tor network " +
+	"when Outrider starts, which takes a few minutes. Try again then, or scan directly."
 
 // The refusals of Cancel and Delete, fit to show the owner. A scan that has
 // ended needs nothing more, and one that has not must end before it goes.
@@ -159,6 +181,10 @@ type dir struct {
 // has written the scan's jobs, and never reaches the store or a log. The
 // runner removes job.json, the one file that holds it, when the job ends.
 //
+// A Tor scan starts only while Tor has finished bootstrapping, which Start
+// and the worker each ask. While it runs the worker stores the exits of its
+// circuits, and its end asks Tor for new circuits.
+//
 // Safe for concurrent use. Recover runs once before Run, and Run once.
 type Service struct {
 	store    *Store
@@ -169,7 +195,9 @@ type Service struct {
 	dirs []dir
 	// lanes hold a lane for every route.
 	lanes map[Route]Lane
-	cfg   Config
+	// tor is Tor's control socket, which only Tor scans use.
+	tor Tor
+	cfg Config
 	// wake tells the worker that Start queued a scan or Cancel asked for one
 	// to stop. It holds one signal, and a signal already pending covers the
 	// next.
@@ -190,11 +218,11 @@ type Service struct {
 // NewService returns the service of the scans in store. scanners are the job
 // directories by scanner name, and every scan runs all of them. lanes are
 // the egresses by route: a scan's scope goes to its route's lane, and its
-// jobs name that lane's proxy. A Config with a duration that is not positive,
-// a route without a lane, or a lane without a scope or a proxy is an error
-// naming each, so the server fails at its start rather than with a worker
-// that cannot run.
-func NewService(store *Store, sites Sites, findings Findings, scanners map[string]Scanner, lanes map[Route]Lane, cfg Config) (*Service, error) {
+// jobs name that lane's proxy. tor is Tor's control socket, which only Tor
+// scans use. A Config with a duration that is not positive, a route without
+// a lane, or a lane without a scope or a proxy is an error naming each, so
+// the server fails at its start rather than with a worker that cannot run.
+func NewService(store *Store, sites Sites, findings Findings, scanners map[string]Scanner, lanes map[Route]Lane, tor Tor, cfg Config) (*Service, error) {
 	if err := errors.Join(cfg.validate(), checkLanes(lanes)); err != nil {
 		return nil, err
 	}
@@ -209,6 +237,7 @@ func NewService(store *Store, sites Sites, findings Findings, scanners map[strin
 		findings: findings,
 		dirs:     dirs,
 		lanes:    maps.Clone(lanes),
+		tor:      tor,
 		cfg:      cfg,
 		wake:     make(chan struct{}, 1),
 		sessions: make(map[int64]job.Headers),
@@ -222,11 +251,11 @@ func NewService(store *Store, sites Sites, findings Findings, scanners map[strin
 // of the site must be https, so the session never crosses the wire in clear
 // text, and none may be on a logout path, which feroxbuster and nuclei's own
 // run would request with the session, ending it, while the other steps leave
-// out everything under it (checkLogout). A Tor scan takes no session, and
-// needs start URLs whose hosts are names, since Tor refuses an address. A
-// request that fails any of these is an error matching ErrInvalid, and
-// nothing is queued. A site that does not exist is the Sites error, which
-// site.Store gives as site.ErrNotFound.
+// out everything under it (checkLogout). A Tor scan takes no session, needs
+// start URLs whose hosts are names, since Tor refuses an address, and needs
+// Tor to have finished bootstrapping. A request that fails any of these is an
+// error matching ErrInvalid, and nothing is queued. A site that does not
+// exist is the Sites error, which site.Store gives as site.ErrNotFound.
 func (s *Service) Start(ctx context.Context, siteID int64, level job.Level, route Route, confirmAttack bool, headers job.Headers) (Scan, error) {
 	if err := checkRequest(level, route, confirmAttack, headers); err != nil {
 		return Scan{}, err
@@ -238,6 +267,9 @@ func (s *Service) Start(ctx context.Context, siteID int64, level job.Level, rout
 	if err := checkSite(st.URLs, route, len(headers) > 0); err != nil {
 		return Scan{}, err
 	}
+	if route == RouteTor && !s.torReady(ctx, "site_id", siteID) {
+		return Scan{}, torNotReady
+	}
 	sc, err := s.enqueue(ctx, st, level, route, slices.Clone(headers))
 	if err != nil {
 		return Scan{}, fmt.Errorf("start a scan of site %d: %w", siteID, err)
@@ -246,6 +278,32 @@ func (s *Service) Start(ctx context.Context, siteID int64, level job.Level, rout
 	slog.InfoContext(ctx, "scan queued", "scan_id", sc.ID, "site_id", siteID, "level", level.String(),
 		"route", route.String(), "has_session", sc.HasSession)
 	return sc, nil
+}
+
+// Readiness is what GET /api/v1/status answers: Outrider's version, and
+// whether Tor has finished bootstrapping, so that a Tor scan can start.
+type Readiness struct {
+	Version  string `json:"version"`
+	TorReady bool   `json:"tor_ready"`
+}
+
+// Readiness answers Outrider's version, version, and whether Tor is ready. It
+// never fails: a control socket that cannot answer is Tor not ready, logged
+// at warn.
+func (s *Service) Readiness(ctx context.Context, version string) Readiness {
+	return Readiness{Version: version, TorReady: s.torReady(ctx)}
+}
+
+// torReady reports whether Tor has finished bootstrapping. A control socket
+// that cannot answer is Tor not ready, and its error is logged at warn with
+// attrs.
+func (s *Service) torReady(ctx context.Context, attrs ...any) bool {
+	ready, err := s.tor.Ready(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "cannot ask Tor whether it is ready", append(attrs, "error", err)...)
+		return false
+	}
+	return ready
 }
 
 // checkRequest checks what Start is asked for that needs no site.
@@ -410,8 +468,8 @@ func (s *Service) List(ctx context.Context, siteID int64) ([]Scan, error) {
 	return s.store.ListForSite(ctx, siteID)
 }
 
-// Delete deletes a scan that has ended, with its runs, findings and
-// refusals. A queued or running scan is an error matching ErrConflict whose
+// Delete deletes a scan that has ended, with its runs, findings, refusals and
+// exits. A queued or running scan is an error matching ErrConflict whose
 // message tells the owner to cancel it first, and a missing one ErrNotFound.
 func (s *Service) Delete(ctx context.Context, id int64) error {
 	err := s.store.Delete(ctx, id)
