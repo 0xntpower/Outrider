@@ -417,21 +417,33 @@ func TestFindingsViewCarriesTheBlockedWarning(t *testing.T) {
 }
 
 func TestFindingsViewReadsOneFindingWhole(t *testing.T) {
-	v := scan7Findings()
-	session := connect(t, findingsAPI(t, v))
-	one := viewAnswer(t, callTool(t, session, "findings_view", map[string]any{"scan": 7, "fingerprint": v.Findings[2].Fingerprint}))
-	if want := apiJSON(t, v.Findings[2]); one != want {
-		t.Errorf("findings_view of one finding =\n%s\nwant it whole\n%s", one, want)
-	}
-	gone := viewAnswer(t, callTool(t, session, "findings_view", map[string]any{"scan": 7, "fingerprint": v.Fixed[0].Fingerprint}))
-	fixed := struct {
-		finding.Stored
-		Fixed bool `json:"fixed"`
-	}{v.Fixed[0], true}
-	if want := apiJSON(t, fixed); gone != want {
-		t.Errorf("findings_view of a fixed finding =\n%s\nwant it whole, marked fixed\n%s", gone, want)
+	// A finding read whole carries the scan's blocked warning, since a fixed
+	// one may be one a blocked scan never reached.
+	for _, blocked := range []bool{true, false} {
+		v := scan7Findings()
+		v.BlockedWarning = blocked
+		session := connect(t, findingsAPI(t, v))
+		one := viewAnswer(t, callTool(t, session, "findings_view", map[string]any{"scan": 7, "fingerprint": v.Findings[2].Fingerprint}))
+		marked := struct {
+			scan.MarkedFinding
+			BlockedWarning bool `json:"blocked_warning"`
+		}{v.Findings[2], blocked}
+		if want := apiJSON(t, marked); one != want {
+			t.Errorf("findings_view of one finding of a scan blocked %t =\n%s\nwant it whole\n%s", blocked, one, want)
+		}
+		gone := viewAnswer(t, callTool(t, session, "findings_view", map[string]any{"scan": 7, "fingerprint": v.Fixed[0].Fingerprint}))
+		fixed := struct {
+			finding.Stored
+			Fixed          bool `json:"fixed"`
+			BlockedWarning bool `json:"blocked_warning"`
+		}{v.Fixed[0], true, blocked}
+		if want := apiJSON(t, fixed); gone != want {
+			t.Errorf("findings_view of a fixed finding of a scan blocked %t =\n%s\nwant it whole, marked fixed\n%s", blocked, gone, want)
+		}
 	}
 
+	v := scan7Findings()
+	session := connect(t, findingsAPI(t, v))
 	missing := strings.Repeat("0", 64)
 	says := viewRefusal(t, callTool(t, session, "findings_view", map[string]any{"scan": 7, "fingerprint": missing}))
 	if !strings.Contains(says, missing) || !strings.Contains(says, "scan 7") {
