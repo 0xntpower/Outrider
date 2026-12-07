@@ -143,9 +143,9 @@ A scan is compared with the site's latest earlier completed scan that matches it
 
 A scan can leave through Tor instead of from your host's address. On the new scan form, choose **Through Tor** under **Route**, at either level. The scan's requests then leave from Tor exits, and the site never sees your host's address. **Direct**, the default, scans from your host's address. Each Tor scan, and each scanner in it, gets Tor circuits of its own, and Outrider asks Tor for new circuits when a scan ends.
 
-The route shows on the scan's page, in the site's list of scans and in the export. A Tor scan's page also lists the Tor exits its circuits used, which the export leaves out.
+The route shows on the scan's page, in the site's list of scans and in the export. A Tor scan's page also lists the Tor exits Outrider saw its circuits use, which the export leaves out. Outrider looks every 15 seconds and once more as the scan ends, so a circuit that came and went between two looks is not listed.
 
-Tor connects to the Tor network when Outrider starts, which takes a few minutes. Until it has, Outrider refuses to start a Tor scan and says Tor is not ready.
+Tor connects to the Tor network when Outrider starts, which takes a few minutes. Until it has, Outrider refuses to start a Tor scan and says Tor is not ready. A Tor scan that waits in the queue is checked again when its turn comes, and if Tor is not ready then, after a host reboot for example, the scan fails with "Tor was not ready when the scan was to start". Start it again once Tor is up.
 
 ### What a Tor scan takes
 
@@ -167,18 +167,22 @@ As a Tor scan starts, and again when its scanners finish unless you cancelled it
 
 When Tor stops in the middle of a scan, nothing falls back to your host's address. The scanners' requests fail, and the end probe reads the start URLs as blocked, or cannot run, and either way the scan gets the warning.
 
-On both routes, ZAP and feroxbuster count how many of their answers were walls: a 403, 429 or 503, and for feroxbuster also each answer in a run of 50 or more that are all the same page, as a wall served with a 200 gives. When walls make half or more of at least 50 answers, or of fewer when every answer was one and a probe found a start URL answering with a 403, 429 or 503, the scan gets the warning too.
+On both routes, ZAP and feroxbuster count how many of their answers were walls: a 403, 429 or 503, and for feroxbuster also each answer in a run of 50 or more that are all the same page, as a wall served with a 200 gives. When walls make half or more of at least 50 answers, or of fewer than 50 when every answer was a wall and a probe found a start URL answering with a 403, 429 or 503, the scan gets the warning too.
 
-What this cannot catch:
+What this cannot catch, on either route unless it says otherwise:
 
-- A direct scan probes its start URLs only for redirects to other sites, and is judged by those counts alone. On a direct scan, a block that starts late in the scan, or a wall the site serves as an ordinary page with a 200, can read clean.
-- A firewall that blocks only scanners' user agents lets the probes through, since they send Tor Browser's, so on either route only the counts can show it.
+- A block page Outrider does not know, served with a 200, reads clean. The probes count a 200 only when it is one of the known challenge or block pages, ZAP never counts a 200 as a wall, and feroxbuster counts one only in a run of 50 identical pages, which its wildcard filter can drop.
+- A block that starts late in the scan and answers with a bare 403 shows only in the counts, once its walls reach half of the answers. A Tor scan's end probe misses it, since a plain 403 is no block there.
+- A direct scan probes its start URLs once, at the start, to find redirects to other sites. Its probe judges no block: the statuses it saw count only toward the rule for fewer than 50 answers above. So a direct scan reads as blocked from the counts alone, and a block that starts mid-scan shows only once its walls reach half of the answers.
+- A firewall that blocks only scanners' user agents lets the probes through, since they send Tor Browser's, so only the counts can show it.
 - A start URL that redirects through a cookie check is judged by the redirect it ends on, and reads as not blocked, since the probes keep no cookies.
 - A start URL that redirects to another site cuts the scan's coverage on either route, as [Scope and refused destinations](#scope-and-refused-destinations) describes.
 
 ### Changed certificates
 
-The scanners do not check certificates, so a Tor exit could answer with a certificate of its own and feed the scan false findings. testssl.sh records the certificate each HTTPS host and port serves. When a scan's certificate on a host and port differs from the one the site's latest earlier scan saw there, on either route, the scan's page, the site's page and the export flag **Certificate changed**. A renewal flags it too, so check when the site's certificate was issued. A site's first scan, and a host no earlier scan saw a certificate on, have nothing to compare with.
+The scanners do not check certificates, so a Tor exit could answer with a certificate of its own and feed the scan false findings. Outrider checks only the certificates testssl.sh saw on its own connections: a testssl.sh run that completes records the certificate each HTTPS host and port served it. When a scan's certificate on a host and port differs from the one recorded by the latest earlier scan that recorded one there, on either route, the scan's page, the site's page and the export flag **Certificate changed**. A renewal flags it too, so check when the site's certificate was issued. A site's first scan, and a host no earlier scan recorded a certificate on, have nothing to compare with.
+
+A missing flag proves nothing. Each scanner leaves Tor on circuits of its own, so ZAP, nuclei and feroxbuster usually go through other exits than testssl.sh, and an exit that intercepts their connections goes unseen. A testssl.sh run that does not complete records no certificate, so its scan shows no flag either. Its 2 hours through Tor were not measured, and a run that uses them up ends timed out.
 
 ### What a Tor scan cannot hide
 
@@ -186,14 +190,16 @@ The scanners do not check certificates, so a Tor exit could answer with a certif
 - A site you scan both directly and through Tor can link the two kinds of scan by their request pattern. The new scan form says so when the site already has scans of the other route.
 - In an Attack scan, katana's Chromium reports your host's CPU core count to the pages it loads.
 
-### Tor's guards
+### Tor's guards and log
 
 Tor keeps its state in the `tor-data` volume, which only `outrider-tor` mounts. The state holds Tor's guards, the relays it enters the Tor network through, so across restarts Tor shows your host's address to as few relays as it can. `docker compose down --volumes` deletes the volume, and Tor then picks new guards, so leave the volume in place.
+
+If `docker logs outrider-tor` shows a warning that an application "is giving Tor only an IP address", ending in "Rejecting.", Tor refused a request that `outrider-egress-tor` sent with an address instead of a host name. The Tor egress should never do that, so report it as a bug.
 
 ### Docker version and address range
 
 - Docker Engine must be 26.0.0 or later, or 25.0.5 or 23.0.11 or later in those release lines. The scanners and `outrider-egress-tor` sit only on internal networks. Older engines still forward a DNS lookup from such a container to the host's resolvers, so a name a scanner or its browser looked up itself would go out from your network instead of through Tor. `docker version --format '{{.Server.Version}}'` prints your engine's version.
-- The address range `10.234.0.0/29` must be unused on the host. `compose.yaml` pins `tor-link`, the network between `outrider-egress-tor` and `outrider-tor`, to it, with `outrider-tor` at `10.234.0.2` and `outrider-egress-tor` at `10.234.0.3`, because the Tor egress reaches Tor by address and Tor admits only the Tor egress's address. If another Docker network already uses part of the range, `docker compose up` stops with Docker's "Pool overlaps" error, even for an install that never scans through Tor. To move it, put a `compose.override.yaml` beside `compose.yaml`, which Compose reads with it, and change the subnet, both addresses and the three settings that name them, as this example does for `10.234.1.0/29`:
+- The address range `10.234.0.0/29` must be unused on the host. `compose.yaml` pins `tor-link`, the network between `outrider-egress-tor` and `outrider-tor`, to it, with `outrider-tor` at `10.234.0.2` and `outrider-egress-tor` at `10.234.0.3`, because the Tor egress reaches Tor by address and Tor admits only the Tor egress's address. If another Docker network already uses part of the range, `docker compose up` stops with Docker's "Pool overlaps" error, even for an install that never scans through Tor. To move it with plain Docker Compose, put a `compose.override.yaml` beside `compose.yaml`, which Compose reads with it and an update leaves alone, and change the subnet, both addresses and the three settings that name them, as this example does for `10.234.1.0/29`:
 
   ```yaml
   services:
@@ -216,6 +222,8 @@ Tor keeps its state in the `tor-data` volume, which only `outrider-tor` mounts. 
         config:
           - subnet: 10.234.1.0/29
   ```
+
+  On Unraid, change the same values in the file under **Edit Stack** > **Compose File** instead, and again each time an update pastes a new `compose.yaml` there, since the paste replaces your change.
 
 ### Tor's version
 
