@@ -1,5 +1,9 @@
 import json
+import os
 import re
+import signal
+import threading
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -7,7 +11,7 @@ from urllib.parse import urlencode
 
 import pytest
 
-from tools.make import contract, scanners, teststack
+from tools.make import contract, runner, scanners, teststack, toolversions
 
 REPO = Path(__file__).resolve().parents[3]
 SAFE, ATTACK = contract.LEVELS
@@ -572,3 +576,152 @@ def test_load_expectations_rejects_a_bad_observed_table(
     write_expect(tmp_path, f'{observed}\n\n[safe]\nrules = ["a"]\n\n[attack]\nrules = ["b"]\n')
     with pytest.raises(ValueError, match=rf"^{scanners.DIR}/nuclei/expect\.toml: .*\b{key}\b"):
         contract.load_expectations(tmp_path, "nuclei")
+
+
+def stub_contract_setup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let run_contract past its setup without Docker: a helper image, and a
+    test target that builds."""
+
+    def tool_versions(_root: Path) -> dict[str, str]:
+        return {"NGINX_IMAGE": "nginx"}
+
+    def build_testtarget(_root: Path) -> bool:
+        return True
+
+    monkeypatch.setattr(toolversions, "load_tool_versions", tool_versions)
+    monkeypatch.setattr(teststack, "build_testtarget", build_testtarget)
+
+
+def test_run_contract_runs_every_scanner_and_fails_when_one_does(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stub_contract_setup(monkeypatch)
+    ran: list[str] = []
+
+    def run_scanner(
+        _root: Path, _version: str, _helper: str, _stop: threading.Event, name: str
+    ) -> bool:
+        ran.append(name)
+        return name != "zap"
+
+    monkeypatch.setattr(contract, "_run_scanner", run_scanner)
+    names = ["nuclei", "testssl", "zap", "feroxbuster"]
+    assert contract.run_contract(tmp_path, "test", names) is False
+    assert sorted(ran) == sorted(names)
+    # One verdict line a scanner, in the order they were named, once all ended.
+    verdicts = [line.strip() for line in capsys.readouterr().out.splitlines() if ": " in line]
+    assert verdicts[-4:] == [
+        "nuclei: passed",
+        "testssl: passed",
+        "zap: failed",
+        "feroxbuster: passed",
+    ]
+
+    ran.clear()
+    assert contract.run_contract(tmp_path, "test", ["nuclei", "testssl"]) is True
+    assert sorted(ran) == ["nuclei", "testssl"]
+
+
+def test_run_contract_reports_every_scanner_that_raised(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stub_contract_setup(monkeypatch)
+
+    def run_scanner(
+        _root: Path, _version: str, _helper: str, _stop: threading.Event, name: str
+    ) -> bool:
+        if name in {"nuclei", "zap"}:
+            msg = f"{name} broke"
+            raise RuntimeError(msg)
+        return True
+
+    monkeypatch.setattr(contract, "_run_scanner", run_scanner)
+    assert contract.run_contract(tmp_path, "test", ["nuclei", "testssl", "zap"]) is False
+    captured = capsys.readouterr()
+    assert "nuclei broke" in captured.err
+    assert "zap broke" in captured.err
+    assert "testssl: passed" in captured.out
+
+
+# Under the contract's 5 s poll, with room for the interrupt's 1 s delay.
+WITHIN_A_POLL_S = 4.0
+
+
+class FakeDocker:
+    """runner.run for contract stacks with no Docker: every command works,
+    a job stays running until its deadline, and each down is recorded."""
+
+    def __init__(self, running_until: float) -> None:
+        self.running_until = running_until
+        self.submitted: list[str] = []
+        self.downs: list[str] = []
+        self.failing = ""
+
+    def run(self, cmd: Sequence[str], **kwargs: object) -> runner.RunResult:
+        args = list(cmd)
+        if "config" in args:
+            return runner.RunResult(ok=True, stdout="" if "--volumes" in args else "outrider\n")
+        if self.failing and self.failing in " ".join(args):
+            return runner.RunResult(ok=False, stderr="no such volume")
+        project = args[args.index("--project-name") + 1] if "--project-name" in args else ""
+        if "down" in args:
+            self.downs.append(project)
+        elif "submit" in args:
+            job = kwargs.get("stdin_text")
+            assert isinstance(job, str)
+            self.submitted.append(json.loads(job)["id"])
+        elif "status" in args:
+            service = args[args.index("status") - 2]
+            name = service.removeprefix("outrider-")
+            ids = [job_id for job_id in self.submitted if job_id.endswith(f"-{name}")]
+            state = "running" if time.monotonic() < self.running_until else "completed"
+            return runner.RunResult(
+                ok=True, stdout=json.dumps({"job_id": ids[-1], "state": state, "phase": "x"})
+            )
+        elif "findings" in args:
+            return runner.RunResult(ok=True, stdout="null")
+        return runner.RunResult(ok=True)
+
+
+def write_expectations(root: Path, names: Sequence[str]) -> None:
+    for name in names:
+        expect = root / scanners.DIR / name / contract.EXPECT_FILE
+        expect.parent.mkdir(parents=True)
+        expect.write_text("[safe]\nrules = []\n\n[attack]\nrules = []\n", encoding="utf-8")
+
+
+def test_ctrl_c_stops_every_scanner_within_a_poll_and_takes_its_stack_down(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Ctrl-C reaches the main thread alone. Each scanner's thread must stop
+    # waiting on its job at once, skip its next level, and take its stack
+    # down, or the run keeps going unseen. The jobs here would run 12 s, past
+    # two of the contract's 5 s polls.
+    stub_contract_setup(monkeypatch)
+    names = ["nuclei", "testssl", "zap"]
+    write_expectations(tmp_path, names)
+    docker = FakeDocker(running_until=time.monotonic() + 12)
+    monkeypatch.setattr(runner, "run", docker.run)
+    # Sent to the process, as docker run hands it on, so the main thread gets it.
+    threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGINT)).start()
+    started = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        contract.run_contract(tmp_path, "test", names)
+    assert time.monotonic() - started < WITHIN_A_POLL_S
+    assert sorted(project.split("-")[2] for project in docker.downs) == sorted(names)
+    assert sorted(docker.submitted) == sorted(f"1-{name}" for name in names)
+
+
+def test_contract_errors_name_the_stack(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Every scanner's stack runs at once, so an error names the stack it
+    # came from.
+    stub_contract_setup(monkeypatch)
+    write_expectations(tmp_path, ["zap"])
+    docker = FakeDocker(running_until=0)
+    docker.failing = "_scope:/scope"
+    monkeypatch.setattr(runner, "run", docker.run)
+    assert contract.run_contract(tmp_path, "test", ["zap"]) is False
+    [project] = docker.downs
+    assert f"cannot write the safe scope of {project}" in capsys.readouterr().err

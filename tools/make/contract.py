@@ -56,9 +56,11 @@ import json
 import math
 import re
 import secrets
+import threading
 import time
 import tomllib
-from concurrent.futures import ThreadPoolExecutor
+import traceback
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -69,6 +71,7 @@ from . import output, runner, scanners, teststack, toolversions
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
+    from concurrent.futures import Future
     from pathlib import Path
 
 EXPECT_FILE = "expect.toml"
@@ -216,9 +219,14 @@ class JobStatus:
 def run_contract(root: Path, version: str, names: Sequence[str]) -> bool:
     """Build the test target, then run the contract tests of each scanner in
     names against the local images tagged version, all at once, each in a
-    test stack of its own. Reports whether every one met its expectations at
-    both levels. A failing scanner does not stop the others, so one run shows
-    every failure."""
+    test stack of its own. Once all have ended, says how each did, and
+    reports whether every one met its expectations at both levels. A failing
+    scanner does not stop the others, so one run shows every failure.
+
+    Raises:
+        KeyboardInterrupt: the run was interrupted. Every scanner has
+            stopped its job and taken its stack down first.
+    """
     helper = toolversions.load_tool_versions(root).get("NGINX_IMAGE")
     if not helper:
         output.error(
@@ -232,13 +240,41 @@ def run_contract(root: Path, version: str, names: Sequence[str]) -> bool:
     # scanner's requests alone, so no scanner's checks see another's. The
     # scanners spend most of their time waiting on their tools, so all of them
     # take little longer than the slowest, testssl.
+    stop = threading.Event()
     with ThreadPoolExecutor(max_workers=max(1, len(names))) as pool:
-        return all(list(pool.map(partial(_run_scanner, root, version, helper), names)))
+        runs = [pool.submit(_run_scanner, root, version, helper, stop, name) for name in names]
+        try:
+            wait(runs)
+        except KeyboardInterrupt:
+            # An interrupt reaches this thread alone. Each scanner stops at
+            # its next poll and takes its stack down, and leaving the pool
+            # waits for that.
+            stop.set()
+            raise
+    return _verdicts(names, runs)
 
 
-def _run_scanner(root: Path, version: str, helper: str, name: str) -> bool:
+def _verdicts(names: Sequence[str], runs: Sequence[Future[bool]]) -> bool:
+    """Say how each scanner of names did in its run, with the traceback of
+    each one that raised, and report whether every one passed."""
+    ok = True
+    for name, run in zip(names, runs, strict=True):
+        raised = run.exception()
+        if raised is not None:
+            output.error(
+                f"{name}'s contract tests raised {type(raised).__name__}",
+                "".join(traceback.format_exception(raised)),
+            )
+        passed = raised is None and run.result()
+        output.detail(f"{name}: {'passed' if passed else 'failed'}")
+        ok = passed and ok
+    return ok
+
+
+def _run_scanner(root: Path, version: str, helper: str, stop: threading.Event, name: str) -> bool:
     """Run name's contract tests in a test stack of its own, whose project
-    name carries the scanner's, as each line about it does."""
+    name carries the scanner's, as each line about it does, until they end or
+    stop is set."""
     try:
         expected = load_expectations(root, name)
     except (OSError, ValueError) as exc:
@@ -248,7 +284,7 @@ def _run_scanner(root: Path, version: str, helper: str, name: str) -> bool:
         root,
         f"{PROJECT_PREFIX}{name}-",
         {"OUTRIDER_VERSION": version},
-        partial(_run_levels, name=name, expected=expected, helper=helper),
+        partial(_run_levels, name=name, expected=expected, helper=helper, stop=stop),
         start=(teststack.EGRESS, teststack.TESTTARGET, f"outrider-{name}"),
         wait_s=_UP_TIMEOUT_S,
     )
@@ -681,17 +717,36 @@ def refusal_problems(hosts: Collection[str]) -> list[str]:
     ]
 
 
-def _run_levels(stack: teststack.Stack, *, name: str, expected: Expectations, helper: str) -> bool:
+def _run_levels(
+    stack: teststack.Stack,
+    *,
+    name: str,
+    expected: Expectations,
+    helper: str,
+    stop: threading.Event,
+) -> bool:
     """Run name's job at each level in turn, and report whether both passed.
-    The Attack job runs even when the Safe one failed, so one run shows both."""
+    The Attack job runs even when the Safe one failed, so one run shows both,
+    but no level starts once stop is set."""
     ok = True
     for level in LEVELS:
-        ok = _run_level(stack, name, level, expected, helper) and ok
+        if stop.is_set():
+            output.detail(f"{name} {level.name}: skipped, the run was interrupted")
+            return False
+        ok = _run_level(stack, name, level, expected, helper, stop=stop) and ok
     return ok
 
 
-def _run_level(
-    stack: teststack.Stack, name: str, level: Level, expected: Expectations, helper: str
+# The stack, the scanner and its level, what to check, and when to stop,
+# which is keyword-only so no call can pass it for another.
+def _run_level(  # noqa: PLR0913
+    stack: teststack.Stack,
+    name: str,
+    level: Level,
+    expected: Expectations,
+    helper: str,
+    *,
+    stop: threading.Event,
 ) -> bool:
     """Clear the test target's request log, write level's scope, and run
     name's job at level to its end with a session of its own. Then check its
@@ -708,7 +763,7 @@ def _run_level(
     if not submitted.ok:
         output.error(f"cannot submit the {level.name} job to {service}", submitted.combined)
         return False
-    status = _wait(stack, service, job_id(name, level), level.budget_s + _SETTLE_S)
+    status = _wait(stack, service, job_id(name, level), level.budget_s + _SETTLE_S, stop)
     if status is None:
         return False
     rules = _read_rules(stack, service)
@@ -763,7 +818,7 @@ def _write_scope(stack: teststack.Stack, level: Level, helper: str) -> bool:
         stdin_text=scope_document(level),
     )
     if not wrote.ok:
-        output.error(f"cannot write the {level.name} scope", wrote.combined)
+        output.error(f"cannot write the {level.name} scope of {stack.project}", wrote.combined)
     return wrote.ok
 
 
@@ -779,12 +834,12 @@ def _refused_hosts(stack: teststack.Stack, level: Level, helper: str) -> set[str
         f"find /log -name {level.scan_id}.jsonl -exec cat {{}} +",
     )
     if not read.ok:
-        output.error(f"cannot read the {level.name} refusal log", read.combined)
+        output.error(f"cannot read the {level.name} refusal log of {stack.project}", read.combined)
         return None
     try:
         hosts = parse_refused_hosts(read.stdout)
     except ValueError as exc:
-        output.error(f"cannot read the {level.name} refusal log", str(exc))
+        output.error(f"cannot read the {level.name} refusal log of {stack.project}", str(exc))
         return None
     return hosts
 
@@ -824,11 +879,13 @@ def _in_volume(
     )
 
 
-def _wait(stack: teststack.Stack, service: str, job_id: str, limit_s: float) -> JobStatus | None:
+def _wait(
+    stack: teststack.Stack, service: str, job_id: str, limit_s: float, stop: threading.Event
+) -> JobStatus | None:
     """Poll service's status every few seconds until job_id has ended, for up
     to limit_s, saying each new phase. None, having said why, when it does not
-    end in time or its status cannot be read. A status of an earlier job, or
-    none yet, means the runner has not picked the job up."""
+    end in time, its status cannot be read, or stop is set. A status of an
+    earlier job, or none yet, means the runner has not picked the job up."""
     give_up = time.monotonic() + limit_s
     phase = ""
     while True:
@@ -851,7 +908,9 @@ def _wait(stack: teststack.Stack, service: str, job_id: str, limit_s: float) -> 
         if time.monotonic() >= give_up:
             output.error(f"job {job_id} did not end within {limit_s / 60:g} minutes")
             return None
-        time.sleep(_POLL_S)
+        if stop.wait(_POLL_S):
+            output.error(f"{service} stopped waiting for job {job_id}: the run was interrupted")
+            return None
 
 
 def _is_object(value: object) -> TypeGuard[dict[str, object]]:

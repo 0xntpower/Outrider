@@ -25,12 +25,14 @@
 #
 # An Attack job requests 43,897 words, raft-small-words.txt with common.txt,
 # in the start URL's directory and again in each directory it finds there,
-# /.git/, /app/ and /static/: 175,529 requests to the test target, which take
-# over two hours at the 20 a second a real site gets and took 6 minutes at
-# the test rate. Attack runs at 1,000 a second, where they take 3 minutes,
-# no longer than testssl's two jobs, beside which the contract tests run it.
-# The limiter still binds there: the busiest second held 1,536 to 1,751 of
-# the 2,000 allowed. Attack keeps its own rate check, since only its
+# /.git/, /app/ and /static/: 175,529 requests to the test target in every
+# contract run of 2026-12-07, which take over two hours at the 20 a second a
+# real site gets. At the test rate of 500 its Attack job took 5 min 58 s, in
+# the run before Attack moved to 1,000. At 1,000 a second it took 3 min 6 s
+# and 3 min 5 s in the two runs that measured it, no longer than testssl's
+# two jobs, beside which the contract tests run it. The limiter still binds
+# there: in four runs the busiest second held 1,536 to 1,751 of the 2,000
+# allowed. Attack keeps its own rate check, since only its
 # recursion shows that the rate holds across the directories feroxbuster
 # scans one at a time (--scan-limit 1).
 #
