@@ -18,10 +18,13 @@ const started = {
   id: 21,
   site_id: 1,
   level: "safe",
+  route: "direct",
   has_session: false,
   urls: example.urls,
   hosts: example.hosts,
   status: "queued",
+  blocked_warning: false,
+  blocked_reason: "",
   queued_at: "2026-12-03T10:00:00Z",
   runs: [
     { scanner: "nuclei", state: "pending" },
@@ -35,11 +38,14 @@ const view = (scan: typeof started) => ({
   refusals: [],
   third_party: [],
   coverage_warning: false,
+  certificate_changed: false,
+  exits: [],
 })
 
 function openNewScan(routes: Record<string, Handler>): SentRequest[] {
   const requests = stubApi({
     "GET /api/v1/sites/1": json(example),
+    "GET /api/v1/sites/1/scans": json([]),
     "GET /api/v1/scans/21": json(view(started)),
     ...routes,
   })
@@ -97,6 +103,7 @@ test("a new scan is Safe unless Attack is chosen, and opens the scan page", asyn
   expect(starts(requests)).toHaveLength(1)
   expect(sentBody(starts(requests)[0])).toEqual({
     level: "safe",
+    route: "direct",
     confirm_attack: false,
     headers: [],
   })
@@ -126,6 +133,7 @@ test("choosing Attack says what it does to the site and asks for the owner's agr
   expect(await screen.findByRole("heading", { level: 1, name: "Attack scan" })).toBeInTheDocument()
   expect(sentBody(starts(requests)[0])).toEqual({
     level: "attack",
+    route: "direct",
     confirm_attack: true,
     headers: [],
   })
@@ -144,6 +152,7 @@ test("going back to Safe hides the attack warning and sends no agreement", async
   await screen.findByRole("heading", { level: 1, name: "Safe scan" })
   expect(sentBody(starts(requests)[0])).toEqual({
     level: "safe",
+    route: "direct",
     confirm_attack: false,
     headers: [],
   })
@@ -162,10 +171,270 @@ test("an attack scan the owner did not confirm shows the server's refusal", asyn
   expect(screen.getByText("Scan not started")).toBeInTheDocument()
   expect(sentBody(starts(requests)[0])).toEqual({
     level: "attack",
+    route: "direct",
     confirm_attack: false,
     headers: [],
   })
   expect(location.pathname).toBe("/sites/1/scans/new")
+})
+
+const torWarning =
+  "Through Tor a scan takes hours, and many sites block or challenge Tor, which Outrider will report."
+
+const torSession =
+  "A scan through Tor takes no session. A Tor exit could read it, and it names your account."
+
+/** The line that says a site seeing scans of both routes can link them,
+ *  for a site whose other scans are direct or through Tor. */
+const linkable = {
+  direct:
+    "This site has direct scans. A site that sees both can link them to this one by their pattern.",
+  tor: "This site has scans through Tor. A site that sees both can link them to this one by their pattern.",
+}
+
+test("Direct is chosen by default and sends route direct", async () => {
+  const requests = openNewScan({ "POST /api/v1/sites/1/scans": json(started, 201) })
+  const user = userEvent.setup()
+  const route = await screen.findByRole("radiogroup", { name: "Route" })
+  const direct = within(route).getByRole("radio", { name: "Direct" })
+  const tor = within(route).getByRole("radio", { name: "Through Tor" })
+  expect(direct).toBeChecked()
+  expect(tor).not.toBeChecked()
+  expect(direct).toHaveAccessibleDescription("From this server's own address.")
+  expect(tor).toHaveAccessibleDescription(
+    "From Tor exits, so the site never sees this server's address. The site sees a Tor exit and can tell a scanner from a person.",
+  )
+  expect(screen.queryByText(torWarning)).not.toBeInTheDocument()
+  await user.click(screen.getByRole("button", { name: "Start scan" }))
+  await screen.findByRole("heading", { level: 1, name: "Safe scan" })
+  expect(sentBody(starts(requests)[0])).toEqual({
+    level: "safe",
+    route: "direct",
+    confirm_attack: false,
+    headers: [],
+  })
+})
+
+test("Through Tor shows the warning", async () => {
+  openNewScan({})
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole("radio", { name: "Through Tor" }))
+  expect(screen.getByRole("radio", { name: "Through Tor" })).toBeChecked()
+  // One warning, word for word.
+  expect(screen.getByRole("alert").textContent).toBe(torWarning)
+  await user.click(screen.getByRole("radio", { name: "Direct" }))
+  expect(screen.queryByText(torWarning)).not.toBeInTheDocument()
+})
+
+test("Through Tor disables the session field and says why", async () => {
+  openNewScan({})
+  const user = userEvent.setup()
+  const session = await screen.findByRole("textbox", { name: "Session (optional)" })
+  expect(session).toBeEnabled()
+  await user.click(screen.getByRole("radio", { name: "Through Tor" }))
+  expect(session).toBeDisabled()
+  expect(session).toHaveAccessibleDescription(torSession)
+  await user.click(screen.getByRole("radio", { name: "Direct" }))
+  expect(session).toBeEnabled()
+  expect(session).toHaveAccessibleDescription(expect.stringContaining("HTTPS only"))
+})
+
+test("sends no session through Tor even when one was typed", async () => {
+  const tor = { ...started, route: "tor" }
+  const requests = openNewScan({
+    "POST /api/v1/sites/1/scans": json(tor, 201),
+    "GET /api/v1/scans/21": json(view(tor)),
+  })
+  const user = userEvent.setup()
+  const session = await screen.findByRole("textbox", { name: "Session (optional)" })
+  // A line without a colon too, which Direct would refuse before sending.
+  await user.type(session, "Cookie: secretvalue{Enter}notaheader")
+  await user.click(screen.getByRole("radio", { name: "Through Tor" }))
+  // The field keeps what was typed, for a change back to Direct.
+  expect(session).toHaveValue("Cookie: secretvalue\nnotaheader")
+  expect(session).not.toHaveAccessibleDescription(expect.stringContaining("no colon"))
+  await user.click(screen.getByRole("button", { name: "Start scan" }))
+  await screen.findByRole("heading", { level: 1, name: "Safe scan" })
+  expect(starts(requests)).toHaveLength(1)
+  expect(sentBody(starts(requests)[0])).toEqual({
+    level: "safe",
+    route: "tor",
+    confirm_attack: false,
+    headers: [],
+  })
+})
+
+test("Through Tor is offered at Attack too", async () => {
+  const attack = { ...started, level: "attack", route: "tor" }
+  const requests = openNewScan({
+    "POST /api/v1/sites/1/scans": json(attack, 201),
+    "GET /api/v1/scans/21": json(view(attack)),
+  })
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole("radio", { name: "Attack" }))
+  await user.click(
+    screen.getByRole("checkbox", { name: "The site's owner agreed to this attack scan" }),
+  )
+  await user.click(screen.getByRole("radio", { name: "Through Tor" }))
+  expect(screen.getByText(torWarning)).toBeInTheDocument()
+  await user.click(screen.getByRole("button", { name: "Start scan" }))
+  await screen.findByRole("heading", { level: 1, name: "Attack scan" })
+  expect(sentBody(starts(requests)[0])).toEqual({
+    level: "attack",
+    route: "tor",
+    confirm_attack: true,
+    headers: [],
+  })
+})
+
+test.each([
+  ["direct", "Through Tor"],
+  ["tor", "Direct"],
+] as const)(
+  "says the routes can be linked when the site has scans of the other route (%s scans, %s chosen)",
+  async (other, choice) => {
+    openNewScan({
+      "GET /api/v1/sites/1/scans": json([{ ...started, id: 5, route: other, status: "completed" }]),
+    })
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole("radio", { name: choice }))
+    expect(await screen.findByText(linkable[other])).toBeInTheDocument()
+    // The route's group carries it, so a screen reader reads it with the
+    // choice it is about.
+    expect(screen.getByRole("radiogroup", { name: "Route" })).toHaveAccessibleDescription(
+      linkable[other],
+    )
+  },
+)
+
+// A screen reader reads a live region's change wherever focus is, and only a
+// region already in the page, so the line's region is there before it is.
+test("announces the line about linking routes when it appears", async () => {
+  openNewScan({
+    "GET /api/v1/sites/1/scans": json([
+      { ...started, id: 5, route: "direct", status: "completed" },
+    ]),
+  })
+  const user = userEvent.setup()
+  const group = await screen.findByRole("radiogroup", { name: "Route" })
+  const region = group.nextElementSibling
+  if (region === null) throw new Error("the route group has nothing after it")
+  expect(region).toHaveAttribute("aria-live", "polite")
+  expect(region).toBeEmptyDOMElement()
+  await user.click(screen.getByRole("radio", { name: "Through Tor" }))
+  expect(await screen.findByText(linkable.direct)).toBeInTheDocument()
+  expect(region).toHaveTextContent(linkable.direct)
+  expect(group.nextElementSibling).toBe(region)
+})
+
+// A failed background read keeps the scans the form already read.
+test("keeps saying the routes can be linked when a read of the scans fails", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  let scans: Handler = json([{ ...started, id: 5, route: "tor", status: "completed" }])
+  const requests = openNewScan({ "GET /api/v1/sites/1/scans": (init) => scans(init) })
+  expect(await screen.findByText(linkable.tor)).toBeInTheDocument()
+  scans = json({ error: "internal error", fields: {} }, 500)
+  // The owner comes back to the tab, which reads the stale scans again, then
+  // the query's three retries.
+  window.dispatchEvent(new Event("visibilitychange"))
+  await vi.advanceTimersByTimeAsync(10_000)
+  await waitFor(() =>
+    expect(
+      requests.filter((r) => r.path === "/api/v1/sites/1/scans").length,
+    ).toBeGreaterThanOrEqual(4),
+  )
+  expect(screen.getByText(linkable.tor)).toBeInTheDocument()
+  expect(screen.queryByText(/earlier scans/)).not.toBeInTheDocument()
+})
+
+test.each([
+  ["direct", "Direct", "Through Tor"],
+  ["tor", "Through Tor", "Direct"],
+] as const)(
+  "says nothing of linking when every scan has the chosen route (%s scans, %s chosen)",
+  async (route, choice, other) => {
+    openNewScan({
+      "GET /api/v1/sites/1/scans": json([
+        { ...started, id: 5, route, status: "completed" },
+        { ...started, id: 4, route, status: "failed" },
+      ]),
+    })
+    const user = userEvent.setup()
+    // The other route names the scans once they have loaded, so the silence
+    // that follows is not the list still loading.
+    await user.click(await screen.findByRole("radio", { name: other }))
+    expect(await screen.findByText(linkable[route])).toBeInTheDocument()
+    await user.click(screen.getByRole("radio", { name: choice }))
+    expect(screen.queryByText(/can link them/)).not.toBeInTheDocument()
+  },
+)
+
+// The scans only decide the line about linking routes, so a failed read is a
+// quiet line with its Retry, not an alert over the form.
+test("says the site's earlier scans could not be checked, Retry reads them, and a scan still starts", async () => {
+  let scans: Handler = json({ error: "no such site", fields: {} }, 404)
+  const requests = openNewScan({
+    "GET /api/v1/sites/1/scans": (init) => scans(init),
+    "POST /api/v1/sites/1/scans": json(started, 201),
+  })
+  const user = userEvent.setup()
+  const line = await screen.findByText("Could not check this site's earlier scans.")
+  expect(line.closest("[role=alert]")).toBeNull()
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+  scans = json([{ ...started, id: 5, route: "tor", status: "completed" }])
+  await user.click(screen.getByRole("button", { name: "Retry" }))
+  expect(await screen.findByText(linkable.tor)).toBeInTheDocument()
+  expect(screen.queryByText("Could not check this site's earlier scans.")).not.toBeInTheDocument()
+  await user.click(screen.getByRole("button", { name: "Start scan" }))
+  await screen.findByRole("heading", { level: 1, name: "Safe scan" })
+  expect(starts(requests)).toHaveLength(1)
+})
+
+const torNotReady =
+  "Tor is not ready, so a scan through it cannot start. Tor connects to the Tor network when Outrider starts, which takes a few minutes. Try again then, or scan directly."
+
+// The refusal says to scan directly, and once the owner does, it is about a
+// start that is no longer on the form.
+test("a Tor refusal shows under Scan not started and goes when the route changes", async () => {
+  const requests = openNewScan({
+    "POST /api/v1/sites/1/scans": json({ error: torNotReady, fields: {} }, 400),
+  })
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole("radio", { name: "Through Tor" }))
+  await user.click(screen.getByRole("button", { name: "Start scan" }))
+  const title = await screen.findByText("Scan not started")
+  expect(title.closest("[role=alert]")).toHaveTextContent(torNotReady)
+  expect(sentBody(starts(requests)[0])).toEqual({
+    level: "safe",
+    route: "tor",
+    confirm_attack: false,
+    headers: [],
+  })
+  await user.click(screen.getByRole("radio", { name: "Direct" }))
+  expect(screen.queryByText("Scan not started")).not.toBeInTheDocument()
+  expect(screen.queryByText(torNotReady)).not.toBeInTheDocument()
+})
+
+test("a session typed before Through Tor is sent once Direct is chosen again", async () => {
+  const withSession = { ...started, has_session: true }
+  const requests = openNewScan({
+    "POST /api/v1/sites/1/scans": json(withSession, 201),
+    "GET /api/v1/scans/21": json(view(withSession)),
+  })
+  const user = userEvent.setup()
+  const session = await screen.findByRole("textbox", { name: "Session (optional)" })
+  await user.type(session, "Cookie: id=abc")
+  await user.click(screen.getByRole("radio", { name: "Through Tor" }))
+  await user.click(screen.getByRole("radio", { name: "Direct" }))
+  expect(session).toBeEnabled()
+  await user.click(screen.getByRole("button", { name: "Start scan" }))
+  await screen.findByRole("heading", { level: 1, name: "Safe scan" })
+  expect(sentBody(starts(requests)[0])).toEqual({
+    level: "safe",
+    route: "direct",
+    confirm_attack: false,
+    headers: [{ name: "Cookie", value: "id=abc" }],
+  })
 })
 
 test("the session takes Name: value lines and says a scan with one runs over HTTPS only", async () => {
@@ -190,6 +459,7 @@ test("the session takes Name: value lines and says a scan with one runs over HTT
   // and both sides of each line are trimmed.
   expect(sentBody(starts(requests)[0])).toEqual({
     level: "safe",
+    route: "direct",
     confirm_attack: false,
     headers: [
       { name: "Cookie", value: "id=abc" },
@@ -242,10 +512,7 @@ test("a refused session is in neither cache while the form shows the refusal", a
 // form empties the field.
 test("leaving the form after a refused start empties the session field", async () => {
   const refusal = "Session header 1: enter its name, or start the scan without a session."
-  openNewScan({
-    "POST /api/v1/sites/1/scans": json({ error: refusal, fields: {} }, 400),
-    "GET /api/v1/sites/1/scans": json([]),
-  })
+  openNewScan({ "POST /api/v1/sites/1/scans": json({ error: refusal, fields: {} }, 400) })
   const user = userEvent.setup()
   const session = await screen.findByRole("textbox", { name: "Session (optional)" })
   await user.type(session, "Cookie: secretvalue")

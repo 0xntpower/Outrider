@@ -17,10 +17,13 @@ const running = {
   id: 9,
   site_id: 1,
   level: "attack",
+  route: "direct",
   has_session: true,
   urls: example.urls,
   hosts: example.hosts,
   status: "running",
+  blocked_warning: false,
+  blocked_reason: "",
   queued_at: "2026-12-02T09:00:00Z",
   started_at: "2026-12-02T09:00:05Z",
   runs: [{ scanner: "zap", state: "running", phase: "spidering" }],
@@ -47,6 +50,8 @@ const scanRoutes = {
     refusals: [],
     third_party: [],
     coverage_warning: false,
+    certificate_changed: false,
+    exits: [],
   }),
   "GET /api/v1/scans/8/findings": json(noFindings),
   "GET /api/v1/scans/9/findings": json(noFindings),
@@ -366,6 +371,8 @@ test("the site page says what its latest completed scan may have missed", async 
               refusals: [{ host: "example.com", port: 443, reason: "unreachable" }],
               third_party: [],
               coverage_warning: true,
+              certificate_changed: false,
+              exits: [],
             }),
           )
       }),
@@ -391,12 +398,118 @@ test("the site page says what its latest completed scan may have missed", async 
   expect(within(section).getByText(/^From the Safe scan of /)).toBeInTheDocument()
 })
 
+// The scan's own view says whether its coverage was cut and whether its
+// certificate changed, so a failed read names both.
 test("the site page says when its latest completed scan's coverage cannot be read", async () => {
   // A 4xx, which the query does not retry.
   openSite({ "GET /api/v1/scans/8": json({ error: "no such scan", fields: {} }, 404) })
   const section = await screen.findByRole("region", { name: "Findings" })
-  const failed = await within(section).findByText("Coverage of this scan could not be loaded")
+  const failed = await within(section).findByText(
+    "Coverage and certificate of this scan could not be loaded",
+  )
   expect(failed.closest("[role=alert]")).toHaveTextContent("no such scan")
+})
+
+test("lists each scan's route", async () => {
+  openSite({ "GET /api/v1/sites/1/scans": json([running, { ...completed, route: "tor" }]) })
+  await screen.findByRole("row", { name: /Attack/ })
+  expect(screen.getByRole("columnheader", { name: "Route" })).toBeInTheDocument()
+  expect(
+    within(screen.getByRole("row", { name: /Attack/ })).getByText("Direct"),
+  ).toBeInTheDocument()
+  expect(
+    within(screen.getByRole("row", { name: /Safe/ })).getByText("Through Tor"),
+  ).toBeInTheDocument()
+})
+
+const blockedReason =
+  "Blocked through Tor at the end: https://example.com/. zap met a challenge or a block in 74% of its 1200 answers."
+
+const blocked = {
+  ...completed,
+  route: "tor",
+  blocked_warning: true,
+  blocked_reason: blockedReason,
+}
+
+const blockedView = {
+  ...blocked,
+  refusals: [],
+  third_party: [],
+  coverage_warning: false,
+  certificate_changed: false,
+  exits: [],
+}
+
+// Its status reads Completed, so a mark beside it says the site blocked it.
+test("marks a blocked scan in the scans list", async () => {
+  openSite({
+    "GET /api/v1/sites/1/scans": json([running, blocked]),
+    "GET /api/v1/scans/8": json(blockedView),
+  })
+  const row = await screen.findByRole("row", { name: /Safe/ })
+  expect(within(row).getByText("Completed")).toBeInTheDocument()
+  expect(within(row).getByText("Blocked")).toHaveAttribute("data-slot", "badge")
+  expect(
+    within(screen.getByRole("row", { name: /Attack/ })).queryByText("Blocked"),
+  ).not.toBeInTheDocument()
+})
+
+test("names a blocked latest scan among what it may have missed", async () => {
+  openSite({
+    "GET /api/v1/sites/1/scans": json([blocked]),
+    "GET /api/v1/scans/8": json(blockedView),
+  })
+  const section = await screen.findByRole("region", { name: "Findings" })
+  const notice = (await within(section).findByText("Findings may be missing")).closest<HTMLElement>(
+    "[role=alert]",
+  )
+  if (notice === null) throw new Error("the notice is not an alert")
+  expect(notice).toHaveTextContent(
+    "In this scan, requests were blocked or could not reach the site. Open the scan to see why.",
+  )
+  // Its empty list does not read as a clean site either.
+  expect(
+    await within(section).findByText(
+      "No findings, but this scan was blocked or could not reach the site, so this is not a clean result.",
+    ),
+  ).toBeInTheDocument()
+  expect(within(section).queryByText("No findings in this scan.")).not.toBeInTheDocument()
+})
+
+test("names a blocked latest scan with the runs that did not complete", async () => {
+  const partly = { ...blocked, runs: [{ scanner: "zap", state: "timed_out" }] }
+  openSite({
+    "GET /api/v1/sites/1/scans": json([partly]),
+    "GET /api/v1/scans/8": json({ ...blockedView, ...partly }),
+  })
+  const section = await screen.findByRole("region", { name: "Findings" })
+  const notice = (await within(section).findByText("Findings may be missing")).closest(
+    "[role=alert]",
+  )
+  expect(notice).toHaveTextContent(
+    "In this scan, zap timed out and requests were blocked or could not reach the site. Open the scan to see why.",
+  )
+})
+
+test("flags a changed certificate on the latest scan", async () => {
+  openSite({
+    "GET /api/v1/scans/8": json({
+      ...completed,
+      refusals: [],
+      third_party: [],
+      coverage_warning: false,
+      certificate_changed: true,
+      exits: [],
+    }),
+  })
+  const section = await screen.findByRole("region", { name: "Findings" })
+  const alert = (await within(section).findByText("Certificate changed")).closest("[role=alert]")
+  expect(alert).toHaveTextContent(
+    "The certificate this scan saw differs from the one the site's earlier scans saw. A renewal does this, and so can a Tor exit that intercepts the connection, so check when the site's certificate was issued.",
+  )
+  // A changed certificate is its own alert, not a gap in the findings.
+  expect(within(section).queryByText("Findings may be missing")).not.toBeInTheDocument()
 })
 
 test("a site whose scan is still running says its findings show when it completes", async () => {
