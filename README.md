@@ -159,7 +159,7 @@ Tor connects to the Tor network when Outrider starts, which takes a few minutes.
 
 Many sites block or challenge Tor. A scan Outrider finds blocked is never shown as clean. Its page, the site's page and the site's list of scans show a blocked warning, and so does the export, with the reason and a note that findings may be missing.
 
-As a Tor scan starts, and again when its scanners finish unless you cancelled it, `outrider-egress-tor` requests each start URL through Tor with a plain GET that carries Tor Browser's user agent. An answer counts as blocked when it is a Cloudflare challenge or a known block or captcha page from Cloudflare, Akamai, Imperva, PerimeterX, Wordfence, Sucuri, AWS WAF, hCaptcha, reCAPTCHA or DataDome. Most of those count only on a 403, 429 or 503, so a page that merely embeds a captcha is no block. A plain 403 is no block either, since sites answer it for private paths. A start URL that gives no answer through Tor, after one retry, counts as blocked.
+As a Tor scan starts, and again when its scanners finish unless you cancelled it, `outrider-egress-tor` requests each start URL through Tor with a plain GET that carries Tor Browser's user agent. An answer counts as blocked when it is a Cloudflare challenge or a known block or captcha page from Cloudflare, Akamai, Imperva, PerimeterX, Wordfence, Sucuri, AWS WAF, hCaptcha, reCAPTCHA or DataDome. Most of those count only on a 403, 429 or 503, so a page that merely embeds a captcha is no block. A bare 403, 429 or 503 is no block either, since a site also answers with one for reasons of its own, such as a private path or an overloaded server. A start URL that gives no answer through Tor, after one retry, counts as blocked.
 
 - Every start URL blocked at the start: the scan fails before any scanner runs, with "Blocked through Tor: the site challenged or refused Tor", or "No start URL answered through Tor" when none answered at all.
 - Some blocked at the start, or any blocked at the end: the scan gets the warning, which names them.
@@ -171,8 +171,8 @@ On both routes, ZAP and feroxbuster count how many of their answers were walls: 
 
 What this cannot catch, on either route unless it says otherwise:
 
-- A block page Outrider does not know, served with a 200, reads clean. The probes count a 200 only when it is one of the known challenge or block pages, ZAP never counts a 200 as a wall, and feroxbuster counts one only in a run of 50 identical pages, which its wildcard filter can drop.
-- A block that starts late in the scan and answers with a bare 403 shows only in the counts, once its walls reach half of the answers. A Tor scan's end probe misses it, since a plain 403 is no block there.
+- A block page Outrider does not know, served with a 200, can read clean. The probes count a 200 only when it is one of the known challenge or block pages, ZAP never counts a 200 as a wall, and feroxbuster counts one only in a run of 50 or more answers that are all the same page, which its wildcard filter can drop.
+- A block that starts late in the scan and answers with a bare 403, 429 or 503 shows only in the counts, once its walls reach half of the answers. A Tor scan's end probe misses it, since a bare 403, 429 or 503 is no block there.
 - A direct scan probes its start URLs once, at the start, to find redirects to other sites. Its probe judges no block: the statuses it saw count only toward the rule for fewer than 50 answers above. So a direct scan reads as blocked from the counts alone, and a block that starts mid-scan shows only once its walls reach half of the answers.
 - A firewall that blocks only scanners' user agents lets the probes through, since they send Tor Browser's, so only the counts can show it.
 - A start URL that redirects through a cookie check is judged by the redirect it ends on, and reads as not blocked, since the probes keep no cookies.
@@ -223,7 +223,7 @@ If `docker logs outrider-tor` shows a warning that an application "is giving Tor
           - subnet: 10.234.1.0/29
   ```
 
-  On Unraid, change the same values in the file under **Edit Stack** > **Compose File** instead, and again each time an update pastes a new `compose.yaml` there, since the paste replaces your change.
+  On Unraid, change the same values in the file under **Edit Stack** > **Compose File** instead, and again each time you paste a new `compose.yaml` there, since the paste replaces your change.
 
 ### Tor's version
 
