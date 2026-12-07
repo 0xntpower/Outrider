@@ -249,11 +249,13 @@ func (Adapter) Findings(ctx context.Context, j job.Job, work string) ([]finding.
 // Observe reads the certificates each host served from the results
 // testssl.sh left in work: one per cert_fingerprintSHA256 entry, or per
 // cert_fingerprintSHA256 <hostCert#n> entry of a host that served several,
-// on the host and port the entry is about. A certificate list goes on the
-// job's status whole or not at all, so a results file it cannot read to its
-// end, a fingerprint that is not SHA-256 hex, or an entry on a host and port
-// that is not one of the job's targets is an error. The last also keeps
-// every host but the job's own off the status.
+// on the host and port the entry is about. A results file it cannot read to
+// its end, a fingerprint that is not SHA-256 hex, or an entry on a host and
+// port that is not one of the job's targets is an error, so no list read up
+// to a cut, or holding a host that is not the job's, reaches the status. A
+// run that was stopped still closes its files, and Observe reports the
+// certificates it reached, so a job that did not complete may report fewer
+// than its hosts serve, as its Status.State shows.
 func (Adapter) Observe(_ context.Context, j job.Job, work string) (job.Observations, error) {
 	targets, err := tlsTargets(j.URLs)
 	if err != nil {

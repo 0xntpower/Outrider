@@ -485,16 +485,16 @@ def test_contract_requires_the_observations_expect_names(tmp_path: Path) -> None
 @pytest.mark.parametrize(
     ("observed", "key"),
     [
-        ("certificate = true", "certificate"),
-        ("certificates = 1", "certificates"),
-        ('answers = "yes"', "answers"),
+        ("[observed]\ncertificate = true", "certificate"),
+        ("[observed]\ncertificates = 1", "certificates"),
+        ('[observed]\nanswers = "yes"', "answers"),
+        # A key, not a table, which would otherwise ask for nothing unseen.
+        ("observed = true", "observed"),
     ],
 )
 def test_load_expectations_rejects_a_bad_observed_table(
     tmp_path: Path, observed: str, key: str
 ) -> None:
-    write_expect(
-        tmp_path, f'[observed]\n{observed}\n\n[safe]\nrules = ["a"]\n\n[attack]\nrules = ["b"]\n'
-    )
+    write_expect(tmp_path, f'{observed}\n\n[safe]\nrules = ["a"]\n\n[attack]\nrules = ["b"]\n')
     with pytest.raises(ValueError, match=rf"^{scanners.DIR}/nuclei/expect\.toml: .*\b{key}\b"):
         contract.load_expectations(tmp_path, "nuclei")

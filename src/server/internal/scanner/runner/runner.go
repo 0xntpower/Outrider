@@ -118,6 +118,10 @@ type Adapter interface {
 // once a job's tool is gone, after Findings, within the findings read's
 // deadline, and puts the result on the final status. A failure is logged at
 // warn and leaves the status without observations. It never fails the run.
+// Observe runs after a failed step or a failed Findings too, and Findings and
+// Observe share the one deadline. It does not run for a job refused before
+// any step ran, or for one the server abandoned while its steps ran, and a
+// job abandoned after them writes no status at all.
 //
 // Unlike a step's Short, which decides how much of the run the findings
 // cover, what Observe returns changes no state, error or finding, and a job
