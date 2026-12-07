@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"outrider/internal/platform/db"
+	"outrider/internal/platform/torcontrol"
 	"outrider/internal/scanner/job"
 )
 
@@ -30,7 +31,7 @@ const (
 // without runs. scanner_runs' key is not an INTEGER PRIMARY KEY, so its rowid
 // grows with each insert, and ordering by it gives a scan's runs in the order
 // Enqueue inserted them.
-const selectScans = `SELECT s.id, s.site_id, s.level, s.has_session, s.urls, s.hosts, s.status, s.error,
+const selectScans = `SELECT s.id, s.site_id, s.level, s.route, s.has_session, s.urls, s.hosts, s.status, s.error,
 	s.queued_at, s.started_at, s.finished_at,
 	r.scanner, r.state, r.phase, r.version, r.error, r.started_at, r.finished_at
 	FROM scans AS s LEFT JOIN scanner_runs AS r ON r.scan_id = s.id `
@@ -46,8 +47,8 @@ var (
 	ErrConflict = errors.New("the scan's state does not allow this")
 )
 
-// Store keeps scans in the scans, scanner_runs and refusals tables, which it
-// alone writes (HRA 2.2). Every transition is one guarded write, WHERE the
+// Store keeps scans in the scans, scanner_runs, refusals and scan_exits
+// tables, which it alone writes (HRA 2.2). Every transition is one guarded write, WHERE the
 // row is in the state the transition leaves, with RowsAffected checked
 // (HRG 7.1). A write that finds the scan in another state changes nothing
 // and answers ErrConflict, and one that finds no scan answers ErrNotFound.
@@ -63,13 +64,17 @@ func NewStore(db *sql.DB) *Store {
 	return &Store{db: db}
 }
 
-// Enqueue queues a scan of the site at level, with one pending run per
-// scanner in the order given, in one transaction. urls are the site's start
-// URLs and hosts their hosts, kept as they are now. hasSession records only
-// that the scan has a session. An unset level, a scanner named twice, or a
-// site that does not exist fails, and leaves nothing behind.
-func (s *Store) Enqueue(ctx context.Context, siteID int64, level job.Level, hasSession bool, urls, hosts, scanners []string) (Scan, error) {
+// Enqueue queues a scan of the site at level on route, with one pending run
+// per scanner in the order given, in one transaction. urls are the site's
+// start URLs and hosts their hosts, kept as they are now. hasSession records
+// only that the scan has a session. An unset level or route, a scanner named
+// twice, or a site that does not exist fails, and leaves nothing behind.
+func (s *Store) Enqueue(ctx context.Context, siteID int64, level job.Level, route Route, hasSession bool, urls, hosts, scanners []string) (Scan, error) {
 	levelText, err := level.MarshalText()
+	if err != nil {
+		return Scan{}, fmt.Errorf("enqueue a scan of site %d: %w", siteID, err)
+	}
+	routeText, err := route.MarshalText()
 	if err != nil {
 		return Scan{}, fmt.Errorf("enqueue a scan of site %d: %w", siteID, err)
 	}
@@ -89,9 +94,9 @@ func (s *Store) Enqueue(ctx context.Context, siteID int64, level job.Level, hasS
 	err = db.InTx(ctx, s.db, func(tx *sql.Tx) error {
 		// The JSON goes in as text, since the column is TEXT in a STRICT
 		// table and a []byte would bind as a BLOB.
-		res, err := tx.ExecContext(ctx, `INSERT INTO scans (site_id, level, has_session, urls, hosts, status, queued_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			siteID, string(levelText), hasSession, string(urlsJSON), joined, Queued.String(), queued)
+		res, err := tx.ExecContext(ctx, `INSERT INTO scans (site_id, level, route, has_session, urls, hosts, status, queued_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			siteID, string(levelText), string(routeText), hasSession, string(urlsJSON), joined, Queued.String(), queued)
 		if err != nil {
 			return fmt.Errorf("insert: %w", err)
 		}
@@ -114,7 +119,7 @@ func (s *Store) Enqueue(ctx context.Context, siteID int64, level job.Level, hasS
 		runs = append(runs, Run{Scanner: name, State: RunPending})
 	}
 	return Scan{
-		ID: id, SiteID: siteID, Level: level, HasSession: hasSession, URLs: urls, Hosts: splitHosts(joined),
+		ID: id, SiteID: siteID, Level: level, Route: route, HasSession: hasSession, URLs: urls, Hosts: splitHosts(joined),
 		Status: Queued, QueuedAt: time.UnixMilli(queued).UTC(), Runs: runs,
 	}, nil
 }
@@ -289,6 +294,68 @@ func (s *Store) Refusals(ctx context.Context, id int64) ([]Refused, error) {
 	return refusals, nil
 }
 
+// SaveExits stores the exits a Tor scan's circuits used, in one transaction,
+// each once per scan. An exit the scan has already keeps its nickname, its
+// first_seen and its address, unless that address is empty, as for an exit
+// Tor had no router status for at an earlier read: a later read's address
+// fills it. No exits is a no-op, and a missing scan is ErrNotFound. The scan
+// may be in any state.
+func (s *Store) SaveExits(ctx context.Context, id int64, exits []torcontrol.Exit) error {
+	if len(exits) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+	seen := time.Now().UnixMilli()
+	err := db.InTx(ctx, s.db, func(tx *sql.Tx) error {
+		if err := scanExists(ctx, tx, id); err != nil {
+			return err
+		}
+		for _, e := range exits {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO scan_exits (scan_id, fingerprint, nickname, address, first_seen)
+				VALUES (?, ?, ?, ?, ?)
+				ON CONFLICT (scan_id, fingerprint) DO UPDATE SET address = excluded.address
+				WHERE scan_exits.address = '' AND excluded.address != ''`,
+				id, e.Fingerprint, e.Nickname, e.Address, seen); err != nil {
+				return fmt.Errorf("insert the exit %s: %w", e.Fingerprint, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("save the exits of scan %d: %w", id, err)
+	}
+	return nil
+}
+
+// Exits returns the exits the scan's circuits used, in the order SaveExits
+// first saw them. None, or no scan with the id, gives an empty list, never
+// nil.
+func (s *Store) Exits(ctx context.Context, id int64) ([]torcontrol.Exit, error) {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+	// scan_exits' key is not an INTEGER PRIMARY KEY, so its rowid grows with
+	// each insert, and an upsert keeps a row's rowid.
+	rows, err := s.db.QueryContext(ctx, `SELECT fingerprint, nickname, address FROM scan_exits WHERE scan_id = ?
+		ORDER BY rowid`, id)
+	if err != nil {
+		return nil, fmt.Errorf("exits of scan %d: %w", id, err)
+	}
+	defer rows.Close()
+	exits := []torcontrol.Exit{}
+	for rows.Next() {
+		var e torcontrol.Exit
+		if err := rows.Scan(&e.Fingerprint, &e.Nickname, &e.Address); err != nil {
+			return nil, fmt.Errorf("exits of scan %d: read a row: %w", id, err)
+		}
+		exits = append(exits, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("exits of scan %d: read the rows: %w", id, err)
+	}
+	return exits, nil
+}
+
 // Recover settles, in one transaction, the scans a restart interrupted.
 // Every running scan fails with "Outrider restarted mid-scan". Every queued
 // scan with a session fails with "the session was lost in a restart, start
@@ -318,20 +385,25 @@ func (s *Store) Recover(ctx context.Context) (failedSessionScans []int64, err er
 
 // Baseline returns the scan that sc's findings compare with: of the scans of
 // sc's site queued before sc that completed, the latest with sc's level, sc's
-// HasSession and the same hosts. It returns false when there is none. Hosts
-// compare in the stored form, sorted and each once, so their order in
-// sc.Hosts does not matter.
+// route, sc's HasSession and the same hosts. It returns false when there is
+// none. A site can block one route and not the other, so new and fixed never
+// mix routes. Hosts compare in the stored form, sorted and each once, so
+// their order in sc.Hosts does not matter.
 func (s *Store) Baseline(ctx context.Context, sc Scan) (Scan, bool, error) {
 	level, err := sc.Level.MarshalText()
+	if err != nil {
+		return Scan{}, false, fmt.Errorf("baseline of scan %d: %w", sc.ID, err)
+	}
+	route, err := sc.Route.MarshalText()
 	if err != nil {
 		return Scan{}, false, fmt.Errorf("baseline of scan %d: %w", sc.ID, err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 	scans, err := s.query(ctx, selectScans+`WHERE s.id = (SELECT id FROM scans
-		WHERE site_id = ? AND id < ? AND status = ? AND level = ? AND has_session = ? AND hosts = ?
+		WHERE site_id = ? AND id < ? AND status = ? AND level = ? AND route = ? AND has_session = ? AND hosts = ?
 		ORDER BY id DESC LIMIT 1) ORDER BY r.rowid`,
-		sc.SiteID, sc.ID, Completed.String(), string(level), sc.HasSession, joinHosts(sc.Hosts))
+		sc.SiteID, sc.ID, Completed.String(), string(level), string(route), sc.HasSession, joinHosts(sc.Hosts))
 	if err != nil {
 		return Scan{}, false, fmt.Errorf("baseline of scan %d: %w", sc.ID, err)
 	}
@@ -355,9 +427,9 @@ func (s *Store) HasActive(ctx context.Context, siteID int64) (bool, error) {
 	return active, nil
 }
 
-// Delete deletes a scan that has ended, and with it its runs, findings and
-// refusals. A queued or running scan is ErrConflict, and a missing one
-// ErrNotFound.
+// Delete deletes a scan that has ended, and with it its runs, findings,
+// refusals and exits. A queued or running scan is ErrConflict, and a missing
+// one ErrNotFound.
 func (s *Store) Delete(ctx context.Context, id int64) error {
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
@@ -403,17 +475,20 @@ func (s *Store) query(ctx context.Context, q string, args ...any) ([]Scan, error
 func scanRow(rows *sql.Rows) (Scan, error) {
 	var (
 		sc                                     Scan
-		level, status, urls, hosts             string
+		level, route, status, urls, hosts      string
 		queued                                 int64
 		started, finished, runStart, runFinish sql.NullInt64
 		scanner, state, phase, version, runErr sql.NullString
 	)
-	err := rows.Scan(&sc.ID, &sc.SiteID, &level, &sc.HasSession, &urls, &hosts, &status, &sc.Error,
+	err := rows.Scan(&sc.ID, &sc.SiteID, &level, &route, &sc.HasSession, &urls, &hosts, &status, &sc.Error,
 		&queued, &started, &finished, &scanner, &state, &phase, &version, &runErr, &runStart, &runFinish)
 	if err != nil {
 		return Scan{}, fmt.Errorf("read a row: %w", err)
 	}
 	if sc.Level, err = job.ParseLevel(level); err != nil {
+		return Scan{}, fmt.Errorf("scan %d: %w", sc.ID, err)
+	}
+	if sc.Route, err = ParseRoute(route); err != nil {
 		return Scan{}, fmt.Errorf("scan %d: %w", sc.ID, err)
 	}
 	if sc.Status, err = ParseStatus(status); err != nil {

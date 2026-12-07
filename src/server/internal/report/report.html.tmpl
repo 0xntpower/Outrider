@@ -76,6 +76,7 @@ tbody th { font-weight: 600 }
 {{end}}{{end}}<dl class="facts">
 <dt>Start URLs</dt><dd><ul class="plain">{{range .URLs}}<li class="url">{{.}}</li>{{end}}</ul></dd>
 <dt>Level</dt><dd>{{if eq .Level "safe"}}Safe: crawling, passive checks, the nuclei templates not tagged intrusive, the TLS setup, and common paths guessed from a wordlist.{{else if eq .Level "attack"}}Attack: everything in Safe, plus active attack payloads such as injection and XSS, and a larger wordlist that also searches each directory it finds.{{else}}{{.Level}}{{end}}</dd>
+<dt>Route</dt><dd>{{if eq .Route "direct"}}Direct{{else if eq .Route "tor"}}Through Tor{{else}}{{.Route}}{{end}}</dd>
 <dt>Session</dt><dd>{{if .HasSession}}Yes, the scan ran logged in. The session itself is not in this report.{{else}}No, the scan ran logged out.{{end}}</dd>
 <dt>Status</dt><dd>{{sentence .Status}}</dd>
 <dt>Started</dt><dd>{{when .StartedAt}}</dd>

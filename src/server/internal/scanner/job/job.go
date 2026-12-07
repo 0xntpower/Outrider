@@ -276,6 +276,27 @@ func isFieldValue(s string) bool {
 // use.
 var LogoutPath = regexp.MustCompile(`(?i)^(?:[a-z][a-z0-9+.-]*://[^/?#]*)?(?:/[^/?#]*)*(?:/[^/?#]*(?:log[-_]?out|logoff|sign[-_]?out|signoff)[^/?#]*(?:[/?#].*)?|\?(?:[^#]*&)?[^=&#]*=(?:log[-_]?out|logoff|sign[-_]?out|signoff)(?:[&#].*)?)$`)
 
+// LogsOut reports whether LogoutPath matches u's path and query, each
+// percent-decoded as the site reads it. url.Parse has decoded the path. The
+// query is decoded one &-separated piece at a time, and a piece stays as it
+// stands only when its own decode fails, so a bad escape in one parameter
+// never hides a logout value in another. A URL whose text LogoutPath matches
+// may still escape what it matches, so a caller that has the text checks
+// both.
+func LogsOut(u *url.URL) bool {
+	target := u.Path
+	if u.RawQuery != "" {
+		pieces := strings.Split(u.RawQuery, "&")
+		for i, piece := range pieces {
+			if decoded, err := url.PathUnescape(piece); err == nil {
+				pieces[i] = decoded
+			}
+		}
+		target += "?" + strings.Join(pieces, "&")
+	}
+	return LogoutPath.MatchString(target)
+}
+
 // Rate bounds how hard a scanner drives the site during one job.
 type Rate struct {
 	RequestsPerSecond int `json:"requests_per_second"`
@@ -285,7 +306,9 @@ type Rate struct {
 // Job is one scanner's share of a scan, as the server writes it to job.json.
 // ID is "<scan id>-<scanner>". Proxy is the egress address the scanner must
 // send every request through, and Deadline the time by which the job must
-// have ended. Headers is the session, if the scan has one.
+// have ended. Headers is the session, if the scan has one. Tor is set when
+// Proxy is the Tor egress, whose exits are slow, so an adapter may do less
+// within the deadline: feroxbuster takes Safe's wordlist at both levels.
 type Job struct {
 	ID       string    `json:"id"`
 	ScanID   int64     `json:"scan_id"`
@@ -294,6 +317,7 @@ type Job struct {
 	URLs     []string  `json:"urls"`
 	Headers  Headers   `json:"headers,omitempty"`
 	Proxy    string    `json:"proxy"`
+	Tor      bool      `json:"tor,omitempty"`
 	Deadline time.Time `json:"deadline"`
 	Rate     Rate      `json:"rate"`
 }
@@ -388,6 +412,7 @@ func (j Job) LogValue() slog.Value {
 		slog.Any("urls", j.URLs),
 		slog.Any("headers", j.Headers),
 		slog.String("proxy", j.Proxy),
+		slog.Bool("tor", j.Tor),
 		slog.Time("deadline", j.Deadline),
 		slog.Int("requests_per_second", j.Rate.RequestsPerSecond),
 		slog.Int("concurrency", j.Rate.Concurrency),
@@ -396,12 +421,40 @@ func (j Job) LogValue() slog.Value {
 
 // Status is what the runner reports in status.json, rewritten while the job
 // runs. Phase is a short progress text such as "spidering", Version the
-// scanner's own version, and Error the reason a job Failed.
+// scanner's own version, and Error the reason a job Failed. Observed is set
+// on a final status alone, and only by a scanner whose adapter reports what
+// it saw: nil means unreported, never that nothing was seen.
 type Status struct {
-	JobID     string    `json:"job_id"`
-	State     State     `json:"state"`
-	Phase     string    `json:"phase,omitempty"`
-	Version   string    `json:"version,omitempty"`
-	Error     string    `json:"error,omitempty"`
-	UpdatedAt time.Time `json:"updated_at"`
+	JobID     string        `json:"job_id"`
+	State     State         `json:"state"`
+	Phase     string        `json:"phase,omitempty"`
+	Version   string        `json:"version,omitempty"`
+	Error     string        `json:"error,omitempty"`
+	Observed  *Observations `json:"observed,omitempty"`
+	UpdatedAt time.Time     `json:"updated_at"`
+}
+
+// Observations is what a scanner saw of the site besides its findings,
+// reported once, on a job's final status. A job that did not complete saw
+// less than a whole run would have, and its status's State says so.
+type Observations struct {
+	// Answers counts the tool's answers, for a tool that can count them.
+	Answers *Answers `json:"answers,omitempty"`
+	// Certificates are the certificates the site served.
+	Certificates []Certificate `json:"certificates,omitempty"`
+}
+
+// Answers counts the answers a tool got and how many of them were a
+// challenge, a 403 or a 429.
+type Answers struct {
+	Total   int `json:"total"`
+	Blocked int `json:"blocked"`
+}
+
+// Certificate is one certificate a site served on a host and port of a job,
+// by its SHA-256 fingerprint.
+type Certificate struct {
+	Host   string `json:"host"`
+	Port   int    `json:"port"`
+	SHA256 string `json:"sha256"` // lowercase hex, no separators
 }

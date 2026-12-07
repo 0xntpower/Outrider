@@ -5,20 +5,21 @@
 // Every store that writes the tables follows these conventions:
 //
 //   - A timestamp (created_at, queued_at, started_at, finished_at,
-//     applied_at, expires_at) is INTEGER Unix milliseconds, UTC, and NULL
+//     first_seen, applied_at, expires_at) is INTEGER Unix milliseconds, UTC, and NULL
 //     until the moment it names is reached. Bind the int64 of time.Time.UnixMilli, never a
 //     time.Time, which the driver would bind as text.
 //   - Every table is STRICT, so a value of the wrong type is refused instead
 //     of stored as it came.
 //   - scans.status holds queued, running, completed, failed or cancelled,
 //     scanner_runs.state holds pending, running, completed, failed, cancelled
-//     or timed_out, scans.level holds job.Level's text form and
-//     findings.severity holds finding.Severity's. CHECK constraints refuse
-//     any other text.
+//     or timed_out, scans.level holds job.Level's text form, scans.route
+//     direct or tor, and findings.severity holds finding.Severity's. CHECK
+//     constraints refuse any other text.
 //   - A boolean (scans.has_session, findings.partial) is INTEGER 0 or 1.
 //   - Text that can be absent (an error, a phase, a version, a reason, a
-//     finding's confidence, description and solution) is NOT NULL and empty
-//     when absent, and findings.cwe is 0 when the finding names no CWE.
+//     finding's confidence, description and solution, an exit's nickname and
+//     address) is NOT NULL and empty when absent, and findings.cwe is 0 when
+//     the finding names no CWE.
 //   - scans.urls is a JSON array of the scan's start URLs and scans.hosts its
 //     hosts, sorted and comma-joined, both as they were when the scan was
 //     queued. findings.refs (Finding.References, renamed because REFERENCES
@@ -31,8 +32,8 @@
 //   - spent_confirmations holds the MAC of each confirmation a call has used,
 //     until it expires (see SpentConfirmations).
 //   - A child row goes with its parent: deleting a site deletes its URLs,
-//     scans and dismissals, and deleting a scan deletes its runs, findings and
-//     refusals.
+//     scans and dismissals, and deleting a scan deletes its runs, findings,
+//     refusals and exits.
 //   - Ids are AUTOINCREMENT and never reused, so a deleted scan's id never
 //     comes to name a later scan in a link, a log line or egress's refusal
 //     log.

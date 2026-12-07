@@ -175,7 +175,8 @@ internal/
     zap/ nuclei/ testssl/ feroxbuster/   # one adapter per scanner
   egress/            # scope file, address policy, refusal log, proxy
   report/            # the HTML export
-  platform/          # buildinfo, db, httpguard, httpjson, httpserve, logging, safego
+  platform/          # buildinfo, db, httpguard, httpjson, httpserve, logging, safego, torcontrol
+    torcontrol/      #   the Unix-socket client of Tor's control port
   transport/mcp/     # the MCP server at /mcp (package mcptransport)
   webui/ health/     # thin HTTP packages, unchanged
 ```
@@ -193,7 +194,8 @@ What each subsystem owns:
   the runner both import, `runner` runs one job at a time in a scanner container, and each
   adapter starts its tool and turns the tool's output into findings.
 - `egress`: the scope file, the policy that refuses non-public addresses, the log of
-  refused destinations, and the forward proxy that `outrider-egress` runs.
+  refused destinations, and the forward proxy that `outrider-egress` runs, in direct
+  mode or in Tor mode, where it hands every connection to Tor's SOCKS port.
 - `report`: the HTML export of a scan.
 
 Each binary under `cmd/` is a composition root (1.4): env parsing, construction, wiring

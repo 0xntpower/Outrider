@@ -193,17 +193,19 @@ type Run struct {
 	FinishedAt time.Time `json:"finished_at,omitzero"`
 }
 
-// Scan is one scan of a site. URLs and Hosts are the site's start URLs and
-// their hosts as they were when the scan was queued, Hosts sorted and each
-// once, so a later edit of the site leaves the scan as it ran. HasSession
-// records only that the scan had a session, never the session. Error says
-// why a scan failed. The times are UTC: QueuedAt is always set, StartedAt and
-// FinishedAt stay zero, and out of the JSON, until the scan runs and ends.
-// Runs hold one run per scanner, in the order the scan was queued with them.
+// Scan is one scan of a site. Route is the way its requests leave. URLs and
+// Hosts are the site's start URLs and their hosts as they were when the scan
+// was queued, Hosts sorted and each once, so a later edit of the site leaves
+// the scan as it ran. HasSession records only that the scan had a session,
+// never the session. Error says why a scan failed. The times are UTC: QueuedAt
+// is always set, StartedAt and FinishedAt stay zero, and out of the JSON,
+// until the scan runs and ends. Runs hold one run per scanner, in the order
+// the scan was queued with them.
 type Scan struct {
 	ID         int64     `json:"id"`
 	SiteID     int64     `json:"site_id"`
 	Level      job.Level `json:"level"`
+	Route      Route     `json:"route"`
 	HasSession bool      `json:"has_session"`
 	URLs       []string  `json:"urls"`
 	Hosts      []string  `json:"hosts"`

@@ -114,6 +114,24 @@ type Adapter interface {
 	Check(ctx context.Context) error
 }
 
+// Observer is an adapter that reports Observations. The runner calls Observe
+// once a job's tool is gone, after Findings, within the findings read's
+// deadline, and puts the result on the final status. A failure is logged at
+// warn and leaves the status without observations. It never fails the run.
+// Observe runs after a failed step or a failed Findings too, and Findings and
+// Observe share the one deadline. It does not run for a job refused before
+// any step ran, or for one the server abandoned while its steps ran, and a
+// job abandoned after them writes no status at all.
+//
+// Unlike a step's Short, which decides how much of the run the findings
+// cover, what Observe returns changes no state, error or finding, and a job
+// the runner stopped reports it too. The runner passes it on as it stands,
+// so an Observer reports nothing a tool could echo the session into: counts,
+// and the certificates of the job's own hosts.
+type Observer interface {
+	Observe(ctx context.Context, j job.Job, work string) (job.Observations, error)
+}
+
 // Runner runs one job at a time from Dir.
 //
 // The server owns the job's clock: it sets the deadline in job.json, and the
@@ -192,6 +210,8 @@ func (s stopReason) endsJob() bool {
 // result is how a job ended. An abandoned job has nothing else to report.
 // partial is set when the runner stopped the job or a step at its share, or a
 // step's tool ended its run short, so its findings may be incomplete.
+// observed is what an Observer saw, nil when the adapter is none or its
+// Observe failed.
 type result struct {
 	abandoned bool
 	partial   bool
@@ -199,6 +219,7 @@ type result struct {
 	err       error
 	phase     string
 	findings  []finding.Finding
+	observed  *job.Observations
 }
 
 // Run settles any job an earlier runner left, asks the tool for its version,
@@ -344,7 +365,7 @@ func (r *Runner) execute(ctx context.Context, logger *slog.Logger, j job.Job, re
 	if res.abandoned {
 		return res
 	}
-	r.collect(ctx, j, work, &res)
+	r.collect(ctx, logger, j, work, redact, &res)
 	return res
 }
 
@@ -845,11 +866,12 @@ func stopped(stop stopReason, res result) result {
 	return res
 }
 
-// collect reads the findings once the last step is gone. A failure to read
-// them fails the run, unless the runner stopped the job, whose state stands
-// with the failure noted. Every finding of a run the runner stopped
-// (cancelled, timed out, or cut off by the runner's own shutdown) is partial.
-func (r *Runner) collect(ctx context.Context, j job.Job, work string, res *result) {
+// collect reads the findings once the last step is gone, then what an
+// Observer saw. A failure to read the findings fails the run, unless the
+// runner stopped the job, whose state stands with the failure noted. Every
+// finding of a run the runner stopped (cancelled, timed out, or cut off by
+// the runner's own shutdown) is partial.
+func (r *Runner) collect(ctx context.Context, logger *slog.Logger, j job.Job, work string, redact *strings.Replacer, res *result) {
 	// A runner that is stopping still collects what the steps found, and a
 	// run that timed out is past the job's deadline, so the read gets a
 	// deadline of its own.
@@ -868,12 +890,30 @@ func (r *Runner) collect(ctx context.Context, j job.Job, work string, res *resul
 		}
 	}
 	res.findings = found
+	res.observed = r.observe(ctx, logger, j, work, redact)
+}
+
+// observe returns what the adapter saw of the site, or nil when it is no
+// Observer or its Observe failed, which is logged at warn with the session
+// taken out, since an adapter's error can quote the tool's output.
+func (r *Runner) observe(ctx context.Context, logger *slog.Logger, j job.Job, work string, redact *strings.Replacer) *job.Observations {
+	o, ok := r.Adapter.(Observer)
+	if !ok {
+		return nil
+	}
+	seen, err := o.Observe(ctx, j, work)
+	if err != nil {
+		logger.WarnContext(ctx, "cannot read what the tool saw, leaving the status without it", "error", redact.Replace(err.Error()))
+		return nil
+	}
+	return &seen
 }
 
 // finish ends j in its fixed order: findings.json, then the final status,
 // then job.json and work/ go, and the session with them. The findings and the
 // status reach the server's database, so redact takes the session out of
-// both.
+// both. The status's observations go as the Observer gave them, since they
+// can hold no session (see Observer).
 func (r *Runner) finish(ctx context.Context, logger *slog.Logger, j job.Job, res result, redact *strings.Replacer) {
 	findings := res.findings
 	if findings == nil {
@@ -884,7 +924,7 @@ func (r *Runner) finish(ctx context.Context, logger *slog.Logger, j job.Job, res
 		res.state = job.Failed
 		res.err = errors.Join(res.err, fmt.Errorf("write findings.json: %w", err))
 	}
-	s := job.Status{JobID: j.ID, State: res.state, Phase: res.phase}
+	s := job.Status{JobID: j.ID, State: res.state, Phase: res.phase, Observed: res.observed}
 	if res.err != nil {
 		// An adapter's error can quote the tool's output.
 		s.Error = redact.Replace(res.err.Error())

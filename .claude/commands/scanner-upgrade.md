@@ -1,13 +1,13 @@
 ---
-description: Move each bundled scanner to its newest release that fits its channel rule, prove it against its contract tests, and ship it as a release. Stops at step 3 when no scanner has a newer release, or scanners.toml has no entries.
+description: Move each bundled scanner, and the Tor client, to its newest release that fits its channel rule, prove it against its contract tests, and ship it as a release. Stops at step 3 when nothing has a newer release.
 ---
 
 # Scanner upgrade
 
-Keep every scanner Outrider bundles on its newest supported release, proven
-compatible, and ship that as a release. Only this command moves a pin in
-`deploy/scanners/scanners.toml`, so a scanner never moves outside its contract
-tests.
+Keep every scanner Outrider bundles, and the Tor client the Tor scans leave
+through, on its newest supported release, proven compatible, and ship that as
+a release. Only this command moves a pin in `deploy/scanners/scanners.toml`,
+so a scanner never moves outside its contract tests.
 
 ## What it relies on
 
@@ -28,6 +28,14 @@ tests.
   `katana.patch` is to katana. The comment at the top of the file defines each
   field. `make.py pins` holds each scanner's Dockerfile to its entry, and each
   tool's `ARG <NAME>_SOURCE_TAG` and `ARG <NAME>_SOURCE_SHA256` to its table.
+- **The `[tor]` table** at the end of the same file pins the Tor client in the
+  `outrider-tor` image: `releases` (`"deb:<repository>"`), `channel`,
+  `version`, `package` (the Debian package version, which starts with
+  `version` and a hyphen) and `keyring_sha256` (the SHA-256 of the
+  repository's signing key file). Tor is no scanner and has no contract test,
+  but this command moves it with the scanners. `deploy/tor/Dockerfile` takes
+  the last two as `ARG TOR_PACKAGE` and `ARG TOR_KEYRING_SHA256`, and
+  `make.py pins` holds them to the table.
 - **The channel rule:** `lts` when the project publishes an LTS line, and then
   the newest release on that line. Otherwise `stable`: the newest stable
   release, never a pre-release, nightly or weekly build. Most scanners publish
@@ -38,7 +46,7 @@ tests.
   vulnerable target in a throwaway compose project and checks the normalized
   findings against expectations in `deploy/scanners/<name>/expect.toml`.
   While the manifest has no entries, `make.py scanners test` says no scanner
-  is bundled, and this command stops at Step 3.
+  is bundled.
 
 ## Step 1: branch off the latest dev in a worktree
 
@@ -58,7 +66,8 @@ List the entries:
 python3 - <<'PY'
 import tomllib
 with open("deploy/scanners/scanners.toml", "rb") as f:
-    scanners = tomllib.load(f).get("scanner", [])
+    manifest = tomllib.load(f)
+scanners = manifest.get("scanner", [])
 for s in scanners:
     tools = s.pop("tool", [])
     print(*(f"{k}={v}" for k, v in s.items()))
@@ -66,11 +75,12 @@ for s in scanners:
         print("  tool", *(f"{k}={v}" for k, v in t.items()))
 if not scanners:
     print("no scanner is bundled yet")
+print("tor", *(f"{k}={v}" for k, v in manifest.get("tor", {}).items()))
 PY
 ```
 
-If it prints `no scanner is bundled yet`, there is nothing to look up. Go to
-Step 3.
+If it prints `no scanner is bundled yet`, there is no scanner to look up, and
+only Tor below.
 
 For each entry, and each tool it lists, find the newest release that fits
 its channel rule, from the upstream source its `releases` field names. Never
@@ -96,11 +106,54 @@ assume a version.
 
   The same channel rule applies: a plain version tag, never `latest`,
   `nightly`, `weekly` or a dated tag.
+- **Tor, `deb:<repository>`:** its package is built per Debian release, so
+  read the codename from `DEBIAN_IMAGE` in `tools/make/tool-versions.env`, and
+  list the `tor` versions the repository's suite of that name holds:
+
+  ```bash
+  codename="$(sed -n 's/^DEBIAN_IMAGE=debian:\([a-z]*\)-slim@.*/\1/p' tools/make/tool-versions.env)"
+  curl -fsSL "http://deb.torproject.org/torproject.org/dists/$codename/main/binary-amd64/Packages" \
+    | awk '/^Package: / { name = $2 } /^Version: / && name == "tor" { print $2 }'
+  ```
+
+  Take the highest. Its upstream version, before the hyphen, is `version`,
+  and the whole string is `package`. Only the suite named for the codename
+  carries the stable channel. Its `tor-experimental-<codename>` and
+  `tor-nightly-*-<codename>` suites are never candidates.
+
+  Then fetch the signing key, check that it is the key its file name gives
+  and that it signs the suite, and hash it:
+
+  ```bash
+  keys="$(mktemp -d)"
+  curl -fsSL -o "$keys/key.asc" https://deb.torproject.org/torproject.org/A3C4F0F979CAA22CDBA8F512EE8CBC9E886DDD89.asc
+  curl -fsSL -o "$keys/InRelease" "https://deb.torproject.org/torproject.org/dists/$codename/InRelease"
+  GNUPGHOME="$keys" gpg --batch --import "$keys/key.asc"
+  GNUPGHOME="$keys" gpg --batch --verify "$keys/InRelease"
+  sha256sum "$keys/key.asc"
+  ```
+
+  The verify must say `Good signature` with the primary key fingerprint
+  `A3C4 F0F9 79CA A22C DBA8 F512 EE8C BC9E 886D DD89`. The Tor Project
+  publishes the file again whenever it extends a subkey's expiry, so the hash
+  can move while tor does not, and a moved hash is a move like any other.
+
+  The Tor pin breaks every image build, all seven images and not only
+  `outrider-tor`'s, at each Tor release, since the repository keeps only its
+  newest `tor` and drops the pinned package, and at each republish of the key
+  file, since its SHA-256 changes. `make.py images` then fails at
+  `deploy/tor/Dockerfile`, locally, in the release pull request's CI and in
+  `release.yml`. A Tor release shows as apt's
+  `E: Version '<package>' for 'tor' was not found`, and a republished key as
+  the key's `ADD --checksum` failing with
+  `digest mismatch sha256:<new hash>: sha256:<keyring_sha256>`. Either one
+  means this command is due: run it.
 
 ## Step 3: stop when nothing is newer
 
-If no entry or tool has a newer release, or the manifest has no entries,
-report it with each scanner's and tool's pinned and newest version. Remove
+If no entry or tool has a newer release, and Tor's package and key hash are
+both unchanged, report it with each scanner's, tool's and Tor's pinned and
+newest version. Remove
 the worktree and branch from the main checkout (`git worktree remove
 .claude/worktrees/scanners`, then `git branch -D chore/scanner-upgrade`), and
 stop.
@@ -308,6 +361,19 @@ For each scanner that moves:
      with `git diff`, keeping its header. The image build fails on a patch
      that does not apply, so a stale one never ships.
 
+   Tor moves in the `[tor]` table: put the new `version`, `package` and
+   `keyring_sha256` there, and move `deploy/tor/Dockerfile`'s
+   `ARG TOR_PACKAGE` and `ARG TOR_KEYRING_SHA256` to the same values.
+   `python make.py pins` fails until they match. When Debian has a new stable
+   release, first move `DEBIAN_IMAGE`'s tag to the new codename in
+   `tools/make/tool-versions.env` and the Dockerfile, run
+   `python make.py pin-images DEBIAN_IMAGE`, and take the package from that
+   codename's suite, as in Step 2. Read Tor's release notes from the pinned
+   version to the new one, at
+   `https://gitlab.torproject.org/tpo/core/tor/-/raw/tor-<version>/ReleaseNotes`,
+   for any option `deploy/tor/torrc` or `deploy/tor/entrypoint.sh` sets that
+   changed, became obsolete or went away.
+
 2. Rebuild the images:
 
    ```bash
@@ -320,6 +386,39 @@ For each scanner that moves:
    python make.py test all
    python make.py scanners test <name>
    ```
+
+   Tor has no contract test, so when it moves, prove its image by hand, as
+   compose runs it, on a scratch network with any free /29 and fresh volumes.
+   Tor needs the network to bootstrap, so the scratch network is not
+   internal:
+
+   ```bash
+   export MSYS_NO_PATHCONV=1  # Git Bash only: keeps /var/lib/tor as written
+   img="ghcr.io/0xntpower/outrider-tor:$(cat VERSION)"
+   docker network create --subnet 10.239.4.0/29 tor-proof
+   docker volume create tor-proof-data
+   docker volume create tor-proof-control
+   run=(--read-only --cap-drop ALL --security-opt no-new-privileges:true
+        --network tor-proof --ip 10.239.4.2
+        -e OUTRIDER_TOR_SOCKS_ADDRESS=10.239.4.2 -e OUTRIDER_TOR_CLIENT_ADDRESS=10.239.4.3
+        -v tor-proof-data:/var/lib/tor -v tor-proof-control:/run/tor-control)
+   docker run --rm "${run[@]}" "$img" --verify-config
+   docker run --rm --network tor-proof -e OUTRIDER_TOR_CLIENT_ADDRESS=10.239.4.3 "$img"
+   docker run -d --name tor-proof "${run[@]}" "$img"
+   docker logs -f tor-proof
+   docker exec tor-proof stat -c '%a %u:%g %n' /run/tor-control/control.sock /run/tor-control/control.authcookie
+   docker exec tor-proof /entrypoint.sh healthcheck
+   docker rm -f tor-proof
+   docker volume rm tor-proof-data tor-proof-control
+   docker network rm tor-proof
+   ```
+
+   Stop following the log with Ctrl-C once it says `Bootstrapped 100% (done)`.
+   Expect `Configuration was valid` with no `[warn]` line, since a warning
+   names an option the new Tor dropped or changed. The run without
+   `OUTRIDER_TOR_SOCKS_ADDRESS` exits 1. The log opens one Socks listener,
+   `on 10.239.4.2:9050`. The socket is `660 65533:65532`, the cookie
+   `640 65533:65532`, and the healthcheck exits 0.
 
 4. Fix any breakage at its root: a changed flag, a new output field, a renamed
    finding. Re-record the fixtures from the new version, and explain every
@@ -335,10 +434,17 @@ python make.py check all
 ## Step 7: raise VERSION and write the release notes
 
 Raise `VERSION`: the patch when users would see no change in behavior, the
-minor when they would. Add its `## X.Y.Z` section to `CHANGELOG.md`, listing
-each scanner's and each tool's old and new version, katana's among them. If
-`compose.yaml` changed, the section says so first, with the step to fetch the
-new file. Then:
+minor when they would. A Tor release that fixes a security issue is a patch
+release of its own: move Tor alone, and ship it without waiting for a scanner
+or other work, since a Tor client below the protocol versions the network
+requires stops working. Every Tor move is urgent at the build too: from the
+Tor release or key republish that prompted it until the move merges, every
+image build fails, with apt's `E: Version '<package>' for 'tor' was not found`
+or the key's `digest mismatch`, as Step 2 says, so the release pull request's
+CI and `release.yml` fail with it. Add its `## X.Y.Z` section to
+`CHANGELOG.md`, listing each scanner's and each tool's old and new version,
+katana's among them, and Tor's. If `compose.yaml` changed, the section says so
+first, with the step to fetch the new file. Then:
 
 ```bash
 python make.py release-check

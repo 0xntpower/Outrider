@@ -12,6 +12,7 @@ import (
 
 	"outrider/internal/egress"
 	"outrider/internal/finding"
+	"outrider/internal/platform/torcontrol"
 	"outrider/internal/report"
 )
 
@@ -32,11 +33,15 @@ import (
 //
 // Both are ordered by host, port and reason, and empty, never nil, when
 // there are none.
+//
+// Exits are the Tor exits a Tor scan's circuits used, in the order first
+// seen, and empty, never nil, for a direct scan. The export leaves them out.
 type View struct {
 	Scan
-	Refusals        []Refused `json:"refusals"`
-	ThirdParty      []Refused `json:"third_party"`
-	CoverageWarning bool      `json:"coverage_warning"`
+	Refusals        []Refused         `json:"refusals"`
+	ThirdParty      []Refused         `json:"third_party"`
+	CoverageWarning bool              `json:"coverage_warning"`
+	Exits           []torcontrol.Exit `json:"exits"`
 }
 
 // MarkedFinding is one of a scan's findings, marked by the comparison with
@@ -68,8 +73,10 @@ type FindingsView struct {
 
 // View returns the scan with id as its page shows it. A scan that has ended
 // has the refusals the worker stored at its end. A queued or running one has
-// those egress has logged so far, so the owner sees a refused host while the
-// scan still runs. A missing scan is ErrNotFound.
+// those the egress of its route has logged so far, so the owner sees a
+// refused host while the scan still runs. Its exits are those the worker has
+// stored, which a running Tor scan's samples add to. A missing scan is
+// ErrNotFound.
 func (s *Service) View(ctx context.Context, id int64) (View, error) {
 	sc, err := s.store.Get(ctx, id)
 	if err != nil {
@@ -79,13 +86,17 @@ func (s *Service) View(ctx context.Context, id int64) (View, error) {
 	if sc.Status.terminal() {
 		refused, err = s.store.Refusals(ctx, id)
 	} else {
-		refused, err = s.liveRefusals(id)
+		refused, err = s.liveRefusals(sc)
 	}
 	if err != nil {
 		return View{}, fmt.Errorf("view scan %d: %w", id, err)
 	}
+	exits, err := s.store.Exits(ctx, id)
+	if err != nil {
+		return View{}, fmt.Errorf("view scan %d: %w", id, err)
+	}
 	cut, thirdParty := splitRefused(refused, sc.Hosts)
-	return View{Scan: sc, Refusals: cut, ThirdParty: thirdParty, CoverageWarning: len(cut) > 0}, nil
+	return View{Scan: sc, Refusals: cut, ThirdParty: thirdParty, CoverageWarning: len(cut) > 0, Exits: exits}, nil
 }
 
 // splitRefused splits refused, a scan's, into the ones that cut its coverage
@@ -123,9 +134,10 @@ func domainOf(host string) string {
 	return domain
 }
 
-// liveRefusals reads what egress has refused so far during the scan with id.
-func (s *Service) liveRefusals(id int64) ([]Refused, error) {
-	logged, err := s.scope.Refusals(id)
+// liveRefusals reads what the egress of sc's route has refused so far during
+// sc.
+func (s *Service) liveRefusals(sc Scan) ([]Refused, error) {
+	logged, err := s.lanes[sc.Route].Scope.Refusals(sc.ID)
 	if err != nil {
 		return nil, fmt.Errorf("read the refusals egress logged: %w", err)
 	}
@@ -180,8 +192,9 @@ func (s *Service) FindingsView(ctx context.Context, id int64) (FindingsView, err
 }
 
 // Report returns the scan with id as its export shows it, made now by
-// Outrider at version: its View, its site's name as it is now, and the
-// findings of its FindingsView less the dismissed ones, which it counts. A
+// Outrider at version: its View less its exits, its site's name as it is now,
+// and the findings of its FindingsView less the dismissed ones, which it
+// counts. A
 // scan in any state has a report, since the report says when the scan has
 // not ended. A missing scan is ErrNotFound.
 func (s *Service) Report(ctx context.Context, id int64, version string) (report.Report, error) {
@@ -201,6 +214,7 @@ func (s *Service) Report(ctx context.Context, id int64, version string) (report.
 		SiteName:        st.Name,
 		URLs:            v.URLs,
 		Level:           v.Level.String(),
+		Route:           v.Route.String(),
 		HasSession:      v.HasSession,
 		Status:          v.Status.String(),
 		StartedAt:       v.StartedAt,

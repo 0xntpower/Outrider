@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net/http"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,6 +23,7 @@ import (
 	"outrider/internal/egress"
 	"outrider/internal/finding"
 	"outrider/internal/platform/safego"
+	"outrider/internal/platform/torcontrol"
 	"outrider/internal/scan"
 	"outrider/internal/scanner/job"
 	"outrider/internal/scanner/nuclei"
@@ -35,6 +38,8 @@ const (
 	stall       = 4 * time.Minute
 	grace       = 4 * time.Minute
 	proxy       = "http://outrider-egress:3128"
+	torProxy    = "http://outrider-egress-tor:3128"
+	exitSample  = 15 * time.Second
 	toolVersion = "fake 1.0"
 	// runnerSilence is the most a well-behaved runner goes without writing a
 	// status, as Config's godoc derives it: a heartbeat (5 s) and SIGTERM's
@@ -47,7 +52,7 @@ const (
 // the order the service queues their runs.
 var names = []string{nuclei.Name, testssl.Name, zap.Name}
 
-var testConfig = scan.Config{Proxy: proxy, Poll: poll, Stall: stall, Grace: grace}
+var testConfig = scan.Config{Poll: poll, Stall: stall, Grace: grace, ExitSample: exitSample}
 
 // These tests run the worker inside a synctest bubble, so its Poll, Stall and
 // Grace pass on the fake clock. The database is a real SQLite file: its calls
@@ -232,9 +237,11 @@ func (f *fakeScanner) write(t *testing.T, s job.Status) {
 	f.status, f.hasStatus = s, true
 }
 
-// fakeScope is the scope file and egress's refusal log in memory.
+// fakeScope is one lane's scope file and egress's refusal log in memory. Its
+// events name the lane, direct or tor.
 type fakeScope struct {
-	rec *recorder
+	name string
+	rec  *recorder
 
 	mu        sync.Mutex
 	published []egress.Scope
@@ -244,12 +251,16 @@ type fakeScope struct {
 	clearErr error
 }
 
+func newFakeScope(name string, rec *recorder) *fakeScope {
+	return &fakeScope{name: name, rec: rec, refused: make(map[int64][]egress.Refusal)}
+}
+
 func (f *fakeScope) Publish(s egress.Scope) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.published = append(f.published, s)
 	f.isLive = true
-	f.rec.add("publish " + strconv.FormatInt(s.ScanID, 10))
+	f.rec.add("publish " + f.name + " " + strconv.FormatInt(s.ScanID, 10))
 	return nil
 }
 
@@ -260,14 +271,14 @@ func (f *fakeScope) Clear() error {
 		return f.clearErr
 	}
 	f.isLive = false
-	f.rec.add("clear scope")
+	f.rec.add("clear " + f.name + " scope")
 	return nil
 }
 
 func (f *fakeScope) Refusals(scanID int64) ([]egress.Refusal, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.rec.add("refusals " + strconv.FormatInt(scanID, 10))
+	f.rec.add("refusals " + f.name + " " + strconv.FormatInt(scanID, 10))
 	return slices.Clone(f.refused[scanID]), nil
 }
 
@@ -305,8 +316,100 @@ func (f *fakeScope) live() bool {
 	return f.isLive
 }
 
+// fakeTor is Tor's control socket in memory. Its events are "tor ready",
+// "tor exits" and "tor newnym". A call under a context that has ended fails,
+// as the real client's dial does, and its event is "tor cancelled" and the
+// call's name instead.
+type fakeTor struct {
+	rec *recorder
+
+	mu       sync.Mutex
+	ready    bool
+	readyErr error
+	// exits, or exitsErr when set, is what Exits answers.
+	exits    []torcontrol.Exit
+	exitsErr error
+	// isolations are the nonces Exits was asked for, in order.
+	isolations []string
+	calls      int
+}
+
+func (f *fakeTor) Ready(ctx context.Context) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if err := ctx.Err(); err != nil {
+		f.rec.add("tor cancelled ready")
+		return false, err
+	}
+	f.rec.add("tor ready")
+	return f.ready, f.readyErr
+}
+
+func (f *fakeTor) NewIdentity(ctx context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if err := ctx.Err(); err != nil {
+		f.rec.add("tor cancelled newnym")
+		return err
+	}
+	f.rec.add("tor newnym")
+	return nil
+}
+
+func (f *fakeTor) Exits(ctx context.Context, isolation string) ([]torcontrol.Exit, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.isolations = append(f.isolations, isolation)
+	if err := ctx.Err(); err != nil {
+		f.rec.add("tor cancelled exits")
+		return nil, err
+	}
+	f.rec.add("tor exits")
+	if f.exitsErr != nil {
+		return nil, f.exitsErr
+	}
+	return slices.Clone(f.exits), nil
+}
+
+// setReady makes Ready answer ready and err.
+func (f *fakeTor) setReady(ready bool, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ready, f.readyErr = ready, err
+}
+
+// setExits makes Exits answer exits, or err when it is not nil.
+func (f *fakeTor) setExits(exits []torcontrol.Exit, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.exits, f.exitsErr = exits, err
+}
+
+// asked returns the nonces Exits was asked for, in order.
+func (f *fakeTor) asked() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.isolations)
+}
+
+// callCount returns how many calls the service made.
+func (f *fakeTor) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+// idleTor is a ready fake Tor for a service no worker runs.
+func idleTor() *fakeTor {
+	return &fakeTor{rec: &recorder{}, ready: true}
+}
+
 // fixture is a service over a fresh database, with a fake scanner of each
-// bundled name and a fake scope.
+// bundled name and a fake scope on each lane: scope on the direct lane, whose
+// jobs name proxy, and torScope on the Tor lane, whose jobs name torProxy.
 type fixture struct {
 	t        *testing.T
 	db       *sql.DB
@@ -315,6 +418,8 @@ type fixture struct {
 	findings *finding.Store
 	scanners map[string]*fakeScanner
 	scope    *fakeScope
+	torScope *fakeScope
+	tor      *fakeTor
 	rec      *recorder
 	svc      *scan.Service
 }
@@ -327,7 +432,9 @@ func newFixture(t *testing.T) *fixture {
 	f := &fixture{
 		t: t, db: d, store: store, sites: site.NewStore(d, store), findings: finding.NewStore(d),
 		scanners: make(map[string]*fakeScanner, len(names)),
-		scope:    &fakeScope{rec: rec, refused: make(map[int64][]egress.Refusal)},
+		scope:    newFakeScope("direct", rec),
+		torScope: newFakeScope("tor", rec),
+		tor:      &fakeTor{rec: rec, ready: true},
 		rec:      rec,
 	}
 	dirs := make(map[string]scan.Scanner, len(names))
@@ -339,10 +446,18 @@ func newFixture(t *testing.T) *fixture {
 	return f
 }
 
-// newService is a service on the fixture's stores and scope with dirs.
+// lanes are the fixture's two lanes.
+func (f *fixture) lanes() map[scan.Route]scan.Lane {
+	return map[scan.Route]scan.Lane{
+		scan.RouteDirect: {Scope: f.scope, Proxy: proxy},
+		scan.RouteTor:    {Scope: f.torScope, Proxy: torProxy},
+	}
+}
+
+// newService is a service on the fixture's stores and lanes with dirs.
 func (f *fixture) newService(dirs map[string]scan.Scanner) *scan.Service {
 	f.t.Helper()
-	svc, err := scan.NewService(f.store, f.sites, f.findings, dirs, f.scope, testConfig)
+	svc, err := scan.NewService(f.store, f.sites, f.findings, dirs, f.lanes(), f.tor, testConfig)
 	if err != nil {
 		f.t.Fatalf("NewService: %v", err)
 	}
@@ -382,10 +497,16 @@ func (f *fixture) site(name string, urls ...string) site.Site {
 	return st
 }
 
-// start starts a scan, then waits for the worker to act on it.
+// start starts a direct scan, then waits for the worker to act on it.
 func (f *fixture) start(siteID int64, level job.Level, confirm bool, headers job.Headers) scan.Scan {
 	f.t.Helper()
-	sc, err := f.svc.Start(f.t.Context(), siteID, level, confirm, headers)
+	return f.startOn(scan.RouteDirect, siteID, level, confirm, headers)
+}
+
+// startOn starts a scan on route, then waits for the worker to act on it.
+func (f *fixture) startOn(route scan.Route, siteID int64, level job.Level, confirm bool, headers job.Headers) scan.Scan {
+	f.t.Helper()
+	sc, err := f.svc.Start(f.t.Context(), siteID, level, route, confirm, headers)
 	if err != nil {
 		f.t.Fatalf("Start: %v", err)
 	}
@@ -466,7 +587,7 @@ func TestScanRunsEveryScannerAndStoresFindings(t *testing.T) {
 			if len(jobs) != 1 {
 				t.Fatalf("%s got %d jobs, want 1", n, len(jobs))
 			}
-			lim := scan.LimitsFor(n, job.Safe)
+			lim := scan.LimitsFor(n, job.Safe, scan.RouteDirect)
 			got := jobs[0]
 			// Two start URLs, so twice the deadline of one, from submission.
 			if want := begin.Add(2 * lim.Deadline); !got.Deadline.Equal(want) {
@@ -712,7 +833,7 @@ func TestBadSessionRefused(t *testing.T) {
 		{"a bad name", job.Headers{{Name: "Cookie", Value: "sid=abcdef"}, {Name: "X Token", Value: secret}}, "header 2"},
 	}
 	for _, c := range cases {
-		_, err := f.svc.Start(t.Context(), st.ID, job.Safe, false, c.session)
+		_, err := f.svc.Start(t.Context(), st.ID, job.Safe, scan.RouteDirect, false, c.session)
 		if !errors.Is(err, scan.ErrInvalid) || !strings.Contains(err.Error(), c.names) || strings.Contains(err.Error(), secret) {
 			t.Errorf("%s: Start = %v, want ErrInvalid naming %s and not the value", c.name, err, c.names)
 		}
@@ -729,7 +850,7 @@ func TestSessionScanIsHTTPSOnly(t *testing.T) {
 		session := job.Headers{{Name: "Cookie", Value: "sid=abcdef"}}
 
 		mixed := f.site("Mixed", "https://shop.example/", "http://blog.example/")
-		_, err := f.svc.Start(t.Context(), mixed.ID, job.Safe, false, session)
+		_, err := f.svc.Start(t.Context(), mixed.ID, job.Safe, scan.RouteDirect, false, session)
 		if !errors.Is(err, scan.ErrInvalid) || !strings.Contains(err.Error(), "http://blog.example/") {
 			t.Fatalf("Start of a session scan on a site with an http URL = %v, want ErrInvalid naming the URL", err)
 		}
@@ -766,7 +887,7 @@ func TestAttackNeedsConfirmationAndAllowsOOB(t *testing.T) {
 			{"no level", 0, true},
 		}
 		for _, c := range cases {
-			_, err := f.svc.Start(t.Context(), st.ID, c.level, c.confirm, nil)
+			_, err := f.svc.Start(t.Context(), st.ID, c.level, scan.RouteDirect, c.confirm, nil)
 			if !errors.Is(err, scan.ErrInvalid) || err.Error() == scan.ErrInvalid.Error() {
 				t.Errorf("%s: Start = %v, want ErrInvalid with a message of its own", c.name, err)
 			}
@@ -786,7 +907,7 @@ func TestAttackNeedsConfirmationAndAllowsOOB(t *testing.T) {
 		}
 		for _, n := range names {
 			jobs := f.dir(n).submitted()
-			if len(jobs) != 1 || jobs[0].Level != job.Attack || jobs[0].Rate != scan.LimitsFor(n, job.Attack).Rate {
+			if len(jobs) != 1 || jobs[0].Level != job.Attack || jobs[0].Rate != scan.LimitsFor(n, job.Attack, scan.RouteDirect).Rate {
 				t.Errorf("%s jobs = %d, want one attack job", n, len(jobs))
 			}
 		}
@@ -802,17 +923,29 @@ func TestTestRateReplacesEveryJobsRequestsPerSecond(t *testing.T) {
 		for n, s := range f.scanners {
 			dirs[n] = s
 		}
-		svc, err := scan.NewService(f.store, f.sites, f.findings, dirs, f.scope, cfg)
+		svc, err := scan.NewService(f.store, f.sites, f.findings, dirs, f.lanes(), f.tor, cfg)
 		if err != nil {
 			t.Fatalf("NewService: %v", err)
 		}
 		f.svc = svc
 		f.runWorker()
-		f.start(f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+		st := f.site("Shop", "https://shop.example/")
+		f.start(st.ID, job.Safe, false, nil)
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+		// A Tor scan's rate is replaced too, so the test stack's Tor scan does
+		// not wait on the rate meant for an exit.
+		f.startOn(scan.RouteTor, st.ID, job.Safe, false, nil)
 		for _, n := range names {
-			want := job.Rate{RequestsPerSecond: 500, Concurrency: scan.LimitsFor(n, job.Safe).Rate.Concurrency}
-			if jobs := f.dir(n).submitted(); len(jobs) != 1 || jobs[0].Rate != want {
-				t.Errorf("%s jobs = %+v, want one at %+v", n, jobs, want)
+			jobs := f.dir(n).submitted()
+			if len(jobs) != 2 {
+				t.Fatalf("%s got %d jobs, want one of each route", n, len(jobs))
+			}
+			for i, route := range []scan.Route{scan.RouteDirect, scan.RouteTor} {
+				want := job.Rate{RequestsPerSecond: 500, Concurrency: scan.LimitsFor(n, job.Safe, route).Rate.Concurrency}
+				if jobs[i].Rate != want {
+					t.Errorf("%s's %v job runs at %+v, want %+v", n, route, jobs[i].Rate, want)
+				}
 			}
 		}
 	})
@@ -841,17 +974,18 @@ func TestScopeLifecycle(t *testing.T) {
 		if f.scope.live() {
 			t.Error("a scope is still published with no scan running")
 		}
-		// Each scan: the scope, then each directory cleared and its job
-		// written, and at the end the refusals saved, the scope cleared and
-		// every directory cleared.
-		want := make([]string, 0, 36)
+		// Each scan: the other lane's scope cleared and the scan's published,
+		// then each directory cleared and its job written, and at the end the
+		// refusals saved, every lane's scope cleared and every directory
+		// cleared.
+		want := make([]string, 0, 42)
 		for _, id := range []int64{completed.ID, failed.ID, cancelled.ID} {
 			n := strconv.FormatInt(id, 10)
-			want = append(want, "publish "+n)
+			want = append(want, "clear tor scope", "publish direct "+n)
 			for _, name := range names {
 				want = append(want, "clear "+name, "submit "+n+"-"+name)
 			}
-			want = append(want, "refusals "+n, "clear scope")
+			want = append(want, "refusals direct "+n, "clear direct scope", "clear tor scope")
 			for _, name := range names {
 				want = append(want, "clear "+name)
 			}
@@ -1183,33 +1317,40 @@ func TestRefusalsStoredAtEnd(t *testing.T) {
 			t.Fatalf("Refusals = %+v, %v, want %+v", got, err, want)
 		}
 		n := strconv.FormatInt(sc.ID, 10)
-		if steps := f.rec.matching("refusals", "clear scope"); !reflect.DeepEqual(steps, []string{"refusals " + n, "clear scope"}) {
+		if steps := f.rec.matching("refusals", "clear direct scope"); !reflect.DeepEqual(steps, []string{"refusals direct " + n, "clear direct scope"}) {
 			t.Fatalf("steps = %v, want the refusals read before the scope is cleared", steps)
 		}
 	})
 }
 
-func TestRecoverClearsScopeAndJobs(t *testing.T) {
+// A restart in the middle of a Tor scan leaves its scope on the Tor lane, and
+// maybe one on the direct lane that a crash kept from being cleared. Recover
+// clears both before the server answers, so the next scan of either route
+// meets no scope left over.
+func TestRecoverClearsBothScopes(t *testing.T) {
 	f := newFixture(t)
 	ctx := t.Context()
 	st := f.site("Shop", "https://shop.example/")
-	running, err := f.store.Enqueue(ctx, st.ID, job.Safe, false, st.URLs, st.Hosts, names)
+	running, err := f.store.Enqueue(ctx, st.ID, job.Safe, scan.RouteTor, false, st.URLs, st.Hosts, names)
 	if err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
 	markRunning(t, f.store, running.ID)
-	queued, err := f.store.Enqueue(ctx, st.ID, job.Safe, false, st.URLs, st.Hosts, names)
+	queued, err := f.store.Enqueue(ctx, st.ID, job.Safe, scan.RouteDirect, false, st.URLs, st.Hosts, names)
 	if err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
-	session, err := f.svc.Start(ctx, st.ID, job.Safe, false, job.Headers{{Name: "Cookie", Value: "sid=abcdef"}})
+	session, err := f.svc.Start(ctx, st.ID, job.Safe, scan.RouteDirect, false, job.Headers{{Name: "Cookie", Value: "sid=abcdef"}})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	if !f.svc.HoldsSession(session.ID) {
 		t.Fatal("the service does not hold the queued scan's session")
 	}
-	if err := f.scope.Publish(egress.Scope{ScanID: running.ID}); err != nil {
+	if err := f.torScope.Publish(egress.Scope{ScanID: running.ID, Isolation: strings.Repeat("ab", 16)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.scope.Publish(egress.Scope{ScanID: running.ID - 1}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1231,8 +1372,8 @@ func TestRecoverClearsScopeAndJobs(t *testing.T) {
 			t.Errorf("%s directory cleared %d times, want 1", n, c)
 		}
 	}
-	if f.scope.live() {
-		t.Error("the scope is still published")
+	if f.scope.live() || f.torScope.live() {
+		t.Errorf("a scope is still published: direct %v, tor %v", f.scope.live(), f.torScope.live())
 	}
 }
 
@@ -1273,7 +1414,21 @@ func TestRecoverGoesOnPastAJobDirectoryItCannotClear(t *testing.T) {
 
 	f.scope.failClear(errors.New("read-only file system"))
 	if err := f.svc.Recover(t.Context()); err == nil {
-		t.Fatal("Recover passed without clearing the scope")
+		t.Fatal("Recover passed without clearing the direct scope")
+	}
+
+	// A Tor scope it cannot clear fails it too, and the direct one is still
+	// cleared.
+	f.scope.failClear(nil)
+	f.torScope.failClear(errors.New("read-only file system"))
+	if err := f.scope.Publish(egress.Scope{ScanID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.Recover(t.Context()); err == nil {
+		t.Fatal("Recover passed without clearing the Tor scope")
+	}
+	if f.scope.live() {
+		t.Error("the direct scope is still published after the Tor one failed to clear")
 	}
 }
 
@@ -1282,7 +1437,7 @@ func TestQueuedSessionScanWithoutItsSessionFails(t *testing.T) {
 		f := newFixture(t)
 		st := f.site("Shop", "https://shop.example/")
 		// Queued with a session by a process whose memory is gone.
-		lost, err := f.store.Enqueue(t.Context(), st.ID, job.Safe, true, st.URLs, st.Hosts, names)
+		lost, err := f.store.Enqueue(t.Context(), st.ID, job.Safe, scan.RouteDirect, true, st.URLs, st.Hosts, names)
 		if err != nil {
 			t.Fatalf("Enqueue: %v", err)
 		}
@@ -1323,10 +1478,11 @@ func TestVanishedScanIsDropped(t *testing.T) {
 		for _, name := range names {
 			dirs = append(dirs, "clear "+name)
 		}
-		// Its directories cleared for its jobs, then its scope and
+		// Its directories cleared for its jobs, then every scope and its
 		// directories cleared, then the next scan's scope and directories.
-		want := slices.Concat([]string{"publish " + strconv.FormatInt(vanished.ID, 10)}, dirs,
-			[]string{"clear scope"}, dirs, []string{"publish " + strconv.FormatInt(next.ID, 10)}, dirs)
+		want := slices.Concat([]string{"clear tor scope", "publish direct " + strconv.FormatInt(vanished.ID, 10)}, dirs,
+			[]string{"clear direct scope", "clear tor scope"}, dirs,
+			[]string{"clear tor scope", "publish direct " + strconv.FormatInt(next.ID, 10)}, dirs)
 		if got := f.rec.matching("publish", "clear"); !reflect.DeepEqual(got, want) {
 			t.Fatalf("steps =\n%v\nwant\n%v", got, want)
 		}
@@ -1359,15 +1515,15 @@ func TestNewServiceRefusesNonPositiveDurations(t *testing.T) {
 		cfg   scan.Config
 		names []string
 	}{
-		{"zero poll", scan.Config{Proxy: proxy, Stall: stall, Grace: grace}, []string{"Poll"}},
-		{"negative stall", scan.Config{Proxy: proxy, Poll: poll, Stall: -stall, Grace: grace}, []string{"Stall"}},
-		{"zero grace", scan.Config{Proxy: proxy, Poll: poll, Stall: stall}, []string{"Grace"}},
-		{"none set", scan.Config{Proxy: proxy}, []string{"Poll", "Stall", "Grace"}},
-		{"test rate above 1000", scan.Config{Proxy: proxy, Poll: poll, Stall: stall, Grace: grace, TestRequestsPerSecond: 1001}, []string{"TestRequestsPerSecond"}},
-		{"negative test rate", scan.Config{Proxy: proxy, Poll: poll, Stall: stall, Grace: grace, TestRequestsPerSecond: -1}, []string{"TestRequestsPerSecond"}},
+		{"zero poll", scan.Config{Stall: stall, Grace: grace}, []string{"Poll"}},
+		{"negative stall", scan.Config{Poll: poll, Stall: -stall, Grace: grace}, []string{"Stall"}},
+		{"zero grace", scan.Config{Poll: poll, Stall: stall}, []string{"Grace"}},
+		{"none set", scan.Config{}, []string{"Poll", "Stall", "Grace"}},
+		{"test rate above 1000", scan.Config{Poll: poll, Stall: stall, Grace: grace, TestRequestsPerSecond: 1001}, []string{"TestRequestsPerSecond"}},
+		{"negative test rate", scan.Config{Poll: poll, Stall: stall, Grace: grace, TestRequestsPerSecond: -1}, []string{"TestRequestsPerSecond"}},
 	}
 	for _, c := range cases {
-		svc, err := scan.NewService(nil, nil, nil, nil, nil, c.cfg)
+		svc, err := scan.NewService(nil, nil, nil, nil, someLanes(), idleTor(), c.cfg)
 		if err == nil || svc != nil {
 			t.Errorf("%s: NewService = %v, %v, want an error and no service", c.name, svc, err)
 			continue
@@ -1378,7 +1534,7 @@ func TestNewServiceRefusesNonPositiveDurations(t *testing.T) {
 			}
 		}
 	}
-	if _, err := scan.NewService(nil, nil, nil, nil, nil, testConfig); err != nil {
+	if _, err := scan.NewService(nil, nil, nil, nil, someLanes(), idleTor(), testConfig); err != nil {
 		t.Fatalf("NewService of a valid config: %v", err)
 	}
 }
@@ -1540,7 +1696,7 @@ func TestCancelBetweenPickupAndStartWritesNoJob(t *testing.T) {
 		f := newFixture(t)
 		ctx := t.Context()
 		st := f.site("Shop", "https://shop.example/")
-		sc, err := f.svc.Start(ctx, st.ID, job.Safe, false, job.Headers{{Name: "Cookie", Value: "sid=abcdef"}})
+		sc, err := f.svc.Start(ctx, st.ID, job.Safe, scan.RouteDirect, false, job.Headers{{Name: "Cookie", Value: "sid=abcdef"}})
 		if err != nil {
 			t.Fatalf("Start: %v", err)
 		}
@@ -1570,4 +1726,576 @@ func TestCancelBetweenPickupAndStartWritesNoJob(t *testing.T) {
 			t.Error("the service holds the session of a cancelled scan")
 		}
 	})
+}
+
+// someLanes are both lanes with fresh fake scopes, for a service no worker
+// runs.
+func someLanes() map[scan.Route]scan.Lane {
+	rec := &recorder{}
+	return map[scan.Route]scan.Lane{
+		scan.RouteDirect: {Scope: newFakeScope("direct", rec), Proxy: proxy},
+		scan.RouteTor:    {Scope: newFakeScope("tor", rec), Proxy: torProxy},
+	}
+}
+
+// Every route has its lane, with a scope and a proxy of its own, so no scan
+// can find its route without an egress, or borrow another route's.
+func TestNewServiceRefusesALaneMissingOrIncomplete(t *testing.T) {
+	cases := []struct {
+		name string
+		edit func(map[scan.Route]scan.Lane)
+		want string
+	}{
+		{"no Tor lane", func(l map[scan.Route]scan.Lane) { delete(l, scan.RouteTor) }, "tor"},
+		{"no direct lane", func(l map[scan.Route]scan.Lane) { delete(l, scan.RouteDirect) }, "direct"},
+		{"no lanes", func(l map[scan.Route]scan.Lane) { clear(l) }, "direct"},
+		{"a Tor lane without a proxy", func(l map[scan.Route]scan.Lane) {
+			l[scan.RouteTor] = scan.Lane{Scope: l[scan.RouteTor].Scope}
+		}, "tor"},
+		{"a direct lane without a scope", func(l map[scan.Route]scan.Lane) {
+			l[scan.RouteDirect] = scan.Lane{Proxy: proxy}
+		}, "direct"},
+		{"two lanes with one proxy", func(l map[scan.Route]scan.Lane) {
+			l[scan.RouteTor] = scan.Lane{Scope: l[scan.RouteTor].Scope, Proxy: proxy}
+		}, "share the proxy " + proxy},
+	}
+	for _, c := range cases {
+		lanes := someLanes()
+		c.edit(lanes)
+		svc, err := scan.NewService(nil, nil, nil, nil, lanes, idleTor(), testConfig)
+		if err == nil || svc != nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: NewService = %v, %v, want an error naming %s", c.name, svc, err, c.want)
+		}
+	}
+}
+
+// The owner's messages for a start Start refuses on the route, word for word.
+const (
+	msgNoRoute    = "Choose the scan's route, direct or tor."
+	msgTorSession = "A scan through Tor takes no session. The scanners do not check certificates, so a Tor exit " +
+		"could read it, and a session names your account. Start it without one, or directly."
+	msgUnconfirmed = "An attack scan submits forms with attack payloads, which can send mail and create records " +
+		"on the site. Confirm the attack to start it."
+)
+
+// msgTorAddresses is the refusal of a Tor scan whose start URLs urls are IP
+// addresses.
+func msgTorAddresses(urls string) string {
+	return "A scan through Tor needs host names, and Tor refuses an address in place of a name. " +
+		"These start URLs are IP addresses: " + urls + ". Use host names, or scan directly."
+}
+
+// T5: a Tor scan carries no session, since the scanners check no certificate
+// and an exit could read it, and names hosts, since Tor's SafeSocks refuses an
+// address. It keeps the Attack confirmation. Each refusal queues nothing, and
+// what passes is queued with its route.
+func TestStartRouteRules(t *testing.T) {
+	f := newFixture(t)
+	shop := f.site("Shop", "https://shop.example/")
+	addressed := f.site("Addressed", "https://93.184.216.34/", "https://example.com/")
+	v6 := f.site("V6", "https://shop.example/", "http://[2001:db8::1]:8080/app")
+	session := job.Headers{{Name: "Cookie", Value: "sid=abcdef"}}
+	cases := []struct {
+		name    string
+		siteID  int64
+		level   job.Level
+		route   scan.Route
+		confirm bool
+		headers job.Headers
+		msg     string
+	}{
+		{"an unset route", shop.ID, job.Safe, 0, false, nil, msgNoRoute},
+		{"a route that is not one", shop.ID, job.Safe, scan.RouteTor + 1, false, nil, msgNoRoute},
+		{"Tor with a session", shop.ID, job.Safe, scan.RouteTor, false, session, msgTorSession},
+		{"Tor at Attack with a session", shop.ID, job.Attack, scan.RouteTor, true, session, msgTorSession},
+		{"Tor of an IPv4 address", addressed.ID, job.Safe, scan.RouteTor, false, nil, msgTorAddresses("https://93.184.216.34/")},
+		{"Tor of an IPv6 address", v6.ID, job.Safe, scan.RouteTor, false, nil, msgTorAddresses("http://[2001:db8::1]:8080/app")},
+		{"Tor at Attack unconfirmed", shop.ID, job.Attack, scan.RouteTor, false, nil, msgUnconfirmed},
+	}
+	for _, c := range cases {
+		_, err := f.svc.Start(t.Context(), c.siteID, c.level, c.route, c.confirm, c.headers)
+		if !errors.Is(err, scan.ErrInvalid) || err.Error() != c.msg {
+			t.Errorf("%s: Start = %v, want ErrInvalid with %q", c.name, err, c.msg)
+		}
+	}
+	for _, st := range []site.Site{shop, addressed, v6} {
+		if scans, err := f.store.ListForSite(t.Context(), st.ID); err != nil || len(scans) != 0 {
+			t.Fatalf("site %s has %d scans, %v, want none queued", st.Name, len(scans), err)
+		}
+	}
+
+	queued := []struct {
+		name    string
+		siteID  int64
+		level   job.Level
+		route   scan.Route
+		headers job.Headers
+	}{
+		{"Tor at Attack, confirmed", shop.ID, job.Attack, scan.RouteTor, nil},
+		{"direct with a session", shop.ID, job.Safe, scan.RouteDirect, session},
+		{"direct of an IP address", addressed.ID, job.Safe, scan.RouteDirect, nil},
+	}
+	for _, c := range queued {
+		sc, err := f.svc.Start(t.Context(), c.siteID, c.level, c.route, true, c.headers)
+		if err != nil {
+			t.Fatalf("%s: Start: %v", c.name, err)
+		}
+		if got := f.get(sc.ID); sc.Route != c.route || got.Route != c.route || got.HasSession != (len(c.headers) > 0) {
+			t.Errorf("%s: queued %+v, stored %+v, want route %v", c.name, sc, got, c.route)
+		}
+	}
+}
+
+// isolationText is what a Tor scope's Isolation must be: 16 random bytes in
+// lowercase hex.
+var isolationText = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// One field of the scan picks both its scope file and its jobs' proxy, and the
+// other lane's scope is cleared before the scan's is published, so egress of
+// the other route refuses everything the scan sends it.
+func TestScopeFollowsTheRoute(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		st := f.site("Shop", "https://shop.example/")
+		steps := func() []string { return f.rec.matching("publish", "clear direct scope", "clear tor scope") }
+		lastJobs := func(n int) []job.Job {
+			t.Helper()
+			out := make([]job.Job, 0, len(names))
+			for _, name := range names {
+				jobs := f.dir(name).submitted()
+				if len(jobs) != n {
+					t.Fatalf("%s got %d jobs, want %d", name, len(jobs), n)
+				}
+				out = append(out, jobs[n-1])
+			}
+			return out
+		}
+
+		tor := f.startOn(scan.RouteTor, st.ID, job.Attack, true, nil)
+		torID := strconv.FormatInt(tor.ID, 10)
+		if got, want := steps(), []string{"clear direct scope", "publish tor " + torID}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("steps = %v, want %v", got, want)
+		}
+		first := f.torScope.last(t)
+		firstIsolation := first.Isolation
+		if !isolationText.MatchString(firstIsolation) {
+			t.Errorf("the Tor scope's isolation is %q, want 32 hex characters", firstIsolation)
+		}
+		first.Isolation = ""
+		want := egress.Scope{
+			ScanID: tor.ID, Hosts: []string{"shop.example"}, Ports: []int{80, 443}, AllowOOB: true,
+			Targets: []string{"shop.example:443"},
+		}
+		if !reflect.DeepEqual(first, want) {
+			t.Errorf("the Tor scope = %+v, want %+v with an isolation", first, want)
+		}
+		for _, j := range lastJobs(1) {
+			if j.Proxy != torProxy || !j.Tor {
+				t.Errorf("%s's job of the Tor scan names %s, Tor %v, want %s and Tor", j.Scanner, j.Proxy, j.Tor, torProxy)
+			}
+		}
+		if f.scope.live() || !f.torScope.live() {
+			t.Fatalf("during the Tor scan the direct lane is live %v and the Tor lane %v", f.scope.live(), f.torScope.live())
+		}
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+
+		direct := f.start(st.ID, job.Safe, false, nil)
+		directID := strconv.FormatInt(direct.ID, 10)
+		want2 := []string{
+			"clear direct scope", "publish tor " + torID, "clear direct scope", "clear tor scope",
+			"clear tor scope", "publish direct " + directID,
+		}
+		if got := steps(); !reflect.DeepEqual(got, want2) {
+			t.Fatalf("steps = %v, want %v", got, want2)
+		}
+		if got := f.scope.last(t); got.Isolation != "" || got.AllowOOB {
+			t.Errorf("the direct Safe scope = %+v, want no isolation and no OOB", got)
+		}
+		for _, j := range lastJobs(2) {
+			if j.Proxy != proxy || j.Tor {
+				t.Errorf("%s's job of the direct scan names %s, Tor %v, want %s and not Tor", j.Scanner, j.Proxy, j.Tor, proxy)
+			}
+		}
+		if !f.scope.live() || f.torScope.live() {
+			t.Fatalf("during the direct scan the direct lane is live %v and the Tor lane %v", f.scope.live(), f.torScope.live())
+		}
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+
+		// Each Tor scan gets a nonce of its own, so no two share a circuit.
+		f.startOn(scan.RouteTor, st.ID, job.Safe, false, nil)
+		second := f.torScope.last(t)
+		if !isolationText.MatchString(second.Isolation) || second.Isolation == firstIsolation {
+			t.Errorf("the second Tor scan's isolation is %q, the first's %q, want two different nonces",
+				second.Isolation, firstIsolation)
+		}
+	})
+}
+
+// A scan's end clears every lane's scope, the other route's as well as its
+// own, however it ends: run out, or abandoned when the worker stops.
+func TestEndClearsEveryLane(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		stop := f.runWorker()
+		st := f.site("Shop", "https://shop.example/")
+
+		tor := f.startOn(scan.RouteTor, st.ID, job.Safe, false, nil)
+		// A scope on the direct lane while the Tor scan runs, as a clear that
+		// failed could leave.
+		if err := f.scope.Publish(egress.Scope{ScanID: tor.ID}); err != nil {
+			t.Fatal(err)
+		}
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+		wantStatus(t, f.get(tor.ID), scan.Completed)
+		if f.scope.live() || f.torScope.live() {
+			t.Fatalf("after the Tor scan the direct lane is live %v and the Tor lane %v", f.scope.live(), f.torScope.live())
+		}
+		n := strconv.FormatInt(tor.ID, 10)
+		want := []string{"refusals tor " + n, "clear direct scope", "clear tor scope"}
+		if got := f.rec.matching("refusals", "clear direct scope", "clear tor scope"); !reflect.DeepEqual(got[len(got)-3:], want) {
+			t.Fatalf("the end's steps = %v, want them to end %v", got, want)
+		}
+
+		f.startOn(scan.RouteTor, st.ID, job.Safe, false, nil)
+		if err := f.scope.Publish(egress.Scope{ScanID: tor.ID}); err != nil {
+			t.Fatal(err)
+		}
+		stop()
+		if f.scope.live() || f.torScope.live() {
+			t.Fatalf("after the worker stopped the direct lane is live %v and the Tor lane %v", f.scope.live(), f.torScope.live())
+		}
+	})
+}
+
+// A Tor job's deadline is flat, whatever the number of start URLs, at the Tor
+// rate. A direct one's grows with them.
+func TestTorLimitsAreFlat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		st := f.site("Shop", "https://a.example/", "https://b.example/", "https://c.example/")
+
+		begin := time.Now()
+		f.startOn(scan.RouteTor, st.ID, job.Safe, false, nil)
+		for name, deadline := range map[string]time.Duration{zap.Name: 6 * time.Hour, nuclei.Name: 6 * time.Hour, testssl.Name: 2 * time.Hour} {
+			jobs := f.dir(name).submitted()
+			if len(jobs) != 1 || !jobs[0].Deadline.Equal(begin.Add(deadline)) {
+				t.Errorf("%s's Tor job = %+v, want its deadline %v out", name, jobs, deadline)
+				continue
+			}
+			if want := (job.Rate{RequestsPerSecond: 5, Concurrency: 4}); jobs[0].Rate != want {
+				t.Errorf("%s's Tor job runs at %+v, want %+v", name, jobs[0].Rate, want)
+			}
+		}
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+
+		begin = time.Now()
+		f.start(st.ID, job.Safe, false, nil)
+		if jobs := f.dir(zap.Name).submitted(); len(jobs) != 2 || !jobs[1].Deadline.Equal(begin.Add(3*30*time.Minute)) {
+			t.Errorf("zap's direct job of three start URLs = %+v, want its deadline 90 min out", jobs)
+		}
+	})
+}
+
+// A scan whose other lane's scope cannot be cleared fails before it publishes
+// its own or writes a job, so two egresses never hold a scope at once.
+func TestScanFailsWhenTheOtherLaneCannotClear(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.torScope.failClear(errors.New("read-only file system"))
+		f.runWorker()
+		sc := f.start(f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+
+		if got := f.get(sc.ID); got.Status != scan.Failed ||
+			got.Error != "Outrider could not clear the scope of the other route's egress" {
+			t.Fatalf("scan = %v %q, want failed for the other lane's scope", got.Status, got.Error)
+		}
+		if steps := f.rec.matching("publish", "submit"); len(steps) != 0 {
+			t.Fatalf("steps = %v, want no scope published and no job written", steps)
+		}
+	})
+}
+
+// The running scan keeps the nonce its Tor scope carries, which the exits a
+// Tor scan used are read by, and a direct scan keeps none.
+func TestRunningScanKeepsItsIsolation(t *testing.T) {
+	f := newFixture(t)
+	st := f.site("Shop", "https://shop.example/")
+	for route, lane := range map[scan.Route]*fakeScope{scan.RouteTor: f.torScope, scan.RouteDirect: f.scope} {
+		sc, err := f.store.Enqueue(t.Context(), st.ID, job.Safe, route, false, st.URLs, st.Hosts, names)
+		if err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		markRunning(t, f.store, sc.ID)
+		isolation, err := f.svc.Begin(t.Context(), sc)
+		if err != nil {
+			t.Fatalf("begin the %v scan: %v", route, err)
+		}
+		published := lane.last(t)
+		if published.ScanID != sc.ID || isolation != published.Isolation {
+			t.Errorf("the %v scan keeps %q, its scope %+v carries %q", route, isolation, published, published.Isolation)
+		}
+		if tor := route == scan.RouteTor; isolationText.MatchString(isolation) != tor {
+			t.Errorf("the %v scan keeps %q, want a nonce only through Tor", route, isolation)
+		}
+	}
+}
+
+// msgTorNotReady is the refusal of a Tor scan while Tor has not finished
+// bootstrapping, or cannot be asked.
+const msgTorNotReady = "Tor is not ready, so a scan through it cannot start. Tor connects to the Tor network when " +
+	"Outrider starts, which takes a few minutes. Try again then, or scan directly."
+
+// Four exits, as torcontrol reads them.
+var (
+	exitAlpha   = torcontrol.Exit{Fingerprint: "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678", Nickname: "ExitAlpha", Address: "198.51.100.23"}
+	exitBravo   = torcontrol.Exit{Fingerprint: "3C4D5E6F708192A3B4C5D6E7F8091A2B3C4D5E6F", Nickname: "ExitBravo", Address: "203.0.113.41"}
+	exitCharlie = torcontrol.Exit{Fingerprint: "9A8B7C6D5E4F30211203F4E5D6C7B8A9F0E1D2C3", Nickname: "ExitCharlie", Address: "192.0.2.77"}
+	exitDelta   = torcontrol.Exit{Fingerprint: "0F1E2D3C4B5A69788796A5B4C3D2E1F00F1E2D3C", Nickname: "ExitDelta", Address: "198.51.100.99"}
+)
+
+// T12, in the gate: a Tor scan is refused while Tor has not bootstrapped, or
+// its control socket cannot answer, and nothing is queued. A direct scan does
+// not wait for Tor.
+func TestStartRefusesTorWhenTorIsNotReady(t *testing.T) {
+	f := newFixture(t)
+	a := f.api()
+	shop := f.site("Shop", "https://shop.example/")
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"still bootstrapping", nil},
+		{"the control socket fails", errors.New("dial tor's control socket: no such file or directory")},
+	}
+	for _, c := range cases {
+		f.tor.setReady(false, c.err)
+		_, err := f.svc.Start(t.Context(), shop.ID, job.Safe, scan.RouteTor, false, nil)
+		if !errors.Is(err, scan.ErrInvalid) || err.Error() != msgTorNotReady {
+			t.Errorf("%s: Start = %v, want ErrInvalid with %q", c.name, err, msgTorNotReady)
+		}
+		wantError(t, a.do(http.MethodPost, sitePath(shop.ID), `{"level":"safe","route":"tor"}`), http.StatusBadRequest,
+			msgTorNotReady)
+	}
+	if scans, err := f.store.ListForSite(t.Context(), shop.ID); err != nil || len(scans) != 0 {
+		t.Fatalf("site has %d scans, %v, want none queued", len(scans), err)
+	}
+	if _, err := f.svc.Start(t.Context(), shop.ID, job.Safe, scan.RouteDirect, false, nil); err != nil {
+		t.Fatalf("a direct scan while Tor is not ready: Start = %v, want it queued", err)
+	}
+}
+
+// Tor can stop between the start and the worker's pickup. The worker asks
+// again before it clears, publishes or writes anything, and fails the scan
+// with no job and no scope. Its end still asks Tor for new circuits.
+func TestTorScanChecksReadinessBeforeAnyJob(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"still bootstrapping", nil},
+		{"the control socket fails", errors.New("dial tor's control socket: connection refused")},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(t)
+				sc := f.startOn(scan.RouteTor, f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+				f.tor.setReady(false, c.err)
+				f.runWorker()
+				synctest.Wait()
+
+				if got := f.get(sc.ID); got.Status != scan.Failed || got.Error != "Tor was not ready when the scan was to start" {
+					t.Fatalf("scan = %v %q, want failed for Tor not ready", got.Status, got.Error)
+				}
+				if steps := f.rec.matching("publish", "submit"); len(steps) != 0 {
+					t.Fatalf("steps = %v, want no scope published and no job written", steps)
+				}
+				steps := f.rec.matching("tor ready", "clear", "publish", "submit")
+				if len(steps) < 2 || !reflect.DeepEqual(steps[:2], []string{"tor ready", "tor ready"}) {
+					t.Fatalf("steps = %v, want the start's check, then the worker's before anything it clears", steps)
+				}
+				if got := f.rec.matching("tor newnym"); len(got) != 1 {
+					t.Fatalf("Tor got %v, want one NEWNYM at the scan's end", got)
+				}
+			})
+		})
+	}
+}
+
+// Every end of a Tor scan, completed, failed, cancelled or abandoned at the
+// worker's stop, asks Tor for new circuits once, after the Tor scope is
+// cleared, and the stop does not cut the request short.
+func TestTorScanEndsWithNewIdentity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		stop := f.runWorker()
+		st := f.site("Shop", "https://shop.example/")
+		ended := 0
+		wantNewnym := func(how string) {
+			t.Helper()
+			ended++
+			if got := f.rec.matching("tor newnym", "tor cancelled newnym"); len(got) != ended || slices.Contains(got, "tor cancelled newnym") {
+				t.Fatalf("after the %s scan Tor got %v, want %d NEWNYMs, each under a live context", how, got, ended)
+			}
+			steps := f.rec.matching("clear tor scope", "tor newnym")
+			if n := len(steps); n < 2 || steps[n-2] != "clear tor scope" || steps[n-1] != "tor newnym" {
+				t.Fatalf("after the %s scan the steps are %v, want them to end with the Tor scope's clear, then NEWNYM", how, steps)
+			}
+		}
+
+		done := f.startOn(scan.RouteTor, st.ID, job.Safe, false, nil)
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+		wantStatus(t, f.get(done.ID), scan.Completed)
+		wantNewnym("completed")
+
+		failed := f.startOn(scan.RouteTor, st.ID, job.Safe, false, nil)
+		f.endAll(job.Failed, "the tool exited with status 1")
+		f.advance(poll)
+		wantStatus(t, f.get(failed.ID), scan.Failed)
+		wantNewnym("failed")
+
+		cancelled := f.startOn(scan.RouteTor, st.ID, job.Safe, false, nil)
+		f.cancel(cancelled.ID)
+		f.endAll(job.Cancelled, "")
+		f.advance(poll)
+		wantStatus(t, f.get(cancelled.ID), scan.Cancelled)
+		wantNewnym("cancelled")
+
+		abandoned := f.startOn(scan.RouteTor, st.ID, job.Safe, false, nil)
+		stop()
+		wantStatus(t, f.get(abandoned.ID), scan.Running)
+		wantNewnym("abandoned")
+	})
+}
+
+// While a Tor scan runs, the worker reads its exits every ExitSample by the
+// nonce its scope carries, and once more at its end. The view lists each exit
+// once, in the order first seen. The nonce reaches no log line and no table.
+func TestTorScanRecordsExits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logs := captureLogs(t)
+		f := newFixture(t)
+		f.runWorker()
+		a := f.api()
+		sc := f.startOn(scan.RouteTor, f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+		nonce := f.torScope.last(t).Isolation
+
+		f.tor.setExits([]torcontrol.Exit{exitAlpha, exitBravo}, nil)
+		f.advance(exitSample)
+		if got, want := a.view(sc.ID).Exits, exitsJSON(exitAlpha, exitBravo); !reflect.DeepEqual(got, want) {
+			t.Fatalf("after the first sample the exits = %+v, want %+v", got, want)
+		}
+		f.tor.setExits([]torcontrol.Exit{exitBravo, exitCharlie}, nil)
+		f.advance(exitSample)
+		if got, want := a.view(sc.ID).Exits, exitsJSON(exitAlpha, exitBravo, exitCharlie); !reflect.DeepEqual(got, want) {
+			t.Fatalf("after the second sample the exits = %+v, want %+v", got, want)
+		}
+
+		f.tor.setExits([]torcontrol.Exit{exitCharlie, exitDelta}, nil)
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+		v := a.view(sc.ID)
+		if want := exitsJSON(exitAlpha, exitBravo, exitCharlie, exitDelta); v.Status != "completed" || !reflect.DeepEqual(v.Exits, want) {
+			t.Fatalf("once ended, the view = %+v, want completed with exits %+v", v, want)
+		}
+		asked := f.tor.asked()
+		if len(asked) != 3 {
+			t.Fatalf("Exits was asked %d times, want two samples and the end's read", len(asked))
+		}
+		for _, isolation := range asked {
+			if isolation != nonce {
+				t.Errorf("Exits was asked for %q, want the scope's nonce %q", isolation, nonce)
+			}
+		}
+		if strings.Contains(logs.String(), nonce) {
+			t.Error("a log line holds the scan's nonce")
+		}
+		assertNotStored(t, f.db, nonce)
+	})
+}
+
+// A read of the exits that fails is logged once for each change of error,
+// and the scan runs on to its end.
+func TestExitSamplingFailureDoesNotStopTheScan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logs := captureLogs(t)
+		f := newFixture(t)
+		f.runWorker()
+		a := f.api()
+		sc := f.startOn(scan.RouteTor, f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+		const msg = "cannot record the exits of the scan's circuits"
+		logged := func(want int) {
+			t.Helper()
+			if n := withMessage(logs.records(t), msg); n != want {
+				t.Fatalf("%q logged %d times, want %d", msg, n, want)
+			}
+		}
+
+		gone := errors.New("dial tor's control socket: connection refused")
+		f.tor.setExits(nil, gone)
+		f.advance(3 * exitSample)
+		wantStatus(t, f.get(sc.ID), scan.Running)
+		logged(1)
+		internal := errors.New("getinfo circuit-status: tor answered 551 Internal error")
+		f.tor.setExits(nil, internal)
+		f.advance(exitSample)
+		logged(2)
+		f.tor.setExits([]torcontrol.Exit{exitAlpha}, nil)
+		f.advance(exitSample)
+		if got, want := a.view(sc.ID).Exits, exitsJSON(exitAlpha); !reflect.DeepEqual(got, want) {
+			t.Fatalf("after a read that worked the exits = %+v, want %+v", got, want)
+		}
+		// The same error after a read that worked is news again.
+		f.tor.setExits(nil, internal)
+		f.advance(exitSample)
+		logged(3)
+
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+		wantStatus(t, f.get(sc.ID), scan.Completed)
+		for _, rec := range logs.records(t) {
+			if rec["msg"] == msg && (rec["level"] != "WARN" || rec["scan_id"] != float64(sc.ID)) {
+				t.Errorf("log line %v, want a warning with the scan's id", rec)
+			}
+		}
+	})
+}
+
+// A direct scan never asks Tor anything, and its view's exits are an empty
+// list.
+func TestDirectScanNeverTouchesTor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		a := f.api()
+		sc := f.start(f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+		f.advance(2 * exitSample)
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+		wantStatus(t, f.get(sc.ID), scan.Completed)
+		if n := f.tor.callCount(); n != 0 {
+			t.Fatalf("a direct scan made %d calls to Tor, want none", n)
+		}
+		if body := a.do(http.MethodGet, scanPath(sc.ID), "").Body.String(); !strings.Contains(body, `"exits":[]`) {
+			t.Fatalf("the direct scan's view = %s, want an empty exits list", body)
+		}
+	})
+}
+
+func TestNewServiceRefusesANonPositiveExitSample(t *testing.T) {
+	for _, d := range []time.Duration{0, -exitSample} {
+		cfg := testConfig
+		cfg.ExitSample = d
+		svc, err := scan.NewService(nil, nil, nil, nil, someLanes(), idleTor(), cfg)
+		if err == nil || svc != nil || !strings.Contains(err.Error(), "ExitSample") {
+			t.Errorf("ExitSample %v: NewService = %v, %v, want an error naming ExitSample", d, svc, err)
+		}
+	}
 }

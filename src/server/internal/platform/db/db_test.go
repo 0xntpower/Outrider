@@ -309,6 +309,28 @@ func TestMigrateRebuildingATableKeepsItsChildren(t *testing.T) {
 	}
 }
 
+// A scan an earlier build stored, before scans had a route, went out from the
+// host's own address, and reads as direct once the database is migrated.
+func TestScanFromBeforeRoutesReadsAsDirect(t *testing.T) {
+	d := open(t)
+	initSQL, err := os.ReadFile("migrations/0001_init.sql")
+	if err != nil {
+		t.Fatalf("read the first migration: %v", err)
+	}
+	if err := db.MigrateFS(t.Context(), d, fstest.MapFS{"0001_init.sql": {Data: initSQL}}); err != nil {
+		t.Fatalf("MigrateFS 0001: %v", err)
+	}
+	exec(t, d, `INSERT INTO sites (id, name, created_at) VALUES (1, 'shop', 1)`)
+	exec(t, d, `INSERT INTO scans (id, site_id, level, has_session, urls, hosts, status, queued_at)
+		VALUES (1, 1, 'safe', 0, '[]', 'shop.example', 'completed', 1)`)
+	if err := db.Migrate(t.Context(), d); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	if got := strs(t, d, `SELECT route FROM scans WHERE id = 1`); !slices.Equal(got, []string{"direct"}) {
+		t.Fatalf("the earlier scan's route = %v, want direct", got)
+	}
+}
+
 func TestMigrateFailsAMigrationThatLeavesAnOrphan(t *testing.T) {
 	d := open(t)
 	fsys := fstest.MapFS{
@@ -363,7 +385,7 @@ func TestSchemaHasEveryTable(t *testing.T) {
 		"site_urls": {"site_id", "position", "url"},
 		"scans": {
 			"id", "site_id", "level", "has_session", "urls", "hosts", "status", "error",
-			"queued_at", "started_at", "finished_at",
+			"queued_at", "started_at", "finished_at", "route",
 		},
 		"scanner_runs": {"scan_id", "scanner", "state", "phase", "version", "error", "started_at", "finished_at"},
 		"findings": {
@@ -372,6 +394,7 @@ func TestSchemaHasEveryTable(t *testing.T) {
 		},
 		"dismissals":          {"site_id", "fingerprint", "reason", "created_at"},
 		"refusals":            {"scan_id", "host", "port", "reason"},
+		"scan_exits":          {"scan_id", "fingerprint", "nickname", "address", "first_seen"},
 		"secret_keys":         {"name", "value", "created_at"},
 		"spent_confirmations": {"mac", "expires_at"},
 		"schema_migrations":   {"version", "applied_at"},
@@ -399,6 +422,8 @@ func TestSchemaRefusesTextOutsideItsForms(t *testing.T) {
 		`INSERT INTO scans (site_id, level, has_session, urls, hosts, status, queued_at) VALUES (1, 'loud', 0, '[]', '', 'queued', 1)`,
 		`INSERT INTO scans (site_id, level, has_session, urls, hosts, status, queued_at) VALUES (1, 'safe', 0, '[]', '', 'paused', 1)`,
 		`INSERT INTO scans (site_id, level, has_session, urls, hosts, status, queued_at) VALUES (1, 'safe', 2, '[]', '', 'queued', 1)`,
+		`INSERT INTO scans (site_id, level, has_session, urls, hosts, status, queued_at, route) VALUES (1, 'safe', 0, '[]', '', 'queued', 1, 'onion')`,
+		`INSERT INTO scans (site_id, level, has_session, urls, hosts, status, queued_at, route) VALUES (1, 'safe', 0, '[]', '', 'queued', 1, NULL)`,
 		// STRICT: a timestamp bound as text, as the driver binds a time.Time.
 		`INSERT INTO scans (site_id, level, has_session, urls, hosts, status, queued_at) VALUES (1, 'safe', 0, '[]', '', 'queued', '2026-12-03 10:00:00')`,
 		// A site that does not exist.
@@ -426,9 +451,11 @@ func TestDeletingASiteDeletesEverythingUnderIt(t *testing.T) {
 		VALUES (1, 'f', 'zap', '10038', 'shop.example', 'CSP', 'medium', '[]', '[]', 0, 0)`)
 	exec(t, d, `INSERT INTO dismissals (site_id, fingerprint, created_at) VALUES (1, 'f', 1)`)
 	exec(t, d, `INSERT INTO refusals (scan_id, host, port, reason) VALUES (1, '10.0.0.1', 443, 'private')`)
+	exec(t, d, `INSERT INTO scan_exits (scan_id, fingerprint, nickname, address, first_seen)
+		VALUES (1, 'A1B2C3D4E5F60718293A4B5C6D7E8F9012345678', 'ExitAlpha', '198.51.100.23', 1)`)
 
 	exec(t, d, `DELETE FROM sites WHERE id = 1`)
-	for _, table := range []string{"site_urls", "scans", "scanner_runs", "findings", "dismissals", "refusals"} {
+	for _, table := range []string{"site_urls", "scans", "scanner_runs", "findings", "dismissals", "refusals", "scan_exits"} {
 		if n := count(t, d, `SELECT count(*) FROM `+table); n != 0 {
 			t.Errorf("%d rows left in %s after their site was deleted", n, table)
 		}
