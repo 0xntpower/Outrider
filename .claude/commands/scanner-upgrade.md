@@ -261,13 +261,14 @@ For each scanner that moves:
    and `ARG WORDLIST_ATTACK_SHA256` to the same three values.
 
    When ZAP moves, check what its step reads to tell a run that ended short
-   (`short` in `src/server/internal/scanner/zap/zap.go`): the `zap.log` lines
-   ZAP's core `Scanner` and `HostProcess` write, as `scanEnded`,
-   `scanStopped` and `hostEnded` match them, and the pscan add-on's
-   `ExtensionPassiveScan2.getRecordsToScan()`, which the plan's script calls.
-   Read both in the new release's source. A scan whose end no longer matches
-   fails the contract test as timed out, but a host line in a new shape only
-   hides an active scan cut at its limit, which no contract job reaches.
+   (`short` in `src/server/internal/scanner/zap/short.go`): the `zap.log`
+   lines ZAP's core `Scanner` and `HostProcess` write, as `scanEnded`,
+   `scanStopped`, `hostEnded` and `ruleStopped` (in `zap.go`) match them,
+   and the pscan add-on's `ExtensionPassiveScan2.getRecordsToScan()`, which
+   the plan's script calls. Read both in the new release's source. A scan
+   whose end no longer matches fails the contract test as timed out, but a
+   host or rule line in a new shape only hides an active scan cut at its
+   limit or a rule it stopped, which no contract job reaches.
 
    A tool moves as a scanner does, whenever it has a newer release, whether
    or not its scanner moves. Take its newest release by its own channel rule,

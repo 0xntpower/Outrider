@@ -118,6 +118,7 @@ func TestCreateScanValidates(t *testing.T) {
 	a := f.api()
 	secure := f.site("Shop", "https://shop.example/")
 	mixed := f.site("Blog", "https://blog.example/", "http://blog.example:8080/feed")
+	signoff := f.site("Corp", "https://corp.example/", "https://corp.example/release-signoff/")
 	const secret = "s3ss10n-Value-7f3a9c"
 	const (
 		noLevel   = "Choose the scan's level, safe or attack."
@@ -149,6 +150,10 @@ func TestCreateScanValidates(t *testing.T) {
 			`{"level":"safe","headers":[{"name":"Cookie","value":"sid=` + secret + `"}]}`,
 			http.StatusBadRequest, "A scan with a session runs over HTTPS only, and the site has plain HTTP URLs: " +
 				mixed.URLs[1] + ". Change them to https, or start the scan without a session."},
+		{"a session on a site with a URL on a logout path", sitePath(signoff.ID),
+			`{"level":"safe","headers":[{"name":"Cookie","value":"sid=` + secret + `"}]}`,
+			http.StatusBadRequest, "A scan with a session never requests a logout path, and these start URLs are on one: " +
+				signoff.URLs[1] + ". Start the scan without a session, or from URLs off that path."},
 		{"a body that is not JSON", sitePath(secure.ID), `{"level":`, http.StatusBadRequest,
 			"the request body is not valid JSON"},
 		{"a field the request does not take", sitePath(secure.ID), `{"level":"safe","rate":5000}`,
@@ -169,10 +174,31 @@ func TestCreateScanValidates(t *testing.T) {
 			wantError(t, rec, tc.status, tc.msg)
 		})
 	}
-	for _, st := range []int64{secure.ID, mixed.ID} {
+	for _, st := range []int64{secure.ID, mixed.ID, signoff.ID} {
 		if scans, err := f.store.ListForSite(t.Context(), st); err != nil || len(scans) != 0 {
 			t.Fatalf("site %d has %d scans, %v, want none queued", st, len(scans), err)
 		}
+	}
+}
+
+// A session job never requests a URL on a logout path, so a session scan
+// whose start URL is on one would leave that URL's app out of ZAP and the
+// crawl and still read complete. Start refuses it, and takes the same site
+// without a session and a session scan of a site's root.
+func TestSessionScanOffALogoutPathOnly(t *testing.T) {
+	f := newFixture(t)
+	a := f.api()
+	signoff := f.site("Corp", "https://corp.example/release-signoff/")
+	root := f.site("Shop", "https://corp.example/")
+	session := `"headers":[{"name":"Cookie","value":"sid=1"}]`
+	wantError(t, a.do(http.MethodPost, sitePath(signoff.ID), `{"level":"safe",`+session+`}`), http.StatusBadRequest,
+		"A scan with a session never requests a logout path, and these start URLs are on one: "+
+			signoff.URLs[0]+". Start the scan without a session, or from URLs off that path.")
+	if sc := decode[scan.Scan](t, a.do(http.MethodPost, sitePath(signoff.ID), `{"level":"safe"}`), http.StatusCreated); sc.HasSession {
+		t.Fatalf("the scan without a session answered %+v", sc)
+	}
+	if sc := decode[scan.Scan](t, a.do(http.MethodPost, sitePath(root.ID), `{"level":"safe",`+session+`}`), http.StatusCreated); !sc.HasSession {
+		t.Fatalf("the session scan of the root answered %+v", sc)
 	}
 }
 
