@@ -2571,6 +2571,70 @@ func TestCancelWhileTorIsDownEndsCancelled(t *testing.T) {
 	})
 }
 
+// The worker's log lines about Tor's readiness mid-scan, word for word.
+const (
+	logTorDown      = "Tor is not ready mid-scan, and the scan fails if it stays so"
+	logTorBack      = "Tor is ready again"
+	logTorDownAtEnd = "Tor was still not ready when the scan ended"
+	logAskFailed    = "cannot ask Tor whether it is ready"
+)
+
+// While Tor is down the worker asks every ExitSample, and logs once when an
+// outage starts, with the ask's error, and once when it ends, Tor back or the
+// scan over, never once an ask: T12's hand run logged a line every 15 s.
+func TestTorDownIsLoggedOnceAnOutage(t *testing.T) {
+	refused := errors.New("dial tor's control socket: connection refused")
+	logged := func(t *testing.T, logs *logBuffer, want map[string]int) {
+		t.Helper()
+		recs := logs.records(t)
+		for msg, n := range want {
+			if got := withMessage(recs, msg); got != n {
+				t.Errorf("%q logged %d times, want %d", msg, got, n)
+			}
+		}
+	}
+	t.Run("back, then down as the scan ends", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			logs := captureLogs(t)
+			f := newFixture(t)
+			f.runWorker()
+			sc := f.startOn(scan.RouteTor, f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+
+			f.tor.setReady(false, refused)
+			f.advance(time.Minute)
+			logged(t, logs, map[string]int{logTorDown: 1, logAskFailed: 0, logTorBack: 0})
+			for _, rec := range logs.records(t) {
+				if rec["msg"] == logTorDown && (rec["level"] != "WARN" || rec["scan_id"] != float64(sc.ID) ||
+					rec["error"] != refused.Error()) {
+					t.Errorf("the outage's start is logged as %v, want a warning with the scan's id and the error", rec)
+				}
+			}
+			f.tor.setReady(true, nil)
+			f.advance(2 * exitSample)
+			logged(t, logs, map[string]int{logTorDown: 1, logTorBack: 1})
+
+			f.tor.setReady(false, nil)
+			f.advance(2 * exitSample)
+			f.endAll(job.Completed, "")
+			f.advance(poll)
+			wantStatus(t, f.get(sc.ID), scan.Completed)
+			logged(t, logs, map[string]int{logTorDown: 2, logTorBack: 1, logTorDownAtEnd: 1, logAskFailed: 0})
+		})
+	})
+	t.Run("down until the scan fails", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			logs := captureLogs(t)
+			f := newFixture(t)
+			f.runWorker()
+			sc := f.startOn(scan.RouteTor, f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+			f.tor.setReady(false, refused)
+			f.advance(exitSample + torDownLimit)
+			wantStatus(t, f.get(sc.ID), scan.Failed)
+			logged(t, logs, map[string]int{logTorDown: 1, logTorBack: 0, logTorDownAtEnd: 1, logAskFailed: 0})
+		})
+	})
+}
+
 func TestNewServiceRefusesANonPositiveExitSample(t *testing.T) {
 	for _, d := range []time.Duration{0, -exitSample} {
 		cfg := testConfig

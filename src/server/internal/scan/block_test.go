@@ -428,7 +428,7 @@ func TestUnansweredShareWarnsOnBothRoutes(t *testing.T) {
 		{"walls and no answers both", job.Answers{Total: 100, Blocked: 60, Requests: 1200, Unanswered: 1000},
 			"zap met a challenge or a wall status in 60% of its 100 answers. zap got no answer to 83% of its 1200 requests."},
 		{"just under half", job.Answers{Total: 9, Requests: 1200, Unanswered: 599}, ""},
-		{"49 requests, none answered", job.Answers{Requests: 49, Unanswered: 49}, ""},
+		{"49 requests, 40 unanswered", job.Answers{Total: 9, Requests: 49, Unanswered: 40}, ""},
 		{"9 kept of 4760, 47 unanswered", job.Answers{Total: 9, Requests: 4760, Unanswered: 47}, ""},
 		{"no request counts", job.Answers{Total: 9}, ""},
 		{"more unanswered than requests", job.Answers{Total: 1000, Blocked: 700, Requests: 10, Unanswered: 20}, ""},
@@ -458,6 +458,53 @@ func TestUnansweredShareWarnsOnBothRoutes(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A run that got no answer at all ends failed in the runner (feroxbuster's
+// Findings, TestFindingsFailARunThatGotNoAnswer), and a run that failed is
+// left out of the comparison: what its scanner found in the baseline is
+// neither fixed nor listed, never read as gone. Its one unanswered request is
+// under the share rule's floor, so the run's failure, not a blocked warning,
+// says it reached nothing.
+func TestARunThatGotNoAnswerNeverMakesFindingsFixed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		a := f.api()
+		st := f.site("Shop", shopURL)
+		backup := fnd(zap.Name, "sensitive-file", "shop.example", shopURL+"backup.zip")
+		base := f.start(st.ID, job.Safe, false, nil)
+		f.dir(zap.Name).end(t, job.Completed, "", backup)
+		f.dir(nuclei.Name).end(t, job.Completed, "")
+		f.dir(testssl.Name).end(t, job.Completed, "")
+		f.advance(poll)
+		wantStatus(t, f.get(base.ID), scan.Completed)
+
+		const msg = "read the tool's findings: feroxbuster got no answer from the site"
+		dead := f.start(st.ID, job.Safe, false, nil)
+		z := f.dir(zap.Name)
+		z.mu.Lock()
+		z.found, z.hasFound = nil, true
+		z.mu.Unlock()
+		z.write(t, job.Status{
+			State: job.Failed, Error: msg,
+			Observed: &job.Observations{Answers: &job.Answers{Requests: 1, Unanswered: 1}},
+		})
+		f.dir(nuclei.Name).end(t, job.Completed, "")
+		f.dir(testssl.Name).end(t, job.Completed, "")
+		f.advance(poll)
+
+		got := f.get(dead.ID)
+		wantStatus(t, got, scan.Completed)
+		if r := wantRun(t, got, zap.Name, scan.RunFailed); r.Error != msg {
+			t.Errorf("zap run error = %q, want %q", r.Error, msg)
+		}
+		wantNotBlocked(t, got)
+		v := a.findings(dead.ID)
+		if !v.HasBaseline || v.BaselineScanID != base.ID || len(v.Fixed) != 0 || len(v.Findings) != 0 {
+			t.Fatalf("findings view = %+v, want baseline %d with nothing fixed", v, base.ID)
+		}
+	})
 }
 
 // A total challenge can leave a scanner few answers, ZAP about 5, every one a

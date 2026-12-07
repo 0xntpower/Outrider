@@ -938,6 +938,51 @@ func TestObserveCountsTheRequestsThatGotNoAnswer(t *testing.T) {
 	}
 }
 
+// T12, live: feroxbuster whose route is dead before its first request exits
+// 0 at once, printing "Could not connect to any target provided" on stderr,
+// and its results hold its configuration and statistics alone. The fixture is
+// that run of the 0.3.0 image through a proxy nothing listens on: 1 request,
+// 1 error. A finished run that sent requests and got no answer to any reached
+// nothing of the site, so Findings fails it, whatever the count, and the
+// runner then ends the run failed (TestRunnerFindingsError in the runner),
+// whose findings a comparison never takes as fixed. Its counts still go on the
+// status.
+func TestFindingsFailARunThatGotNoAnswer(t *testing.T) {
+	dead := fixture(t, "route_dead_at_start.jsonl")
+	if stats := statistics(t, dead); stats["requests"] != 1.0 || stats["errors"] != 1.0 {
+		t.Fatalf("the fixture's statistics %v, want 1 request, 1 error", stats)
+	}
+	allLost := `{"type":"statistics","requests":4751,"errors":4751,"timeouts":4751}` + "\n"
+	for name, results := range map[string]string{"dead at the start": dead, "every request timed out": allLost} {
+		found, err := feroxbuster.New().Findings(t.Context(), testJob(job.Safe, "https://site.example/"), workWithResults(t, results))
+		if err == nil || err.Error() != "feroxbuster got no answer from the site" || len(found) != 0 {
+			t.Errorf("%s: Findings = %+v, %v, want no findings and the error that it got no answer", name, found, err)
+		}
+	}
+	if got, want := observe(t, workWithResults(t, dead)), (job.Answers{Requests: 1, Unanswered: 1}); got != want {
+		t.Errorf("Observe = %+v, want %+v", got, want)
+	}
+}
+
+// A run that got some answers, however few, is no run that reached nothing:
+// its findings and counts stay as they were, and the server's share rule
+// judges its unanswered requests. So does a run that made no request, and a
+// stopped run, which writes no statistics.
+func TestFindingsKeepARunThatGotSomeAnswers(t *testing.T) {
+	for name, results := range map[string]string{
+		"10 answers of 30 requests": `{"type":"statistics","requests":30,"errors":20,"status_404s":10}` + "\n",
+		"the start URL kept, every other request lost": response(t, "https://site.example/", 200, nil) +
+			`{"type":"statistics","requests":30,"errors":29}` + "\n",
+		"no request":             `{"type":"statistics","requests":0,"errors":0}` + "\n",
+		"stopped, no statistics": `{"type":"configuration","headers":{}}` + "\n",
+	} {
+		found, err := feroxbuster.New().Findings(t.Context(), testJob(job.Safe, "https://site.example/"), workWithResults(t, results))
+		if err != nil || len(found) != 0 {
+			t.Errorf("%s: Findings = %+v, %v, want no findings and no error", name, found, err)
+		}
+	}
+}
+
 // Carried risk 2: the fixture's site answered as a small site does, a 404
 // to each path it lacks, until its 4,600th request, then every request with
 // a 403 challenge page, as a WAF that starts blocking in the middle of a
