@@ -42,6 +42,7 @@ func (t tool) describe() *mcp.Tool {
 		Name:        t.name,
 		Description: t.description,
 		InputSchema: t.schema,
+		Meta:        mcp.Meta{"anthropic/maxResultSizeChars": maxResultChars},
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    t.hints.readOnly,
 			DestructiveHint: new(t.hints.destructive),
