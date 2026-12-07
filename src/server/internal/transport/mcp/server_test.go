@@ -164,7 +164,8 @@ func TestAPanicInAToolIsAToolError(t *testing.T) {
 }
 
 func TestAnswerOverBudgetIsRefusedNotCut(t *testing.T) {
-	res, err := mcptransport.Answer("x", strings.Repeat("a", 70<<10))
+	// With its quotes, the answer is 70 KiB exactly.
+	res, err := mcptransport.Answer("x", strings.Repeat("a", 70<<10-2))
 	if err != nil {
 		t.Fatalf("answer: %v", err)
 	}
@@ -198,5 +199,24 @@ func TestTheConfirmationKeyNeverPrints(t *testing.T) {
 		if !strings.Contains(got, "[redacted]") || slices.ContainsFunc(spellings, func(s string) bool { return strings.Contains(got, s) }) {
 			t.Errorf("%s prints %s, want the key as [redacted]", how, got)
 		}
+	}
+}
+
+func TestAnswerOverBudgetRoundsItsSizeUp(t *testing.T) {
+	// With its quotes, a string of n-2 letters encodes to n bytes.
+	sized := func(n int) *mcp.CallToolResult {
+		t.Helper()
+		res, err := mcptransport.Answer("x", strings.Repeat("a", n-2))
+		if err != nil {
+			t.Fatalf("answer: %v", err)
+		}
+		return res
+	}
+	if res := sized(64 << 10); res.IsError {
+		t.Fatalf("an answer of exactly 64 KiB was refused: %s", text(t, res))
+	}
+	res := sized(64<<10 + 1)
+	if got := text(t, res); !res.IsError || !strings.Contains(got, "answered 65 KiB, over the 64 KiB") {
+		t.Fatalf("an answer a byte over 64 KiB says %q, want it refused as 65 KiB", got)
 	}
 }
