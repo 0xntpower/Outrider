@@ -9,6 +9,10 @@ against deploy/scanners/<name>/expect.toml, which reads
 
     takes_session = false   # optional, default true
 
+    [observed]              # optional
+    certificates = true     # optional, default false
+    answers = true          # optional, default false
+
     [safe]
     rules = ["<rule id>", ...]
     paths = ["/api/js-only"]  # optional
@@ -26,7 +30,9 @@ asked for each of paths, submitted no form at Safe, sent the session on every
 request nginx did not reject with 400 and requested no logout path when the
 scanner takes one, and with rate_check, never sent more than rate + 1
 requests in one second, or with rate_burst, ceil(rate * rate_burst) when
-that is more. And egress must have
+that is more. [observed] names what its final status must carry besides the
+findings: with certificates, at least one certificate the site served, and
+with answers, answers with a total above zero. And egress must have
 refused no host but the test target and the third-party host its home page
 loads a stylesheet from.
 
@@ -117,9 +123,11 @@ LEVELS = (
     Level(name="attack", scan_id=2, allow_oob=True, budget_s=40 * 60.0),
 )
 
-# The keys expect.toml may hold, at its top level and in a level's table. Any
-# other is refused, since a misspelt one would turn its check off unseen.
-_FILE_KEYS = frozenset({"takes_session", *(level.name for level in LEVELS)})
+# The keys expect.toml may hold, at its top level, in [observed] and in a
+# level's table. Any other is refused, since a misspelt one would turn its
+# check off unseen.
+_FILE_KEYS = frozenset({"takes_session", "observed", *(level.name for level in LEVELS)})
+_OBSERVED_KEYS = frozenset({"certificates", "answers"})
 _LEVEL_KEYS = frozenset({"rules", "paths", "rate", "rate_check", "rate_burst"})
 
 
@@ -141,23 +149,39 @@ class LevelExpectation:
 
 
 @dataclass(frozen=True, slots=True)
+class Observed:
+    """What each job's final status must carry besides the findings, as
+    expect.toml's [observed] table gives it: with certificates, at least one
+    certificate the site served, and with answers, answers with a total
+    above zero."""
+
+    certificates: bool = False
+    answers: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class Expectations:
     """A scanner's expect.toml. takes_session says whether every request its
-    jobs send carries the session, and levels holds each level's table by
-    level name."""
+    jobs send carries the session, levels holds each level's table by level
+    name, and observed what each job's final status must carry."""
 
     takes_session: bool
     levels: dict[str, LevelExpectation]
+    observed: Observed = Observed()
 
 
 @dataclass(frozen=True, slots=True)
 class JobStatus:
-    """What `outrider-runner status` prints, as far as the test reads it."""
+    """What `outrider-runner status` prints, as far as the test reads it:
+    certificates is how many certificates its observations hold, and
+    answers the total of their answers, each 0 when they hold none."""
 
     job_id: str
     state: str
     phase: str
     error: str
+    certificates: int = 0
+    answers: int = 0
 
 
 def run_contract(root: Path, version: str, names: Sequence[str]) -> bool:
@@ -215,7 +239,22 @@ def load_expectations(root: Path, name: str) -> Expectations:
     levels = {
         level.name: _level_expectation(rel, level.name, doc.get(level.name)) for level in LEVELS
     }
-    return Expectations(takes_session=takes_session, levels=levels)
+    observed = _observed(rel, doc.get("observed", {}))
+    return Expectations(takes_session=takes_session, levels=levels, observed=observed)
+
+
+def _observed(rel: str, table: object) -> Observed:
+    """The [observed] table of the expect.toml at rel, as load_expectations
+    reads it."""
+    if not _is_object(table):
+        msg = f"{rel}: observed must be a table"
+        raise ValueError(msg)
+    where = "[observed]"
+    _refuse_unknown_keys(rel, where, table, _OBSERVED_KEYS)
+    return Observed(
+        certificates=_flag(rel, f"{where} certificates", table.get("certificates", False)),
+        answers=_flag(rel, f"{where} answers", table.get("answers", False)),
+    )
 
 
 def _level_expectation(rel: str, name: str, table: object) -> LevelExpectation:
@@ -297,11 +336,17 @@ def parse_status(doc: str) -> JobStatus:
     if not isinstance(job_id, str) or not job_id or not isinstance(state, str) or not state:
         msg = f"the status has no job_id and state: {doc.strip()}"
         raise ValueError(msg)
+    observed = fields.get("observed")
+    seen = observed if _is_object(observed) else {}
+    certificates, answers = seen.get("certificates"), seen.get("answers")
+    total = answers.get("total") if _is_object(answers) else None
     return JobStatus(
         job_id=job_id,
         state=state,
         phase=phase if isinstance(phase, str) else "",
         error=error if isinstance(error, str) else "",
+        certificates=len(certificates) if _is_list(certificates) else 0,
+        answers=total if isinstance(total, int) and not isinstance(total, bool) else 0,
     )
 
 
@@ -340,6 +385,18 @@ def compare(expected: Sequence[str], status: JobStatus, rules: Collection[str]) 
         error = f": {status.error}" if status.error else ""
         problems.append(f"the job ended {status.state}{error}")
     problems.extend(f"no finding of rule {rule}" for rule in expected if rule not in rules)
+    return problems
+
+
+def observation_problems(expected: Observed, status: JobStatus) -> list[str]:
+    """How one job's final status falls short of what expected names: no
+    certificate the site served, or no answers counted. Empty when it
+    passed."""
+    problems: list[str] = []
+    if expected.certificates and status.certificates < 1:
+        problems.append("the job's final status holds no certificate the site served")
+    if expected.answers and status.answers < 1:
+        problems.append("the job's final status counts no answers")
     return problems
 
 
@@ -545,8 +602,9 @@ def _run_level(
 ) -> bool:
     """Clear the test target's request log, write level's scope, and run
     name's job at level to its end with a session of its own. Then check its
-    findings, the requests the test target logged and the hosts egress
-    refused against expected, and report every problem together."""
+    findings, what its final status observed, the requests the test target
+    logged and the hosts egress refused against expected, and report every
+    problem together."""
     service = f"outrider-{name}"
     expect = expected.levels[level.name]
     session = f"contract-{secrets.token_hex(_SESSION_BYTES)}"
@@ -569,6 +627,7 @@ def _run_level(
     output.detail(request_summary(level, expect, requests, refused))
     problems = [
         *compare(expect.rules, status, rules),
+        *observation_problems(expected.observed, status),
         *request_problems(
             level,
             expect,

@@ -5,7 +5,8 @@
 // host and port among the job's https URLs, one after the other. Every
 // connection goes through egress, which also resolves the hosts' names, since
 // the scan network resolves none. Each host's results land in a flat JSON
-// file of their own in the work directory.
+// file of their own in the work directory, which Findings reads, and Observe
+// for the certificates each host served.
 //
 // testssl.sh sends no session and takes no rate, so a job's Headers and Rate
 // are unused, and a Safe job runs as an Attack job does.
@@ -14,6 +15,8 @@ package testssl
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -79,6 +82,11 @@ var (
 	sectionLine = regexp.MustCompile(`^ (Testing|Running|Checking|Rating)( .*?) *$`)
 	// versionLine is the line of testssl.sh's banner that names its version.
 	versionLine = regexp.MustCompile(`testssl\.sh version (\S+)`)
+	// servedFingerprint matches the id of the SHA-256 fingerprint of a
+	// certificate a host served: cert_fingerprintSHA256 when it served one,
+	// with " <hostCert#n>" after it for each of several. The ids of its
+	// intermediates' fingerprints start with intermediate_.
+	servedFingerprint = regexp.MustCompile(`^cert_fingerprintSHA256(?: <hostCert#[1-9][0-9]*>)?$`)
 )
 
 // Adapter runs testssl.sh for the runner. It holds no state, so it is safe
@@ -210,20 +218,17 @@ func (Adapter) Findings(ctx context.Context, j job.Job, work string) ([]finding.
 	if err != nil {
 		return nil, err
 	}
-	files, err := os.ReadDir(work)
+	files, err := resultsFiles(work)
 	if err != nil {
-		return nil, fmt.Errorf("list the results: %w", err)
+		return nil, err
 	}
 	var (
 		found  []finding.Finding
 		errs   []error
 		tested = make(map[string]bool, len(targets))
 	)
-	for _, f := range files {
-		if !f.Type().IsRegular() || filepath.Ext(f.Name()) != ".json" {
-			continue
-		}
-		entries, readErr := readResults(filepath.Join(work, f.Name()))
+	for _, path := range files {
+		entries, readErr := readResults(path)
 		hostFound, hostErr := hostFindings(ctx, entries)
 		found = append(found, hostFound...)
 		errs = append(errs, readErr, hostErr)
@@ -239,6 +244,65 @@ func (Adapter) Findings(ctx context.Context, j job.Job, work string) ([]finding.
 		}
 	}
 	return found, errors.Join(errs...)
+}
+
+// Observe reads the certificates each host served from the results
+// testssl.sh left in work: one per cert_fingerprintSHA256 entry, or per
+// cert_fingerprintSHA256 <hostCert#n> entry of a host that served several,
+// on the host and port the entry is about. A results file it cannot read to
+// its end, a fingerprint that is not SHA-256 hex, or an entry on a host and
+// port that is not one of the job's targets is an error, so no list read up
+// to a cut, or holding a host that is not the job's, reaches the status. A
+// run that was stopped still closes its files, and Observe reports the
+// certificates it reached, so a job that did not complete may report fewer
+// than its hosts serve, as its Status.State shows.
+func (Adapter) Observe(_ context.Context, j job.Job, work string) (job.Observations, error) {
+	targets, err := tlsTargets(j.URLs)
+	if err != nil {
+		return job.Observations{}, err
+	}
+	ours := make(map[string]bool, len(targets))
+	for _, t := range targets {
+		ours[t] = true
+	}
+	files, err := resultsFiles(work)
+	if err != nil {
+		return job.Observations{}, err
+	}
+	var certs []job.Certificate
+	for _, path := range files {
+		entries, err := readResults(path)
+		if err != nil {
+			return job.Observations{}, err
+		}
+		for _, e := range entries {
+			if !servedFingerprint.MatchString(e.ID) {
+				continue
+			}
+			c, err := e.certificate(ours)
+			if err != nil {
+				return job.Observations{}, err
+			}
+			certs = append(certs, c)
+		}
+	}
+	return job.Observations{Certificates: certs}, nil
+}
+
+// resultsFiles returns the paths of the results files testssl.sh left in
+// work, one JSON file per host.
+func resultsFiles(work string) ([]string, error) {
+	files, err := os.ReadDir(work)
+	if err != nil {
+		return nil, fmt.Errorf("list the results: %w", err)
+	}
+	paths := make([]string, 0, len(files))
+	for _, f := range files {
+		if f.Type().IsRegular() && filepath.Ext(f.Name()) == ".json" {
+			paths = append(paths, filepath.Join(work, f.Name()))
+		}
+	}
+	return paths, nil
 }
 
 // result is one entry of testssl.sh's flat JSON results, where every value
@@ -364,6 +428,33 @@ func (e result) target() (host, port string, err error) {
 		return "", "", fmt.Errorf("an entry lacks its id, host or port: %+v", e)
 	}
 	return finding.NormalizeHost(host), e.Port, nil
+}
+
+// certificate returns e, the fingerprint of a certificate its host served,
+// as a job.Certificate, when its host and port are one of targets, each
+// host:port as tlsTargets writes it.
+func (e result) certificate(targets map[string]bool) (job.Certificate, error) {
+	host, port, err := e.target()
+	if err != nil {
+		return job.Certificate{}, err
+	}
+	target := net.JoinHostPort(host, port)
+	if !targets[target] {
+		return job.Certificate{}, fmt.Errorf("entry %s is about %s, which is not one of the job's targets", e.ID, target)
+	}
+	sum, err := hex.DecodeString(e.Finding)
+	if err != nil {
+		return job.Certificate{}, fmt.Errorf("%s: entry %s: %w", target, e.ID, err)
+	}
+	if len(sum) != sha256.Size {
+		return job.Certificate{}, fmt.Errorf("%s: entry %s holds %d bytes, not a SHA-256 fingerprint", target, e.ID, len(sum))
+	}
+	// tlsTargets writes each port as a number, and target is one of them.
+	n, err := strconv.Atoi(port)
+	if err != nil {
+		return job.Certificate{}, fmt.Errorf("%s: the port: %w", target, err)
+	}
+	return job.Certificate{Host: host, Port: n, SHA256: hex.EncodeToString(sum)}, nil
 }
 
 // finding returns e, rated severity, as a finding on https://host:port. The

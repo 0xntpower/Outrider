@@ -17,6 +17,7 @@ import (
 	"outrider/internal/finding"
 	"outrider/internal/scanner/feroxbuster"
 	"outrider/internal/scanner/job"
+	"outrider/internal/scanner/runner"
 )
 
 const proxy = "http://outrider-egress:3128"
@@ -579,9 +580,13 @@ func TestFindingsLeaveOutTheStartURL(t *testing.T) {
 	}
 }
 
-// fixture returns the named fixture, recorded from a feroxbuster 2.14.0 run
-// of the step's command through egress against the test target, through the
-// runner in a test stack, with fixtureSession as the job's session.
+// fixture returns the named fixture. Each testtarget_ fixture was recorded
+// from a feroxbuster 2.14.0 run of the step's command through egress against
+// the test target, through the runner in a test stack, with fixtureSession as
+// the job's session. Each site_ fixture was recorded from a run of the pinned
+// feroxbuster with a Safe step's flags, straight at a throwaway site on
+// http://site:8080/ with no egress and no session, which the test that reads
+// it describes.
 func fixture(t *testing.T, name string) string {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join("testdata", name))
@@ -733,6 +738,9 @@ func TestFindingsPastTheLimitKeepTheFirstAndEndShort(t *testing.T) {
 	if got, want := locations(found)["discovered-path"], []string{"https://site.example/first"}; !slices.Equal(got, want) {
 		t.Errorf("discovered %q, want %q, the path before the limit alone", got, want)
 	}
+	if got, want := observe(t, work), (job.Answers{Total: 1}); got != want {
+		t.Errorf("Observe = %+v, want %+v, the answer before the limit alone", got, want)
+	}
 	steps, err := feroxbuster.New().Steps(testJob(job.Safe, "https://site.example/"))
 	if err != nil {
 		t.Fatalf("Steps: %v", err)
@@ -749,5 +757,291 @@ func TestFindingsPastTheLimitKeepTheFirstAndEndShort(t *testing.T) {
 	}
 	if err := steps[0].Short(t.TempDir()); err != nil {
 		t.Errorf("Short with no results = %v, want none", err)
+	}
+}
+
+// The runner reaches Observe through runner.Observer alone, so a signature
+// that drifted from it would go unseen.
+var _ runner.Observer = feroxbuster.Adapter{}
+
+func observe(t *testing.T, work string) job.Answers {
+	t.Helper()
+	seen, err := feroxbuster.New().Observe(t.Context(), testJob(job.Safe, "https://site.example/"), work)
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	if seen.Answers == nil || seen.Certificates != nil {
+		t.Fatalf("Observe = %+v, want answers alone", seen)
+	}
+	return *seen.Answers
+}
+
+// statistics returns the statistics line of a fixture's results.
+func statistics(t *testing.T, results string) map[string]any {
+	t.Helper()
+	for line := range strings.Lines(results) {
+		var fields map[string]any
+		if err := json.Unmarshal([]byte(line), &fields); err != nil {
+			t.Fatal(err)
+		}
+		if fields["type"] == "statistics" {
+			return fields
+		}
+	}
+	t.Fatal("the fixture holds no statistics")
+	return nil
+}
+
+// Each response the run kept is an answer, the start URL's own among them,
+// and each 403, 429 or 503 a blocked one, but not a 502, which is egress's
+// own answer when it cannot reach the site. The Safe fixture's nine are 200s and
+// 301s. The Attack fixture adds /.git/ and /static/, which the test target
+// refuses as directories with no index. A response feroxbuster marks as its
+// wildcard is no answer of the site's.
+func TestObserveCountsFeroxbusterAnswers(t *testing.T) {
+	wildcard := response(t, "https://testtarget/app/anything", 403, map[string]any{"original_url": "https://testtarget/", "wildcard": true})
+	for name, want := range map[string]job.Answers{
+		"testtarget_safe.jsonl":   {Total: 9},
+		"testtarget_attack.jsonl": {Total: 11, Blocked: 2},
+	} {
+		if got := observe(t, workWithResults(t, fixture(t, name)+wildcard)); got != want {
+			t.Errorf("%s: Observe = %+v, want %+v", name, got, want)
+		}
+	}
+	got := observe(t, workWithResults(t, response(t, "https://site.example/a", 429, nil)+response(t, "https://site.example/b", 403, nil)+
+		response(t, "https://site.example/c", 503, nil)+response(t, "https://site.example/d", 404, nil)+
+		response(t, "https://site.example/e", 502, nil)))
+	if want := (job.Answers{Total: 5, Blocked: 3}); got != want {
+		t.Errorf("Observe = %+v, want %+v, a 429, a 403 and a 503 blocked", got, want)
+	}
+}
+
+// Ruling R4: a run the runner stopped with SIGTERM writes no statistics, but
+// every response it kept before the stop is in its results, one whole line
+// each, since feroxbuster writes and flushes each line at once. The stopped
+// fixture holds the start URL, /.git and /.git/config.
+func TestObserveCountsWhatAStoppedRunLeft(t *testing.T) {
+	results := fixture(t, "testtarget_safe_stopped.jsonl")
+	if strings.Contains(results, `"type":"statistics"`) {
+		t.Fatal("the stopped fixture holds statistics, which a run stopped with SIGTERM never writes")
+	}
+	if got, want := observe(t, workWithResults(t, results)), (job.Answers{Total: 3}); got != want {
+		t.Errorf("Observe = %+v, want %+v", got, want)
+	}
+}
+
+// Review Focus 1: a site that answers 403 to every path it does not have, as
+// S3 behind CloudFront does. The fixture's site answered its home page and
+// four of common.txt's paths with a 200, and every other path with a 403 and
+// S3's AccessDenied body. feroxbuster's probes learned that 403 as the site's
+// answer to a missing path, so its wildcard filter left all 4,747 out of its
+// results, and Observe counts none of them.
+func TestObserveFeroxbusterLeavesOutWildcardAnswers(t *testing.T) {
+	results := fixture(t, "site_403_every_missing_path.jsonl")
+	if stats := statistics(t, results); stats["status_403s"] != 4753.0 || stats["wildcards_filtered"] != 4747.0 {
+		t.Fatalf("the fixture's statistics %v, want the 4,753 403s it got, 4,747 of them filtered", stats)
+	}
+	if got, want := observe(t, workWithResults(t, results)), (job.Answers{Total: 5}); got != want {
+		t.Errorf("Observe = %+v, want %+v, no blocked answer", got, want)
+	}
+}
+
+// Carried risk 1: a site that answers every path, its start URL included,
+// with a 403 and one Cloudflare challenge page. feroxbuster's probes learn the
+// page as the site's answer to a missing path, so its filter leaves out every
+// answer, the start URL's own too, and the fixture's results hold its
+// configuration and statistics alone. feroxbuster 2.14.0 writes nothing of
+// its wildcard decisions to its results, so a run that kept no answer is
+// counted from its statistics: all 4,760 answers, every one a 403. The site
+// above kept its home page and four paths, so its 403s stay out of its
+// counts. A run the runner stopped writes no statistics, and with no answer
+// kept its counts are zero, which show nothing either way.
+func TestObserveOfASiteThatChallengesEveryPath(t *testing.T) {
+	results := fixture(t, "site_challenge_every_path.jsonl")
+	if stats := statistics(t, results); stats["status_403s"] != 4760.0 || stats["requests"] != 4760.0 || stats["resources_discovered"] != 0.0 {
+		t.Fatalf("the fixture's statistics %v, want every one of 4,760 answers a 403 and none kept", stats)
+	}
+	if got, want := observe(t, workWithResults(t, results)), (job.Answers{Total: 4760, Blocked: 4760}); got != want {
+		t.Errorf("Observe = %+v, want %+v", got, want)
+	}
+	configuration, _, _ := strings.Cut(results, "\n")
+	if got, want := observe(t, workWithResults(t, configuration+"\n")), (job.Answers{}); got != want {
+		t.Errorf("Observe of the run stopped before its statistics = %+v, want %+v", got, want)
+	}
+}
+
+// Counted from the statistics, a request that got no answer, a timeout or a
+// refused connection, is none, and a 429 or a 503 is blocked as a 403 is.
+func TestObserveCountsFromTheStatisticsWhenNothingWasKept(t *testing.T) {
+	results := `{"type":"configuration","headers":{}}` + "\n" +
+		`{"type":"statistics","requests":100,"errors":10,"timeouts":4,"status_200s":20,"status_403s":50,"status_429s":5,"status_503s":5,"wildcards_filtered":90}` + "\n"
+	if got, want := observe(t, workWithResults(t, results)), (job.Answers{Total: 90, Blocked: 60}); got != want {
+		t.Errorf("Observe = %+v, want %+v", got, want)
+	}
+	bad := `{"type":"statistics","requests":"many"}` + "\n"
+	if seen, err := feroxbuster.New().Observe(t.Context(), testJob(job.Safe, "https://site.example/"), workWithResults(t, bad)); err == nil {
+		t.Errorf("Observe = %+v, nil for statistics it cannot read", seen)
+	}
+}
+
+// Carried risk 2: the fixture's site answered as a small site does, a 404
+// to each path it lacks, until its 4,600th request, then every request with
+// a 403 challenge page, as a WAF that starts blocking in the middle of a
+// scan does. feroxbuster learned the 404 when the directory started, so it
+// kept each of the 160 challenges after it.
+func TestObserveCountsABlockedTail(t *testing.T) {
+	if got, want := observe(t, workWithResults(t, fixture(t, "site_blocked_mid_scan.jsonl"))), (job.Answers{Total: 165, Blocked: 160}); got != want {
+		t.Errorf("Observe = %+v, want %+v", got, want)
+	}
+}
+
+// The blocked tail of the same fixture is no discovery: 160 locations, or
+// thousands on a real site, of paths the WAF refused whatever they were.
+// What the run found before the block stays.
+func TestFindingsLeaveOutABlockedTail(t *testing.T) {
+	byRule := locations(findings(t, fixture(t, "site_blocked_mid_scan.jsonl")))
+	want := map[string][]string{
+		"discovered-path": {"http://site:8080/index.html", "http://site:8080/login", "http://site:8080/robots.txt"},
+		"sensitive-file":  {"http://site:8080/web.config"},
+	}
+	if !maps.EqualFunc(byRule, want, slices.Equal) {
+		t.Errorf("findings at %q, want %q", byRule, want)
+	}
+}
+
+// A block is a run of at least 50 answers in a row that are each a 403, a
+// 429 or a 503. A shorter run stays discoveries, as do refusals that answers
+// of another status break up.
+func TestFindingsKeepAShortRunOfRefusals(t *testing.T) {
+	// run returns n refusals in a row, a 429 and a 503 each fifth and a 403
+	// else.
+	run := func(prefix string, n int) (lines string, refused []string) {
+		var b strings.Builder
+		for i := range n {
+			u := "https://site.example/" + prefix + strconv.Itoa(i)
+			status := 403
+			switch i % 5 {
+			case 3:
+				status = 503
+			case 4:
+				status = 429
+			default:
+				refused = append(refused, u)
+			}
+			b.WriteString(response(t, u, status, nil))
+		}
+		return b.String(), refused
+	}
+	first, last := response(t, "https://site.example/first", 200, nil), response(t, "https://site.example/last", 200, nil)
+	short, shortRefused := run("short", 49)
+	long, _ := run("long", 50)
+	a, aRefused := run("a", 30)
+	b, bRefused := run("b", 30)
+	for name, tc := range map[string]struct {
+		results string
+		want    []string
+	}{
+		"49 in a row":            {first + short + last, slices.Concat([]string{"https://site.example/first"}, shortRefused, []string{"https://site.example/last"})},
+		"50 in a row":            {first + long + last, []string{"https://site.example/first", "https://site.example/last"}},
+		"50 in a row at the end": {first + long, []string{"https://site.example/first"}},
+		"60 with a 200 between":  {a + first + b, slices.Concat(aRefused, []string{"https://site.example/first"}, bRefused)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := locations(findings(t, tc.results))["discovered-path"]; !slices.Equal(got, tc.want) {
+				t.Errorf("discovered %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// A run that left no results, or a line Observe cannot read, gives no counts:
+// either is an error, and the status then carries no answers, never a run
+// that got none.
+func TestObserveWithoutResultsIsAnError(t *testing.T) {
+	if seen, err := feroxbuster.New().Observe(t.Context(), testJob(job.Safe, "https://site.example/"), t.TempDir()); err == nil {
+		t.Errorf("Observe = %+v, nil for a run that left no results", seen)
+	}
+	good := response(t, "https://site.example/good", 200, nil)
+	for name, line := range map[string]string{
+		"not JSON":      "{\"type\":\"response\",\"url\":\n",
+		"status a word": response(t, "https://site.example/a", 200, map[string]any{"status": "OK"}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if seen, err := feroxbuster.New().Observe(t.Context(), testJob(job.Safe, "https://site.example/"), workWithResults(t, good+line+good)); err == nil {
+				t.Errorf("Observe = %+v, nil", seen)
+			}
+		})
+	}
+}
+
+// pages returns n responses in a row, each to prefix and its number, with
+// status and the fields each changes.
+func pages(t *testing.T, prefix string, n, status int, fields func(i int) map[string]any) []string {
+	t.Helper()
+	lines := make([]string, 0, n)
+	for i := range n {
+		lines = append(lines, response(t, prefix+strconv.Itoa(i), status, fields(i)))
+	}
+	return lines
+}
+
+// A wall is taken on each host alone. Here the answers of a job's two hosts
+// are written in turn: 60 refusals on one, which would be runs of one if
+// taken together, and 60 pages of their own sizes on the other.
+func TestFindingsFindAWallOnEachHost(t *testing.T) {
+	walled := pages(t, "https://blocked.example/p", 60, 403, func(int) map[string]any { return nil })
+	served := pages(t, "https://open.example/p", 60, 200, func(i int) map[string]any { return map[string]any{"content_length": 100 + i} })
+	var b strings.Builder
+	for i := range walled {
+		b.WriteString(walled[i])
+		b.WriteString(served[i])
+	}
+	results := b.String()
+	byRule := locations(findings(t, results))
+	if got := byRule["discovered-path"]; len(got) != 60 || slices.ContainsFunc(got, func(u string) bool { return strings.Contains(u, "blocked.example") }) {
+		t.Errorf("discovered %q, want the 60 pages of open.example alone", got)
+	}
+	if got, want := observe(t, workWithResults(t, results)), (job.Answers{Total: 120, Blocked: 60}); got != want {
+		t.Errorf("Observe = %+v, want %+v", got, want)
+	}
+}
+
+// A wall served with a 200, as Imperva's, PerimeterX's and other JS
+// challenges are, is one page for every word left: 50 or more answers in a
+// row of the same status, length and word count. They count as blocked and
+// none is a finding. What the run found before the wall stays.
+func TestObserveCountsAWallServedWithA200(t *testing.T) {
+	before := pages(t, "https://site.example/p", 10, 200, func(i int) map[string]any { return map[string]any{"content_length": 300 + 7*i, "word_count": 20 + i} })
+	wall := pages(t, "https://site.example/w", 60, 200, func(int) map[string]any {
+		return map[string]any{"content_length": 2048, "word_count": 64}
+	})
+	results := strings.Join(slices.Concat(before, wall), "")
+	got := locations(findings(t, results))["discovered-path"]
+	if len(got) != 10 || slices.ContainsFunc(got, func(u string) bool { return strings.HasPrefix(u, "https://site.example/w") }) {
+		t.Errorf("discovered %q, want the 10 pages before the wall alone", got)
+	}
+	if got, want := observe(t, workWithResults(t, results)), (job.Answers{Total: 70, Blocked: 60}); got != want {
+		t.Errorf("Observe = %+v, want %+v", got, want)
+	}
+}
+
+// A site's own pages are no wall: pages of varying size, however many in a
+// row, and a redirect page that is the same for every directory, as nginx's
+// redirect of a directory to the path with a slash is.
+func TestFindingsKeepASitesOwnPages(t *testing.T) {
+	for name, lines := range map[string][]string{
+		"pages of varying size":  pages(t, "https://site.example/p", 60, 200, func(i int) map[string]any { return map[string]any{"content_length": 500 + i} }),
+		"pages of varying words": pages(t, "https://site.example/p", 60, 200, func(i int) map[string]any { return map[string]any{"word_count": 40 + i} }),
+		"one redirect page":      pages(t, "https://site.example/p", 60, 301, func(int) map[string]any { return map[string]any{"content_length": 169, "word_count": 11} }),
+	} {
+		t.Run(name, func(t *testing.T) {
+			results := strings.Join(lines, "")
+			if got := locations(findings(t, results))["discovered-path"]; len(got) != 60 {
+				t.Errorf("discovered %d paths, want all 60", len(got))
+			}
+			if got, want := observe(t, workWithResults(t, results)), (job.Answers{Total: 60}); got != want {
+				t.Errorf("Observe = %+v, want %+v", got, want)
+			}
+		})
 	}
 }

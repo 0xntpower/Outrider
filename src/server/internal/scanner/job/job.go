@@ -421,12 +421,40 @@ func (j Job) LogValue() slog.Value {
 
 // Status is what the runner reports in status.json, rewritten while the job
 // runs. Phase is a short progress text such as "spidering", Version the
-// scanner's own version, and Error the reason a job Failed.
+// scanner's own version, and Error the reason a job Failed. Observed is set
+// on a final status alone, and only by a scanner whose adapter reports what
+// it saw: nil means unreported, never that nothing was seen.
 type Status struct {
-	JobID     string    `json:"job_id"`
-	State     State     `json:"state"`
-	Phase     string    `json:"phase,omitempty"`
-	Version   string    `json:"version,omitempty"`
-	Error     string    `json:"error,omitempty"`
-	UpdatedAt time.Time `json:"updated_at"`
+	JobID     string        `json:"job_id"`
+	State     State         `json:"state"`
+	Phase     string        `json:"phase,omitempty"`
+	Version   string        `json:"version,omitempty"`
+	Error     string        `json:"error,omitempty"`
+	Observed  *Observations `json:"observed,omitempty"`
+	UpdatedAt time.Time     `json:"updated_at"`
+}
+
+// Observations is what a scanner saw of the site besides its findings,
+// reported once, on a job's final status. A job that did not complete saw
+// less than a whole run would have, and its status's State says so.
+type Observations struct {
+	// Answers counts the tool's answers, for a tool that can count them.
+	Answers *Answers `json:"answers,omitempty"`
+	// Certificates are the certificates the site served.
+	Certificates []Certificate `json:"certificates,omitempty"`
+}
+
+// Answers counts the answers a tool got and how many of them were a
+// challenge, a 403 or a 429.
+type Answers struct {
+	Total   int `json:"total"`
+	Blocked int `json:"blocked"`
+}
+
+// Certificate is one certificate a site served on a host and port of a job,
+// by its SHA-256 fingerprint.
+type Certificate struct {
+	Host   string `json:"host"`
+	Port   int    `json:"port"`
+	SHA256 string `json:"sha256"` // lowercase hex, no separators
 }

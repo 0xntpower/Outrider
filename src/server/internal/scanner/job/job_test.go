@@ -3,12 +3,15 @@ package job_test
 import (
 	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"outrider/internal/scanner/job"
 )
@@ -342,6 +345,56 @@ func TestLogsOut(t *testing.T) {
 		}
 		if got := job.LogsOut(u); got != want {
 			t.Errorf("LogsOut(%q) = %v, want %v", raw, got, want)
+		}
+	}
+}
+
+// A job's final status carries what its scanner saw of the site besides its
+// findings, under the names the server and the contract test read. A status
+// without observations carries no observed key, and observations carry only
+// what the scanner counted or saw.
+func TestStatusObservationsRoundTrip(t *testing.T) {
+	sum := strings.Repeat("0f", 32)
+	s := job.Status{
+		JobID: "7-testssl",
+		State: job.Completed,
+		Observed: &job.Observations{
+			Answers:      &job.Answers{Total: 120, Blocked: 3},
+			Certificates: []job.Certificate{{Host: "site.example", Port: 443, SHA256: sum}},
+		},
+		UpdatedAt: time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC),
+	}
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	want := `{"job_id":"7-testssl","state":"completed",` +
+		`"observed":{"answers":{"total":120,"blocked":3},"certificates":[{"host":"site.example","port":443,"sha256":"` + sum + `"}]},` +
+		`"updated_at":"2026-12-07T12:00:00Z"}`
+	if string(b) != want {
+		t.Fatalf("status JSON = %s, want %s", b, want)
+	}
+	var back job.Status
+	if err := json.Unmarshal(b, &back); err != nil || !reflect.DeepEqual(back, s) {
+		t.Fatalf("Unmarshal = %+v, %v, want %+v", back, err, s)
+	}
+
+	for what, c := range map[string]struct {
+		observed *job.Observations
+		want     string
+	}{
+		"no observations":   {nil, `{"job_id":"7-testssl","state":"completed","updated_at":"2026-12-07T12:00:00Z"}`},
+		"nothing observed":  {&job.Observations{}, `{"job_id":"7-testssl","state":"completed","observed":{},"updated_at":"2026-12-07T12:00:00Z"}`},
+		"answers alone":     {&job.Observations{Answers: &job.Answers{}}, `"observed":{"answers":{"total":0,"blocked":0}}`},
+		"certificates only": {&job.Observations{Certificates: s.Observed.Certificates}, `"observed":{"certificates":[{`},
+	} {
+		s.Observed = c.observed
+		b, err := json.Marshal(s)
+		if err != nil {
+			t.Fatalf("%s: Marshal: %v", what, err)
+		}
+		if !strings.Contains(string(b), c.want) {
+			t.Errorf("%s: status JSON = %s, want it to hold %s", what, b, c.want)
 		}
 	}
 }
