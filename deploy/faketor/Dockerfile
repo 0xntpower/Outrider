@@ -21,10 +21,11 @@ LABEL org.opencontainers.image.title="Outrider fake Tor" \
       org.opencontainers.image.url="https://github.com/0xntpower/Outrider" \
       org.opencontainers.image.licenses="Apache-2.0"
 COPY tools/make/faketor.py /faketor.py
-# The tor-control mount point, with the owner and mode every image that mounts
-# that volume gives it, since Docker gives an empty named volume the first
-# mounter's.
-RUN install -d -o 65533 -g 65532 -m 0750 /run/tor-control
+# The tor-data and tor-control mount points, with the owner and mode the Tor
+# image gives them, since the fake stands in for it and Docker gives an empty
+# named volume the first mounter's.
+RUN install -d -o 65533 -g 65532 -m 0700 /var/lib/tor \
+ && install -d -o 65533 -g 65532 -m 0750 /run/tor-control
 # outrider-tor's uid, in the group the server shares, by number (hadolint
 # DL3066).
 USER 65533:65532

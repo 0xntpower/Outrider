@@ -68,6 +68,11 @@ TOR_SOCKS_PORT = 9050
 # as compose.yaml places them, and of the fake on tor-out.
 _TOR_HOST = 2
 _EGRESS_TOR_HOST = 3
+# The test target's host number on tor-out. Docker reserves no pinned address
+# for a container that has not started, and a dynamic one starts at 2, so the
+# target is pinned too, clear of the fake, or the one that starts first could
+# take the other's.
+_TESTTARGET_TOR_OUT_HOST = 10
 # The uid and gid every Outrider container runs as, and so every throwaway
 # container a test stack starts.
 CONTAINER_USER = "65532:65532"
@@ -185,8 +190,9 @@ def override(  # noqa: PLR0913
     Tor runs in its place, and it and the Tor egress, when listed, take their
     addresses and the settings that name them from subnets, so the stack never
     claims compose.yaml's own tor-link. The test target joins tor-out, where
-    the fake reaches it. volumes are declared, which a named volume only the
-    override knows, such as smoke's data volume, needs.
+    the fake reaches it, at a pinned address that cannot take the fake's.
+    volumes are declared, which a named volume only the override knows, such
+    as smoke's data volume, needs.
 
     ci_run, when not empty, labels every container, network and volume with
     the CI run whose cleanup removes them if the run is cancelled. cgroup, when
@@ -268,6 +274,7 @@ def _service_settings(service: str, subnets: Subnets) -> list[str]:
             f"        ipv4_address: {egress_tor}",
         ]
     if service == TESTTARGET:
+        target = str(ipaddress.ip_network(subnets.tor_out)[_TESTTARGET_TOR_OUT_HOST])
         return [
             f"    image: {TESTTARGET_IMAGE}",
             "    networks:",
@@ -275,6 +282,7 @@ def _service_settings(service: str, subnets: Subnets) -> list[str]:
             "        aliases:",
             f"          - {TESTTARGET}",
             "      tor-out:",
+            f"        ipv4_address: {json.dumps(target)}",
             "        aliases:",
             f"          - {TESTTARGET}",
         ]

@@ -1,5 +1,4 @@
 import ipaddress
-import itertools
 import random
 
 import pytest
@@ -7,6 +6,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from tools.make import teststack
+from tools.make.tests.overridedoc import entry
 
 # Each network is a /24.
 PER_NETWORK = 24
@@ -66,6 +66,7 @@ def test_override_renames_services_drops_ports_and_pins_subnets() -> None:
         "        aliases:\n"
         "          - testtarget\n"
         "      tor-out:\n"
+        '        ipv4_address: "10.236.14.10"\n'
         "        aliases:\n"
         "          - testtarget\n"
         "networks:\n"
@@ -118,13 +119,6 @@ def test_override_without_volumes_has_no_volumes_section() -> None:
     assert "volumes:" not in doc
 
 
-def entry(doc: str, name: str) -> str:
-    """The lines of the override's entry name, a service or a network, each
-    ending in a newline."""
-    lines = doc.split(f"\n  {name}:\n", 1)[1].splitlines(keepends=True)
-    return "".join(itertools.takewhile(lambda line: line.startswith("    "), lines))
-
-
 TOR_SERVICES = ["outrider", "outrider-egress", "outrider-egress-tor", "outrider-tor"]
 
 
@@ -172,11 +166,32 @@ def test_override_pins_the_tor_egress_beside_the_fake() -> None:
 
 def test_override_puts_the_test_target_on_tor_out() -> None:
     # The fake Tor connects to the host a CONNECT names, so it reaches the
-    # test target by the name the scanners use.
+    # test target by the name the scanners use. The target's address is pinned
+    # away from the fake's: Docker reserves no pinned address for a container
+    # that has not started, and the first dynamic one is the fake's host 2.
     doc = teststack.override("outrider-smoke-ab12", TOR_SERVICES, SUBNETS, volumes=[])
     target = entry(doc, teststack.TESTTARGET)
-    assert "      tor-out:\n        aliases:\n          - testtarget\n" in target
+    assert (
+        "      tor-out:\n"
+        '        ipv4_address: "10.236.14.10"\n'
+        "        aliases:\n"
+        "          - testtarget\n"
+    ) in target
+    assert teststack.tor_out_address(SUBNETS) not in target
     assert '        - subnet: "10.236.14.0/24"\n' in entry(doc, "tor-out")
+
+
+def test_override_puts_the_fake_and_the_tor_egress_in_the_ci_run() -> None:
+    # A cancelled CI run's cleanup finds them by the label, and the memory cap
+    # reaches them through the cgroup, as every container make.py starts.
+    doc = teststack.override(
+        "outrider-smoke-ab12", TOR_SERVICES, SUBNETS, volumes=[], ci_run="42-1", cgroup="/ci"
+    )
+    in_run = '    cgroup_parent: "/ci"\n    labels:\n      outrider-ci-run: "42-1"\n'
+    for service in (teststack.TOR, teststack.EGRESS_TOR):
+        assert in_run in entry(doc, service), service
+    for network in ("tor-link", "tor-out"):
+        assert '      outrider-ci-run: "42-1"\n' in entry(doc, network), network
 
 
 def test_override_leaves_tor_out_of_a_stack_without_it() -> None:
