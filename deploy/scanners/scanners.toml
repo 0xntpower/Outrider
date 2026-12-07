@@ -72,6 +72,29 @@
 # `make.py pins` holds each to its entry here.
 # `make.py scanners test <name>` runs the scanner's contract tests, against
 # deploy/scanners/<name>/expect.toml.
+#
+# The [tor] table at the end pins the Tor client in the outrider-tor image,
+# which the Tor scans leave through. Tor is no scanner, so it has no contract
+# tests and the scanner list never includes it, but /scanner-upgrade moves it
+# as it moves the scanners. It holds, all as strings:
+#
+#   releases        "deb:<repository>", the Tor Project's Debian repository.
+#   channel         "stable": the newest tor in the repository's suite named
+#                   for the codename of DEBIAN_IMAGE in
+#                   tools/make/tool-versions.env, as its
+#                   dists/<codename>/main/binary-amd64/Packages lists it,
+#                   never its tor-experimental or tor-nightly suites.
+#   version         Tor's version.
+#   package         The Debian package version apt installs, which starts
+#                   with version and a hyphen.
+#   keyring_sha256  The SHA-256 of the repository's archive signing key,
+#                   A3C4F0F979CAA22CDBA8F512EE8CBC9E886DDD89.asc, which the
+#                   image build checks before apt trusts it.
+#
+# deploy/tor/Dockerfile takes package as ARG TOR_PACKAGE and keyring_sha256 as
+# ARG TOR_KEYRING_SHA256, and `make.py pins` holds both to this table. A Tor
+# client below the protocol versions the network requires stops working, so a
+# Tor security release ships as a patch release of its own.
 
 # nuclei's images are on Docker Hub, tagged by release. The templates are the
 # newest nuclei-templates release when nuclei moves, and templates_sha256 is
@@ -141,3 +164,14 @@ release_file_sha256 = "3ab2cefdb03af090bcf11c4b82bd85a7e8a2b4439237ac06993568ead
 wordlists_version = "2026.2"
 wordlist_safe_sha256 = "47fb86ca6fb3f97e5491161581900d6d99851fb16764eacddf16aa85617c956a"
 wordlist_attack_sha256 = "1aadf7dafde5ca68f5e5160c9206f7be6f6fc701775cdea30ba01bbb6d8db8ad"
+
+# Tor's Debian package for trixie, from the repository's trixie suite. The
+# signing key's subkey has an expiry date, and the Tor Project extends it by
+# publishing the key file again, so keyring_sha256 moves whenever the file
+# does, even when tor does not.
+[tor]
+releases = "deb:http://deb.torproject.org/torproject.org"
+channel = "stable"
+version = "0.4.9.18"
+package = "0.4.9.18-1~d13.trixie+1"
+keyring_sha256 = "3a17ae045c544aecc065cf401a4ed96dfc99b6081c8b8989716772773c4f2d1d"
