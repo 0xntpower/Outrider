@@ -251,7 +251,7 @@ func (a Adapter) Steps(j job.Job) ([]runner.Step, error) {
 		Command: func(ctx context.Context, work string, _ time.Time) (*exec.Cmd, error) {
 			return a.Command(ctx, j, work)
 		},
-		Progress: a.Progress,
+		Progress: phased(scanPhase),
 		ExitOK:   a.ExitOK,
 	}
 	if j.Level != job.Attack {
@@ -420,7 +420,8 @@ type stats struct {
 }
 
 // Progress returns how far nuclei is through its requests, from the
-// statistics line it prints every few seconds, as the job's phase.
+// statistics line it prints every few seconds. Each step of nuclei's puts its
+// phase in front of it (phased).
 func (Adapter) Progress(line string) string {
 	if !strings.HasPrefix(line, "{") {
 		return ""

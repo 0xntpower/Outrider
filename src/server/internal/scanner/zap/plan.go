@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -79,6 +80,13 @@ type jobParameters struct {
 	NumberOfBrowsers      int    `json:"numberOfBrowsers,omitempty"`
 	BrowserID             string `json:"browserId,omitempty"`
 	ScopeCheck            string `json:"scopeCheck,omitempty"`
+	// A script job's. ScriptType is its parameter type, which names the
+	// script's type.
+	Action     string `json:"action,omitempty"`
+	ScriptType string `json:"type,omitempty"`
+	Engine     string `json:"engine,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Inline     string `json:"inline,omitempty"`
 }
 
 type replacerRule struct {
@@ -99,9 +107,10 @@ type replacerRule struct {
 // a replacer that sets the session's headers on every https request to those
 // hosts and takes them off every plain HTTP request, when the job has a
 // session, the traditional spider, at Attack the Client Spider, which crawls
-// with a browser, once from each start URL, a wait for the passive scan, the
-// active scan at Attack, and the report, which runs even when the plan stops
-// early.
+// with a browser, once from each start URL, a wait for the passive scan, a
+// script that writes how many records the passive scan has left
+// (passiveLeftJobs), the active scan at Attack, and the report, which runs
+// even when the plan stops early.
 //
 // Every job has a time limit, and so has the plan. Together they fit in the
 // time to the job's deadline less two minutes, which are left to ZAP to start
@@ -174,6 +183,7 @@ func Plan(j job.Job, work string) ([]byte, error) {
 		}
 	}
 	p.Jobs = append(p.Jobs, planJob{Type: "passiveScan-wait", Parameters: &jobParameters{MaxDuration: t.passive}})
+	p.Jobs = append(p.Jobs, passiveLeftJobs(work)...)
 	if attack {
 		// Every rule of ZAP's default policy runs, the DOM XSS rule 40026
 		// among them, which drives the image's Firefox. Firefox never
@@ -197,6 +207,33 @@ func Plan(j job.Job, work string) ([]byte, error) {
 		return nil, fmt.Errorf("encode the plan: %w", err)
 	}
 	return b, nil
+}
+
+// passiveLeftJobs returns the jobs that add and run a standalone script, in
+// the image's Graal.js, which writes to passiveLeftFile in work how many
+// records the passive scan has still to scan, as ZAP's passive scanner counts
+// them. The wait before it ends once that count is 0 or at its maxDuration,
+// and nothing else in a plan says which: ZAP reports neither, and its plan's
+// progress is off in a job with a session. A count above 0 is a wait that ran
+// out of time, which Short reads. The path is written as a JSON string, which
+// a script reads as the same string.
+func passiveLeftJobs(work string) []planJob {
+	path, err := json.Marshal(filepath.Join(work, passiveLeftFile))
+	if err != nil {
+		// encoding/json fails only on a type or value it cannot encode, and
+		// every string encodes, whatever its bytes.
+		panic("zap: encode a path as JSON: " + err.Error())
+	}
+	const name = "outrider-passive-left"
+	script := "var loader = Java.type('org.parosproxy.paros.control.Control').getSingleton().getExtensionLoader()\n" +
+		"var left = loader.getExtension('ExtensionPassiveScan2').getRecordsToScan()\n" +
+		"Java.type('java.nio.file.Files').writeString(Java.type('java.nio.file.Path').of(" + string(path) + "), String(left))\n"
+	return []planJob{
+		{Type: "script", Parameters: &jobParameters{
+			Action: "add", ScriptType: "standalone", Engine: scriptEngine, Name: name, Inline: script,
+		}},
+		{Type: "script", Parameters: &jobParameters{Action: "run", ScriptType: "standalone", Name: name}},
+	}
 }
 
 // timing is how long each part of a plan may run: the plan in seconds, and
