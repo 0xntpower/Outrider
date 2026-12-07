@@ -18,7 +18,10 @@ WORDLIST_ATTACK_SHA256. A tool baked into a scanner's image, a [[scanner.tool]]
 of its entry, is built from its release's source archive, which comes in as
 ARG <NAME>_SOURCE_TAG and <NAME>_SOURCE_SHA256, as nuclei's katana comes in as
 KATANA_SOURCE_TAG and KATANA_SOURCE_SHA256. check_versions holds each to the
-scanner's entry, and every entry to having a Dockerfile.
+scanner's entry, and every entry to having a Dockerfile. deploy/tor/Dockerfile
+takes the Tor client's package as ARG TOR_PACKAGE and its signing key's SHA-256
+as ARG TOR_KEYRING_SHA256, which check_versions holds to scanners.toml's [tor]
+table, and its base image as ARG DEBIAN_IMAGE, held to the manifest.
 
 Imported on the host through cli.py, so it stays on the standard library and
 Python 3.11.
@@ -66,6 +69,8 @@ _SCANNER_DOCKERFILE = "Dockerfile"
 # The ARG a scanner's Dockerfile takes its upstream image as. It is pinned by
 # the scanner's entry, never by the manifest.
 _SCANNER_IMAGE_ARG = "SCANNER_IMAGE"
+# The Tor client image's Dockerfile, held to scanners.toml's [tor] table.
+_TOR_DOCKERFILE = "deploy/tor/Dockerfile"
 
 
 def load_tool_versions(root: Path) -> dict[str, str]:
@@ -102,9 +107,17 @@ def check_versions(root: Path) -> list[str]:
     except ValueError as exc:
         problems.append(str(exc))
         pins = None
+    tor: scanners.TorPin | None = None
+    if pins is not None and (root / _TOR_DOCKERFILE).is_file():
+        try:
+            tor = scanners.load_tor(root)
+        except OSError as exc:
+            problems.append(f"{scanners.MANIFEST} cannot be read: {exc}")
+        except ValueError as exc:
+            problems.append(str(exc))
     if pins is not None:
         problems.extend(_check_scanner_entries(root, pins))
-    for path, checker in _consumers(root, pins):
+    for path, checker in _consumers(root, pins, tor):
         rel = path.relative_to(root).as_posix()
         try:
             text = path.read_text(encoding="utf-8")
@@ -191,22 +204,26 @@ def _scanner_name(root: Path, path: Path) -> str | None:
 
 
 def _consumers(
-    root: Path, pins: Mapping[str, scanners.ScannerPin] | None
+    root: Path, pins: Mapping[str, scanners.ScannerPin] | None, tor: scanners.TorPin | None
 ) -> list[tuple[Path, Checker]]:
     """Every pin consumer that exists, with the check that applies to it.
     go.mod files and Dockerfiles are found wherever repo_files finds them.
-    pins is None when scanners.toml cannot be read, which check_versions has
-    reported, so a scanner's Dockerfile is then held to the manifest alone."""
+    pins is None when scanners.toml cannot be read, and tor None when its
+    [tor] table cannot, both of which check_versions has reported, so a
+    scanner's or the Tor image's Dockerfile is then held to the manifest
+    alone."""
     found: list[tuple[Path, Checker]] = []
     for path in repo_files(root):
         if path.name == "go.mod":
             found.append((path, _check_go_mod))
         elif is_dockerfile(path.name):
             name = _scanner_name(root, path)
-            if name is None:
-                found.append((path, _check_dockerfile))
-            else:
+            if name is not None:
                 found.append((path, partial(_check_scanner_dockerfile, name, pins)))
+            elif path == root / _TOR_DOCKERFILE:
+                found.append((path, partial(_check_tor_dockerfile, tor)))
+            else:
+                found.append((path, _check_dockerfile))
     web: tuple[tuple[str, Checker], ...] = (
         ("package.json", _check_package_json),
         ("biome.json", _check_biome_schema),
@@ -324,14 +341,7 @@ def _check_scanner_dockerfile(
             if want
             else f"{name} has no {field} in {scanners.MANIFEST}"
         )
-        found = [(number, value) for number, arg, value in defaults if arg == key]
-        if not found and want:
-            problems.append(f"{rel} has no ARG {key}, but {entry_says}")
-        problems.extend(
-            f"{rel}:{number}: ARG {key}={value}, but {entry_says}"
-            for number, value in found
-            if value != want
-        )
+        problems.extend(_check_arg(rel, defaults, key, want, entry_says))
     # A source ARG no tool of the entry pins is left from a tool that went.
     keys = {key for key, _, _ in pinned}
     problems.extend(
@@ -339,6 +349,38 @@ def _check_scanner_dockerfile(
         f"{match.group(1).lower()} in {scanners.MANIFEST}"
         for number, arg, value in defaults
         if arg not in keys and (match := _TOOL_SOURCE_ARG_RE.fullmatch(arg))
+    )
+    return problems
+
+
+def _check_tor_dockerfile(
+    tor: scanners.TorPin | None, rel: str, text: str, manifest: Mapping[str, str]
+) -> list[str]:
+    """The Tor image's Dockerfile: its base image as every Dockerfile's, and
+    ARG TOR_PACKAGE and ARG TOR_KEYRING_SHA256 equal to scanners.toml's [tor]
+    table. tor is None when the table cannot be read."""
+    problems = _check_dockerfile(rel, text, manifest)
+    if tor is None:
+        return problems
+    defaults = _arg_defaults(text)
+    for key, field, want in tor.args():
+        entry_says = f"[tor]'s {field} in {scanners.MANIFEST} is {want}"
+        problems.extend(_check_arg(rel, defaults, key, want, entry_says))
+    return problems
+
+
+def _check_arg(
+    rel: str, defaults: list[tuple[int, str, str]], key: str, want: str, entry_says: str
+) -> list[str]:
+    """Each default of ARG key in defaults must equal want, and one must be
+    there when want is not empty. entry_says is what the pin says, for the
+    message."""
+    found = [(number, value) for number, arg, value in defaults if arg == key]
+    problems = [f"{rel} has no ARG {key}, but {entry_says}"] if not found and want else []
+    problems.extend(
+        f"{rel}:{number}: ARG {key}={value}, but {entry_says}"
+        for number, value in found
+        if value != want
     )
     return problems
 

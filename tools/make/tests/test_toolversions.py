@@ -422,3 +422,84 @@ def test_scanner_tool_image_arg_left_over_fails(tmp_path: Path) -> None:
     write_scanner_tree(tmp_path, NUCLEI_ENTRY + KATANA_TOOL, {NUCLEI_DOCKERFILE: dockerfile})
     [problem] = toolversions.check_versions(tmp_path)
     assert f"{NUCLEI_DOCKERFILE}:1: ARG KATANA_IMAGE has no KATANA_IMAGE entry" in problem
+
+
+TOR_DOCKERFILE = "deploy/tor/Dockerfile"
+DEBIAN_IMAGE = "debian:forky-slim@sha256:aaa"
+TOR_PACKAGE = "0.9.9.9-1~d99.forky+1"
+TOR_TABLE = f"""
+[tor]
+releases = "deb:http://deb.torproject.org/torproject.org"
+channel = "stable"
+version = "0.9.9.9"
+package = "{TOR_PACKAGE}"
+keyring_sha256 = "{SHA_E}"
+"""
+
+
+def tor_dockerfile(package: str | None = TOR_PACKAGE, keyring: str | None = SHA_E) -> str:
+    """The Tor image's Dockerfile taking the package as ARG TOR_PACKAGE and
+    the key's SHA-256 as ARG TOR_KEYRING_SHA256, each left out when None."""
+    lines = [f"ARG DEBIAN_IMAGE={DEBIAN_IMAGE}"]
+    lines.extend(
+        f"ARG {key}={value}"
+        for key, value in (("TOR_PACKAGE", package), ("TOR_KEYRING_SHA256", keyring))
+        if value is not None
+    )
+    lines.extend(["FROM ${DEBIAN_IMAGE}", "ARG TOR_PACKAGE", "ARG TOR_KEYRING_SHA256", ""])
+    return "\n".join(lines)
+
+
+def write_tor_tree(root: Path, table: str, dockerfile: str) -> None:
+    write(root / MANIFEST, f"DEBIAN_IMAGE={DEBIAN_IMAGE}\n")
+    write(root / SCANNERS_TOML, f"# No scanner is bundled yet.\n{table}")
+    write(root / TOR_DOCKERFILE, dockerfile)
+
+
+def test_tor_dockerfile_matching_its_entry_is_clean(tmp_path: Path) -> None:
+    write_tor_tree(tmp_path, TOR_TABLE, tor_dockerfile())
+    assert toolversions.check_versions(tmp_path) == []
+
+
+PACKAGE_SAYS = f"[tor]'s package in {SCANNERS_TOML} is {TOR_PACKAGE}"
+KEYRING_SAYS = f"[tor]'s keyring_sha256 in {SCANNERS_TOML} is {SHA_E}"
+
+
+@pytest.mark.parametrize(
+    ("package", "keyring", "want"),
+    [
+        (
+            "0.9.9.8-1~d99.forky+1",
+            SHA_E,
+            f"{TOR_DOCKERFILE}:2: ARG TOR_PACKAGE=0.9.9.8-1~d99.forky+1, but {PACKAGE_SAYS}",
+        ),
+        (None, SHA_E, f"{TOR_DOCKERFILE} has no ARG TOR_PACKAGE, but {PACKAGE_SAYS}"),
+        (
+            TOR_PACKAGE,
+            SHA_F,
+            f"{TOR_DOCKERFILE}:3: ARG TOR_KEYRING_SHA256={SHA_F}, but {KEYRING_SAYS}",
+        ),
+        (TOR_PACKAGE, None, f"{TOR_DOCKERFILE} has no ARG TOR_KEYRING_SHA256, but {KEYRING_SAYS}"),
+    ],
+    ids=["stale-package", "missing-package", "stale-keyring", "missing-keyring"],
+)
+def test_tor_dockerfile_must_match_its_entry(
+    tmp_path: Path, package: str | None, keyring: str | None, want: str
+) -> None:
+    write_tor_tree(tmp_path, TOR_TABLE, tor_dockerfile(package, keyring))
+    assert toolversions.check_versions(tmp_path) == [want]
+
+
+def test_tor_dockerfile_base_image_is_held_to_the_manifest(tmp_path: Path) -> None:
+    write_tor_tree(
+        tmp_path, TOR_TABLE, tor_dockerfile().replace(DEBIAN_IMAGE, "debian:forky-slim@sha256:bbb")
+    )
+    [problem] = toolversions.check_versions(tmp_path)
+    assert f"{TOR_DOCKERFILE}:1: ARG DEBIAN_IMAGE=" in problem
+    assert f"DEBIAN_IMAGE={DEBIAN_IMAGE}" in problem
+
+
+def test_tor_dockerfile_without_a_tor_table_fails(tmp_path: Path) -> None:
+    write_tor_tree(tmp_path, "", tor_dockerfile())
+    [problem] = toolversions.check_versions(tmp_path)
+    assert f"{SCANNERS_TOML} has no [tor] table" in problem
