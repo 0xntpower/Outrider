@@ -5,7 +5,13 @@ import pytest
 
 from tools.make import container, smoke, teststack
 
-SUBNETS = teststack.Subnets(default="10.236.3.0/24", scan="10.236.4.0/24", outbound="10.236.5.0/24")
+SUBNETS = teststack.Subnets(
+    default="10.236.10.0/24",
+    scan="10.236.11.0/24",
+    outbound="10.236.12.0/24",
+    tor_link="10.236.13.0/24",
+    tor_out="10.236.14.0/24",
+)
 LABEL = '    labels:\n      outrider-ci-run: "42-1"\n'
 SCANNERS = ("nuclei", "testssl", "zap")
 # The fields every scan view holds, empty.
@@ -74,7 +80,7 @@ def test_smoke_override_carries_the_ci_run_and_cgroup_when_set() -> None:
     # them. The cgroup goes on every container.
     doc = smoke_doc(["outrider"], ci_run="42-1", cgroup="/ci")
     services = ("outrider", teststack.TESTTARGET)
-    networks = ("default", "scan", "outbound")
+    networks = ("default", "scan", "outbound", "tor-link", "tor-out")
     volumes = ("scope", smoke.DATA_VOLUME)
     for name in (*services, *networks, *volumes):
         assert LABEL in entry(doc, name), name
