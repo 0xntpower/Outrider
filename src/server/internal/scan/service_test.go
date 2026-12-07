@@ -1642,8 +1642,8 @@ func someLanes() map[scan.Route]scan.Lane {
 	}
 }
 
-// Every route has its lane, with a scope and a proxy, so no scan can find its
-// route without an egress, or borrow another route's.
+// Every route has its lane, with a scope and a proxy of its own, so no scan
+// can find its route without an egress, or borrow another route's.
 func TestNewServiceRefusesALaneMissingOrIncomplete(t *testing.T) {
 	cases := []struct {
 		name string
@@ -1659,6 +1659,9 @@ func TestNewServiceRefusesALaneMissingOrIncomplete(t *testing.T) {
 		{"a direct lane without a scope", func(l map[scan.Route]scan.Lane) {
 			l[scan.RouteDirect] = scan.Lane{Proxy: proxy}
 		}, "direct"},
+		{"two lanes with one proxy", func(l map[scan.Route]scan.Lane) {
+			l[scan.RouteTor] = scan.Lane{Scope: l[scan.RouteTor].Scope, Proxy: proxy}
+		}, "share the proxy " + proxy},
 	}
 	for _, c := range cases {
 		lanes := someLanes()
@@ -1920,4 +1923,29 @@ func TestScanFailsWhenTheOtherLaneCannotClear(t *testing.T) {
 			t.Fatalf("steps = %v, want no scope published and no job written", steps)
 		}
 	})
+}
+
+// The running scan keeps the nonce its Tor scope carries, which the exits a
+// Tor scan used are read by, and a direct scan keeps none.
+func TestRunningScanKeepsItsIsolation(t *testing.T) {
+	f := newFixture(t)
+	st := f.site("Shop", "https://shop.example/")
+	for route, lane := range map[scan.Route]*fakeScope{scan.RouteTor: f.torScope, scan.RouteDirect: f.scope} {
+		sc, err := f.store.Enqueue(t.Context(), st.ID, job.Safe, route, false, st.URLs, st.Hosts, names)
+		if err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		markRunning(t, f.store, sc.ID)
+		isolation, err := f.svc.Begin(t.Context(), sc)
+		if err != nil {
+			t.Fatalf("begin the %v scan: %v", route, err)
+		}
+		published := lane.last(t)
+		if published.ScanID != sc.ID || isolation != published.Isolation {
+			t.Errorf("the %v scan keeps %q, its scope %+v carries %q", route, isolation, published, published.Isolation)
+		}
+		if tor := route == scan.RouteTor; isolationText.MatchString(isolation) != tor {
+			t.Errorf("the %v scan keeps %q, want a nonce only through Tor", route, isolation)
+		}
+	}
 }
