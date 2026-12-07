@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 
 	"outrider/internal/egress"
@@ -260,5 +261,43 @@ func TestTorModeAnswersWithoutABody(t *testing.T) {
 	wantStatus(t, code, http.StatusServiceUnavailable)
 	if body != "" {
 		t.Fatalf("unreadable scope body = %q, want none", body)
+	}
+}
+
+// A scope rewritten with a new nonce for the same scan moves the scan's plain
+// HTTP onto the new credentials, as its tunnels move, rather than leaving it on
+// a pooled connection opened with the old ones.
+func TestTorModeFollowsANewNonceForTheSameScan(t *testing.T) {
+	f, fake := newTorFixture(t)
+	f.scope(torScope)
+	code, _, _ := f.get("http://site.example/x", nil)
+	wantStatus(t, code, http.StatusOK)
+
+	renewed := torScope
+	renewed.Isolation = "c3b19e0f5a7d2468"
+	f.scope(renewed)
+	code, _, _ = f.get("http://site.example/x", nil)
+	wantStatus(t, code, http.StatusOK)
+	wantSOCKS(t, fake, 2,
+		throughTor(torScope, socksName, "site.example", 80),
+		throughTor(renewed, socksName, "site.example", 80),
+	)
+}
+
+// In Tor mode the upstream connection's address is Tor's SOCKS port, which
+// says nothing of the site, and the nonce is a credential.
+func TestTorModeLogsNeitherTheSOCKSPortNorTheNonce(t *testing.T) {
+	f, fake := newTorFixture(t)
+	f.scope(torScope)
+	code, conn, _ := f.connect("site.example:443")
+	wantStatus(t, code, http.StatusOK)
+	conn.Close()
+
+	log := f.log.String()
+	if !strings.Contains(log, `"msg":"connection allowed"`) {
+		t.Fatalf("log %s holds no allowed connection", log)
+	}
+	if strings.Contains(log, fake.addr.String()) || strings.Contains(log, torScope.Isolation) {
+		t.Fatalf("log %s holds Tor's SOCKS address %s or the nonce", log, fake.addr)
 	}
 }

@@ -24,11 +24,13 @@ const torDialTimeout = time.Minute
 // after the request read it.
 var errScopeMovedOn = errors.New("the scope has moved on from the request's scan")
 
-// torClient is one scanner of one scan, by the address it connects from: the
-// unit Tor mode isolates.
+// torClient is one scanner of one scan, by the address it connects from, under
+// one nonce: the unit Tor mode isolates. A scope rewritten with a new nonce
+// moves the scan's plain HTTP to new credentials, as its new tunnels are.
 type torClient struct {
-	scanID int64
-	addr   string
+	scanID    int64
+	isolation string
+	addr      string
 }
 
 // torMode reports whether p sends everything through Tor.
@@ -88,6 +90,18 @@ func (p *Proxy) dialThroughTor(ctx context.Context, auth *proxy.Auth, address st
 	return conn, nil
 }
 
+// dialTor is a transport's dial through Tor with auth. The transport asks for
+// the host and port of a URL the scope admitted.
+func (p *Proxy) dialTor(auth *proxy.Auth) DialFunc {
+	return func(ctx context.Context, _, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, fmt.Errorf("dial %q: %w", address, err)
+		}
+		return p.dialThroughTor(ctx, auth, net.JoinHostPort(finding.NormalizeHost(host), port))
+	}
+}
+
 // socksForward is how the SOCKS5 dialer reaches Tor's SOCKS port: through
 // SOCKSDial, under the context of the request it connects for.
 type socksForward DialFunc
@@ -111,7 +125,7 @@ func (p *Proxy) torTransport(s Scope, r *http.Request) (http.RoundTripper, error
 	if err != nil {
 		return nil, err
 	}
-	key := torClient{scanID: s.ScanID, addr: auth.Password}
+	key := torClient{scanID: s.ScanID, isolation: s.Isolation, addr: auth.Password}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if s.ScanID != p.scanID {
@@ -120,13 +134,7 @@ func (p *Proxy) torTransport(s Scope, r *http.Request) (http.RoundTripper, error
 	if tr, ok := p.torTransports[key]; ok {
 		return tr, nil
 	}
-	tr := newForwardTransport(func(ctx context.Context, _, address string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(address)
-		if err != nil {
-			return nil, fmt.Errorf("dial %q: %w", address, err)
-		}
-		return p.dialThroughTor(ctx, auth, net.JoinHostPort(finding.NormalizeHost(host), port))
-	})
+	tr := newForwardTransport(p.dialTor(auth))
 	if p.torTransports == nil {
 		p.torTransports = make(map[torClient]*http.Transport)
 	}

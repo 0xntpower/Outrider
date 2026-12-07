@@ -52,7 +52,8 @@ const (
 // the host resolves to is public or inside TestAllow. It resolves a host once
 // per connection and dials the addresses it checked, so a second DNS answer
 // cannot swap in a private address, and it never resolves a host out of
-// scope.
+// scope. It refuses everything under a scope with Isolation, a Tor scan's,
+// which would otherwise leave from the install's own address.
 //
 // In Tor mode, with SOCKS set, it never resolves a name and dials nothing but
 // SOCKS, Tor's SOCKS5 port. It asks Tor for each host by name, so the exit
@@ -65,7 +66,8 @@ const (
 //
 // It never follows a redirect: a client that follows one sends a new
 // request, which is checked afresh. An origin-form GET /healthz answers 200,
-// for the image's health check.
+// for the image's health check. RunProbes, run beside it, fetches a scan's
+// start URLs when the server asks.
 //
 // Every decision is a JSON log line. Each refused host, port and reason also
 // goes once per scan into that scan's refusal log in LogDir, at most
@@ -182,8 +184,13 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 		p.failed(ctx, w, s, d, err)
 		return
 	}
-	p.Logger.InfoContext(ctx, "connection allowed", "method", d.method, "host", d.host, "port", d.port,
-		"decision", "allowed", "scan_id", s.ScanID, "address", upstream.RemoteAddr().String())
+	args := []any{"method", d.method, "host", d.host, "port", d.port, "decision", "allowed", "scan_id", s.ScanID}
+	if !p.torMode() {
+		// In Tor mode the upstream is Tor's SOCKS port, which says nothing of
+		// the site.
+		args = append(args, "address", upstream.RemoteAddr().String())
+	}
+	p.Logger.InfoContext(ctx, "connection allowed", args...)
 	p.tunnel(ctx, w, s.ScanID, d, upstream)
 }
 
@@ -301,6 +308,9 @@ func (p *Proxy) admit(ctx context.Context, w http.ResponseWriter, d destination)
 func (p *Proxy) admits(s Scope, d destination) (bool, string) {
 	if p.torMode() {
 		return p.admitsThroughTor(s, d)
+	}
+	if s.Isolation != "" {
+		return false, ReasonTorScope
 	}
 	return s.Admits(d.host, d.port, d.plainHTTP)
 }

@@ -460,6 +460,26 @@ func TestNoScopeRefusesEverything(t *testing.T) {
 	}
 }
 
+// A Tor scan's scope in the direct lane would send the scan out from the
+// install's own address, so direct mode refuses everything under it.
+func TestDirectModeRefusesATorScope(t *testing.T) {
+	f := newFixture(t)
+	f.scope(torScope)
+	f.answer("site.example", "93.184.216.34")
+
+	code, _, _ := f.connect("site.example:443")
+	wantStatus(t, code, http.StatusForbidden)
+	code, _, _ = f.get("http://site.example/x", nil)
+	wantStatus(t, code, http.StatusForbidden)
+	wantRefusals(t, f.refusals(7),
+		refused(7, "site.example", 443, egress.ReasonTorScope),
+		refused(7, "site.example", 80, egress.ReasonTorScope),
+	)
+	if lookups, dials, _ := f.recorded(); len(lookups)+len(dials) != 0 {
+		t.Fatalf("resolved %v or dialed %v under a Tor scope", lookups, dials)
+	}
+}
+
 func TestPlainHTTPForwardedInScope(t *testing.T) {
 	f := newFixture(t)
 	f.scope(siteScope)
@@ -693,19 +713,20 @@ func TestRefusalLogStopsAtTheServersCeiling(t *testing.T) {
 	}
 }
 
-// modes are the proxy's two modes. Each makes a fixture that reaches
-// site.example at the fixture's upstream server, and returns a way to point
-// it at another address instead.
+// modes are the proxy's two modes, each with the scope of a scan in that
+// mode. Each makes a fixture that reaches site.example at the fixture's
+// upstream server, and returns a way to point it at another address instead.
 var modes = []struct {
-	name string
-	new  func(t *testing.T) (f *fixture, upstreamTo func(address string))
+	name  string
+	scope egress.Scope
+	new   func(t *testing.T) (f *fixture, upstreamTo func(address string))
 }{
-	{"direct", func(t *testing.T) (*fixture, func(string)) {
+	{"direct", siteScope, func(t *testing.T) (*fixture, func(string)) {
 		f := newFixture(t)
 		f.answer("site.example", "93.184.216.34")
 		return f, f.dialTo
 	}},
-	{"tor", func(t *testing.T) (*fixture, func(string)) {
+	{"tor", torScope, func(t *testing.T) (*fixture, func(string)) {
 		f, fake := newTorFixture(t)
 		return f, fake.forwardTo
 	}},
@@ -763,7 +784,7 @@ func TestForwardedRequestIsTheClients(t *testing.T) {
 	for _, m := range modes {
 		t.Run(m.name, func(t *testing.T) {
 			f, _ := m.new(t)
-			f.scope(torScope)
+			f.scope(m.scope)
 
 			code, body := f.raw(sent)
 			wantStatus(t, code, http.StatusOK)
@@ -829,7 +850,7 @@ func TestTunnelCarriesTheClientsBytes(t *testing.T) {
 	for _, m := range modes {
 		t.Run(m.name, func(t *testing.T) {
 			f, upstreamTo := m.new(t)
-			f.scope(torScope)
+			f.scope(m.scope)
 			got := make(chan string, 1)
 			upstreamTo(rawUpstream(t, len(first)+len(rest), reply, got))
 
