@@ -39,10 +39,14 @@ def service(
     return doc
 
 
-def server(*extra: Doc, environment: Mapping[str, str | None] | None = None) -> Doc:
+def server(
+    *extra: Doc,
+    environment: Mapping[str, str | None] | None = None,
+    data: str = "/srv/outrider/data",
+) -> Doc:
     jobs = [volume(f"job-{name}", f"/jobs/{name}") for name in SCANNERS]
     mounts = [
-        bind("/srv/outrider/data", "/data"),
+        bind(data, "/data"),
         *jobs,
         volume("scope", "/scope"),
         volume("scope-tor", "/scope-tor"),
@@ -299,6 +303,45 @@ def test_docker_socket_bind_is_a_problem(name: str, doc: Doc) -> None:
 def test_zone_mount_on_the_server_is_allowed(target: str) -> None:
     config = conforming({"outrider": server(bind(target, target))})
     assert composecheck.problems(config) == []
+
+
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        ("/var/run/docker.sock", "/etc/localtime"),
+        ("/", "/etc/timezone"),
+        ("/etc/timezone", "/etc/localtime"),
+    ],
+    ids=["docker-socket", "host-root", "the-other-zone-file"],
+)
+def test_zone_mount_of_another_host_path_is_a_problem(source: str, target: str) -> None:
+    config = conforming({"outrider": server(bind(source, target))})
+    assert naming(composecheck.problems(config), "outrider", source, target)
+
+
+@pytest.mark.parametrize("source", ["/", "//", "/srv/.."], ids=["root", "double-slash", "dotdot"])
+def test_host_root_at_data_is_a_problem(source: str) -> None:
+    config = conforming({"outrider": server(data=source)})
+    assert naming(composecheck.problems(config), "outrider", "root", "/data")
+
+
+def test_volume_with_driver_opts_is_a_problem() -> None:
+    # The local driver's bind options mount a host path as a named volume.
+    config = conforming()
+    volumes = config["volumes"]
+    assert isinstance(volumes, dict)
+    volumes["scope"] = {
+        "name": "outrider_scope",
+        "driver_opts": {"type": "none", "o": "bind", "device": "/var/run"},
+    }
+    assert naming(composecheck.problems(config), "volume scope", "driver_opts")
+
+
+@pytest.mark.parametrize("key", ["secrets", "configs"])
+def test_secrets_or_configs_are_a_problem(key: str) -> None:
+    config = conforming()
+    config[key] = {"socket": {"name": "outrider_socket", "file": "/var/run/docker.sock"}}
+    assert naming(composecheck.problems(config), key)
 
 
 def test_volumes_from_is_a_problem() -> None:

@@ -27,7 +27,7 @@ against deploy/scanners/<name>/expect.toml, which reads
 A job passes when it completed and found every rule its level lists. Finding
 more passes too: the test target's weaknesses are fixed, but a scanner may
 grow new checks. The test target's request log must also show that the job
-asked for each of paths, submitted no form at Safe, sent the session on every
+asked for each of paths, posted no form at Safe, sent the session on every
 request nginx did not reject with 400 and requested no logout path when the
 scanner takes one, and with rate_check, never sent more than rate + 1
 requests in one second, or with rate_burst, ceil(rate * rate_burst) when
