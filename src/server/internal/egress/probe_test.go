@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -26,12 +27,24 @@ import (
 // capMark is a block page's mark, which probeSite puts at the end of a body.
 const capMark = `<div id="px-captcha"></div>`
 
+// probeRedirects are the 302s probeSite answers, by path, each Location
+// written as given: a chain whose second hop leaves the site, and the three
+// IDN forms of site.example a review found the transport dials as
+// xn--site-rwc.example.
+var probeRedirects = map[string]string{
+	"/hop/1":        "/hop/2",
+	"/hop/2":        "https://elsewhere.example/y",
+	"/idn/raw":      "https://s\u0130te.example/x",
+	"/idn/escaped":  "https://s%C4%B0te.example/x",
+	"/idn/relative": "//s\u0130te.example/x",
+}
+
 // probeSite is a TLS site. /a answers the recorded Cloudflare challenge,
-// /moved a 301 to /a, /away a 302 to another site, /loop a 302 to itself, /big
-// a 403 whose capMark ends past the first 256 KiB of its body and /edge one
-// whose capMark ends at 256 KiB. A path under /hold answers once release is
-// called, and every other path answers a plain page. It records every
-// request.
+// /moved a 301 to /a, /away a 302 to another site, /loop a 302 to itself, each
+// of probeRedirects its 302, /big a 403 whose capMark ends past the first 256
+// KiB of its body and /edge one whose capMark ends at 256 KiB. A path under
+// /hold answers once release is called, and every other path answers a plain
+// page. It records every request.
 type probeSite struct {
 	srv  *httptest.Server
 	held chan struct{}
@@ -66,6 +79,9 @@ func startProbeSite(t *testing.T) *probeSite {
 		case r.URL.Path == "/edge":
 			w.WriteHeader(http.StatusForbidden)
 			io.WriteString(w, strings.Repeat("a", 256<<10-len(capMark))+capMark)
+		case probeRedirects[r.URL.Path] != "":
+			w.Header().Set("Location", probeRedirects[r.URL.Path])
+			w.WriteHeader(http.StatusFound)
 		case strings.HasPrefix(r.URL.Path, "/hold/"):
 			select {
 			case <-s.held:
@@ -313,6 +329,63 @@ func TestRunProbesStopsAtARedirectTheScopeRefuses(t *testing.T) {
 	if paths := site.paths(); !reflect.DeepEqual(paths, []string{"/away"}) {
 		t.Fatalf("the site saw %v, want /away alone", paths)
 	}
+}
+
+// R13: Location is the last redirect target the probe saw, here the one its
+// second hop leads off the scope to.
+func TestRunProbesNamesTheLastRedirectItSaw(t *testing.T) {
+	f, fake, site := newProbeFixture(t)
+	got := f.probe(7, "https://site.example/hop/1")
+	wantResults(t, got, egress.ProbeResult{URL: "https://site.example/hop/1", Status: http.StatusFound, Location: "https://elsewhere.example/y"})
+	wantSOCKS(t, fake, 2, probeThroughTor("probe"), probeThroughTor("probe"))
+	if paths := site.paths(); !reflect.DeepEqual(paths, []string{"/hop/1", "/hop/2"}) {
+		t.Fatalf("the site saw %v, want /hop/1 then /hop/2", paths)
+	}
+}
+
+// resolved is location as a probe resolves it against the URL that redirected.
+func resolved(t *testing.T, base, location string) string {
+	t.Helper()
+	u, err := url.Parse(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := u.Parse(location)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return target.String()
+}
+
+// R12: a redirect to an IDN form of an in-scope host is judged as the ASCII
+// name the transport dials, xn--site-rwc.example, which the scope does not
+// hold, so no request reaches any host but the site. With that name in the
+// scope, the redirect is followed to it, and to nothing else.
+func TestRunProbesJudgesARedirectAsTheNameItDials(t *testing.T) {
+	f, fake, site := newProbeFixture(t)
+	paths := []string{"/idn/raw", "/idn/escaped", "/idn/relative"}
+	urls := make([]string, 0, len(paths))
+	want := make([]egress.ProbeResult, 0, len(paths))
+	for _, path := range paths {
+		u := "https://site.example" + path
+		urls = append(urls, u)
+		want = append(want, egress.ProbeResult{URL: u, Status: http.StatusFound, Location: resolved(t, u, probeRedirects[path])})
+	}
+	wantResults(t, f.probe(7, urls...), want...)
+	wantSOCKS(t, fake, 3, probeThroughTor("probe"), probeThroughTor("probe"), probeThroughTor("probe"))
+	if seen := site.paths(); len(seen) != 3 || slices.Contains(seen, "/x") {
+		t.Fatalf("the site saw %v, want the three redirects alone", seen)
+	}
+
+	s := torScope
+	s.Hosts = []string{"site.example", "xn--site-rwc.example"}
+	f.scope(s)
+	raw := "https://site.example/idn/raw"
+	wantResults(t, f.probeRound(7, egress.ProbeEnd, raw),
+		egress.ProbeResult{URL: raw, Status: http.StatusOK, Location: resolved(t, raw, probeRedirects["/idn/raw"])})
+	hop := throughTor(s, socksName, "xn--site-rwc.example", 443)
+	hop.password = "probe"
+	wantSOCKS(t, fake, 5, probeThroughTor("probe"), probeThroughTor("probe"), probeThroughTor("probe"), probeThroughTor("probe"), hop)
 }
 
 // R8: a probe follows five redirects at most, so the request and five more.

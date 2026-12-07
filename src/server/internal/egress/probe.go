@@ -51,10 +51,12 @@ type ProbeRequest struct {
 // direct mode with Reason "no answer".
 //
 // A probe follows the site's redirects while the scope admits their targets,
-// and Status, Blocked and Reason judge the last answer. Location is the first
-// answer's redirect target, resolved against URL, empty when that answer is
-// no redirect. When the scope does not admit the target, the redirect is the
-// answer judged, and Location is where the URL leads off the scope.
+// and Status, Blocked and Reason judge the last answer. Location is the last
+// redirect target the probe saw, resolved against the URL that redirected to
+// it, and empty when the URL's own answer is no redirect: the page the
+// redirects led to, the target the scope refused, where the probe stopped and
+// judged that redirect, or the last redirect's target once the probe has
+// followed five.
 //
 // A URL egress did not fetch, since it is no valid http or https URL or the
 // scope does not admit it, has Blocked false, Status 0 and the refusal as
@@ -348,7 +350,7 @@ func (p *Proxy) fetchProbe(ctx context.Context, s Scope, password, rawURL string
 		if err != nil {
 			return ProbeResult{}, err
 		}
-		if hop == 0 && answer.location != nil {
+		if answer.location != nil {
 			result.Location = answer.location.String()
 		}
 		if !p.followsRedirect(ctx, s, answer, hop) {

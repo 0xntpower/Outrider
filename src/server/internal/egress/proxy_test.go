@@ -798,6 +798,57 @@ func TestForwardedRequestIsTheClients(t *testing.T) {
 	}
 }
 
+// R12: a plain HTTP request for an IDN form of an in-scope host is judged as
+// the ASCII name the transport dials, xn--site-rwc.example, which the scope
+// does not hold, in either mode, and reaches nothing. With that name in the
+// scope it is admitted, and that name is the one dialed. (Go's client writes
+// the Host header in another form, xn--ste-fua.example, by idna's Punycode
+// profile, which maps nothing, so the dial is what the test reads.)
+func TestForwardJudgesAHostAsTheNameItDials(t *testing.T) {
+	t.Run("direct", func(t *testing.T) {
+		f := newFixture(t)
+		f.answer("xn--site-rwc.example", "93.184.216.34")
+		forwardIDN(t, f, siteScope)
+		if lookups, _, _ := f.recorded(); !reflect.DeepEqual(lookups, []string{"xn--site-rwc.example"}) {
+			t.Fatalf("lookups = %v, want xn--site-rwc.example alone", lookups)
+		}
+	})
+	t.Run("tor", func(t *testing.T) {
+		f, fake := newTorFixture(t)
+		s := forwardIDN(t, f, torScope)
+		wantSOCKS(t, fake, 1, throughTor(s, socksName, "xn--site-rwc.example", 80))
+	})
+}
+
+// forwardIDN sends plain HTTP requests for the IDN forms of site.example
+// under s, which holds site.example alone, and wants each refused as
+// xn--site-rwc.example with nothing sent upstream. Then it adds that name to
+// the scope and wants a request admitted and sent once. It returns that
+// scope.
+func forwardIDN(t *testing.T, f *fixture, s egress.Scope) egress.Scope {
+	t.Helper()
+	f.scope(s)
+	for _, target := range []string{"http://s\u0130te.example/x", "http://s%C4%B0te.example/x"} {
+		code, _ := f.raw("GET " + target + " HTTP/1.1\r\nHost: site.example\r\n\r\n")
+		wantStatus(t, code, http.StatusForbidden)
+	}
+	code, _ := f.raw("GET //s\u0130te.example/x HTTP/1.1\r\nHost: site.example\r\n\r\n")
+	wantStatus(t, code, http.StatusBadRequest)
+	wantRefusals(t, f.refusals(7), refused(7, "xn--site-rwc.example", 80, egress.ReasonOutOfScope))
+	if lookups, dials, seen := f.recorded(); len(lookups)+len(dials)+len(seen) != 0 {
+		t.Fatalf("resolved %v, dialed %v and sent %+v for a host out of scope", lookups, dials, seen)
+	}
+
+	s.Hosts = []string{"site.example", "xn--site-rwc.example"}
+	f.scope(s)
+	code, _ = f.raw("GET http://s\u0130te.example/x HTTP/1.1\r\nHost: site.example\r\n\r\n")
+	wantStatus(t, code, http.StatusOK)
+	if _, _, seen := f.recorded(); len(seen) != 1 {
+		t.Fatalf("upstream saw %+v, want one request", seen)
+	}
+	return s
+}
+
 // rawUpstream accepts one connection on loopback, reads n bytes from it,
 // delivers what it read on got, answers reply and closes. It returns its
 // address.
