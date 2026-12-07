@@ -192,7 +192,8 @@ func Plan(j job.Job, work string) ([]byte, error) {
 		// Every rule of ZAP's default policy runs, the DOM XSS rule 40026
 		// among them, which drives the image's Firefox. Firefox never
 		// finished starting while its cache directory, $HOME/.cache, sat on
-		// the read-only root, so the image points XDG_CACHE_HOME into /tmp.
+		// the read-only root, so Command points XDG_CACHE_HOME into the work
+		// directory.
 		p.Jobs = append(p.Jobs, planJob{
 			Type: "activeScan",
 			Parameters: &jobParameters{

@@ -29,6 +29,12 @@
 #
 # Each job's final status must carry ZAP's count of its answers, above zero,
 # from which a Tor scan's share of blocked answers is judged.
+#
+# Firefox runs at Attack alone, so only there must /fingerprint.html, which
+# the home page links to, send what the browser shows a page of its host: a
+# time zone of UTC (resistFingerprinting reports Atlantic/Reykjavik, a zone
+# of UTC), en-US first among its languages, and no ICE candidate, since the
+# image's policies turn WebRTC off.
 
 [observed]
 answers = true
@@ -55,6 +61,7 @@ rules = [
   "120000-1",
 ]
 paths = ["/api/js-only"]
+fingerprint = true
 # Attack keeps a low rate, which proves what the test rate cannot: that ZAP's
 # rate limit holds the Client Spider's browser. The bundle fires its ten
 # requests to /api/js-only at once, so with the page and its script the

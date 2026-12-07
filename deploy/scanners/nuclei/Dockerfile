@@ -113,14 +113,26 @@ COPY --from=runner --chown=65532:65532 /out/mounts/ /
 COPY --from=templates /templates /templates
 COPY --from=templates /config /etc/nuclei
 COPY --from=katana /out/katana /usr/local/bin/katana
+# katana's Chromium gets one hardened configuration for every scan, direct or
+# through Tor: this managed policy, beside the switches the adapter passes
+# (chromiumArgs in src/server/internal/scanner/nuclei/crawl.go), keeps WebRTC
+# to UDP a proxy carries and turns off DNS over HTTPS, metrics reporting,
+# Safe Browsing and background mode. Checked in this image's Chromium 150:
+# chrome://policy, read over the DevTools protocol, listed the five with the
+# status OK. The policy is WebRtcIPHandling, and the preference's name,
+# WebRtcIPHandlingPolicy, is an unknown policy there.
+COPY deploy/scanners/nuclei/chromium-policy.json /etc/chromium/policies/managed/outrider.json
 # NUCLEI_CONFIG_DIR is the baked config. nuclei still writes its flag config,
 # cache and cloud directory under HOME on every start, so HOME is /tmp, which
 # compose mounts as a tmpfs. NUCLEI_TEMPLATES_DIR makes /templates nuclei's
 # own templates directory, which its include directives are confined to.
+# Chromium's pages see TZ's zone, and Etc/Unknown without it, since the image
+# has no /etc/localtime.
 ENV OUTRIDER_SCANNER=nuclei \
     HOME=/tmp \
     NUCLEI_CONFIG_DIR=/etc/nuclei \
-    NUCLEI_TEMPLATES_DIR=/templates
+    NUCLEI_TEMPLATES_DIR=/templates \
+    TZ=UTC
 # Outrider's user, not the image's root. nuclei, katana and the templates are
 # world-readable, and nuclei writes only under HOME and to the job's work
 # directory. katana and its Chromium write only to the job's work directory,
