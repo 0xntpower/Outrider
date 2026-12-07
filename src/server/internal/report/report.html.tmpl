@@ -125,7 +125,7 @@ tbody th { font-weight: 600 }
 </section>
 {{end}}<section>
 <h2 id="findings">Findings</h2>
-{{with .Findings}}<p>{{len .}} {{if eq (len .) 1}}finding{{else}}findings{{end}}.</p>{{else}}{{if .BlockedWarning}}<p>No findings, but this scan was blocked or could not reach the site (see Blocked).</p>{{else}}<p>No findings.</p>{{end}}{{end}}
+{{with .Findings}}<p>{{len .}} {{if eq (len .) 1}}finding{{else}}findings{{end}}.</p>{{else}}{{if .BlockedWarning}}<p>No findings, but this scan was blocked or could not reach the site (see Blocked).</p>{{else if .Refusals}}<p>No findings, but this scan could not reach all of the site (see Coverage cut short).</p>{{else}}<p>No findings.</p>{{end}}{{end}}
 {{with .DismissedCount}}<p>{{.}} dismissed {{if eq . 1}}finding is{{else}}findings are{{end}} not listed.</p>
 {{end}}{{range .Findings}}<article class="finding {{.Severity}}">
 <h3><span class="sev">{{sentence .Severity.String}}</span> {{.Title}}</h3>

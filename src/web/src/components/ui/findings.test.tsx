@@ -598,6 +598,32 @@ test.each<[string, Scan]>([
   expect(screen.queryByText(/^No findings (in this scan|yet)/)).not.toBeInTheDocument()
 })
 
+// R22: a scan that could not reach all of the site, as an http:// site that
+// went down leaves, may have no findings only because of that, so its empty
+// list never reads clean either. A scan with both warnings keeps the blocked
+// wording.
+test("an empty list of a cut-short scan never reads clean", async () => {
+  renderFindings({ [findingsPath]: json({ ...noFindings, coverage_warning: true }) })
+  expect(
+    await screen.findByText(
+      "No findings, but this scan could not reach all of the site, so this is not a clean result.",
+    ),
+  ).toBeInTheDocument()
+  expect(screen.queryByText(/^No findings (in this scan|yet)/)).not.toBeInTheDocument()
+})
+
+test("an empty list of a scan both blocked and cut short keeps the blocked wording", async () => {
+  renderFindings(
+    { [findingsPath]: json({ ...noFindings, coverage_warning: true }) },
+    { ...completed, blocked_warning: true, blocked_reason: blockedReason },
+  )
+  expect(
+    await screen.findByText(
+      "No findings, but this scan was blocked or could not reach the site, so this is not a clean result.",
+    ),
+  ).toBeInTheDocument()
+})
+
 // A finding a blocked scan did not see may only have been behind the block,
 // so the section claims no fixes.
 test("a blocked scan heads what it no longer finds Not found this time, with the caveat", async () => {
@@ -679,6 +705,21 @@ test("the New filter of a blocked scan with none new never reads clean", async (
   expect(
     await screen.findByText(
       "No new findings since the earlier scan, but this scan was blocked or could not reach the site, so this is not a clean result.",
+    ),
+  ).toBeInTheDocument()
+  expect(screen.queryByText("No new findings since the earlier scan.")).not.toBeInTheDocument()
+})
+
+test("the New filter of a cut-short scan with none new never reads clean", async () => {
+  renderFindings({
+    [findingsPath]: json({ ...view, findings: [exposedGit, breach], coverage_warning: true }),
+  })
+  const user = userEvent.setup()
+  await findingButton("BREACH")
+  await user.click(screen.getByRole("radio", { name: "New 0" }))
+  expect(
+    await screen.findByText(
+      "No new findings since the earlier scan, but this scan could not reach all of the site, so this is not a clean result.",
     ),
   ).toBeInTheDocument()
   expect(screen.queryByText("No new findings since the earlier scan.")).not.toBeInTheDocument()

@@ -66,10 +66,11 @@ type Report struct {
 	Findings       []finding.Stored
 	DismissedCount int
 	// Refusals are the destinations egress refused or could not reach
-	// during the scan that cut its coverage, and the report warns that the
-	// scan missed what they serve when there is any. ThirdParty are the
-	// hosts of other sites egress refused, which the report lists apart and
-	// does not warn of.
+	// during the scan that cut its coverage. When there is any, the report
+	// warns that the scan missed what they serve, and says so in place of an
+	// empty list of findings unless BlockedWarning already does. ThirdParty
+	// are the hosts of other sites egress refused, which the report lists
+	// apart and does not warn of.
 	Refusals   []Refusal
 	ThirdParty []Refusal
 	// OutriderVersion is the version of Outrider that made the report, at
