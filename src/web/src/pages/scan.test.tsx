@@ -670,9 +670,10 @@ test("shows the blocked warning with its reason", async () => {
   // Its status reads Completed, so a mark beside it says it was blocked.
   const header = screen.getByRole("heading", { level: 1, name: "Attack scan" }).parentElement
   if (header === null) throw new Error("the title has no parent")
-  expect(within(header).getByText("Completed")).toBeInTheDocument()
+  // Completed is muted beside it, so the header never reads plainly done.
+  expect(within(header).getByText("Completed")).toHaveAttribute("data-variant", "muted")
   expect(within(header).getByText("Blocked")).toHaveAttribute("data-slot", "badge")
-  expect(within(header).getByText("Blocked")).toHaveAttribute("data-variant", "warn")
+  expect(within(header).getByText("Blocked")).toHaveAttribute("data-variant", "neutral")
 })
 
 // A scanner opens its share reason, and the page keeps its name as the

@@ -442,16 +442,16 @@ const blockedView = {
 }
 
 // Its status reads Completed, so a mark beside it says it was blocked or
-// could not reach the site, in a tone that outweighs Completed's.
+// could not reach the site, and Completed is muted, not the ok tone.
 test("marks a blocked scan in the scans list", async () => {
   openSite({
     "GET /api/v1/sites/1/scans": json([running, blocked]),
     "GET /api/v1/scans/8": json(blockedView),
   })
   const row = await screen.findByRole("row", { name: /Safe/ })
-  expect(within(row).getByText("Completed")).toBeInTheDocument()
+  expect(within(row).getByText("Completed")).toHaveAttribute("data-variant", "muted")
   expect(within(row).getByText("Blocked")).toHaveAttribute("data-slot", "badge")
-  expect(within(row).getByText("Blocked")).toHaveAttribute("data-variant", "warn")
+  expect(within(row).getByText("Blocked")).toHaveAttribute("data-variant", "neutral")
   expect(
     within(screen.getByRole("row", { name: /Attack/ })).queryByText("Blocked"),
   ).not.toBeInTheDocument()
