@@ -40,6 +40,7 @@ const (
 	proxy       = "http://outrider-egress:3128"
 	torProxy    = "http://outrider-egress-tor:3128"
 	exitSample  = 15 * time.Second
+	probeWait   = 10 * time.Minute
 	toolVersion = "fake 1.0"
 	// runnerSilence is the most a well-behaved runner goes without writing a
 	// status, as Config's godoc derives it: a heartbeat (5 s) and SIGTERM's
@@ -52,7 +53,7 @@ const (
 // the order the service queues their runs.
 var names = []string{nuclei.Name, testssl.Name, zap.Name}
 
-var testConfig = scan.Config{Poll: poll, Stall: stall, Grace: grace, ExitSample: exitSample}
+var testConfig = scan.Config{Poll: poll, Stall: stall, Grace: grace, ExitSample: exitSample, ProbeWait: probeWait}
 
 // These tests run the worker inside a synctest bubble, so its Poll, Stall and
 // Grace pass on the fake clock. The database is a real SQLite file: its calls
@@ -202,6 +203,26 @@ func (f *fakeScanner) end(t *testing.T, st job.State, errText string, found ...f
 	f.write(t, job.Status{State: st, Error: errText})
 }
 
+// endObserved ends the job in st, with no findings, and a final status that
+// counts answers.
+func (f *fakeScanner) endObserved(t *testing.T, st job.State, answers job.Answers) {
+	t.Helper()
+	f.mu.Lock()
+	f.found, f.hasFound = nil, true
+	f.mu.Unlock()
+	f.write(t, job.Status{State: st, Observed: &job.Observations{Answers: &answers}})
+}
+
+// endCertified ends the job in st, with no findings, and a final status that
+// reports certs as the certificates the site served.
+func (f *fakeScanner) endCertified(t *testing.T, st job.State, certs ...job.Certificate) {
+	t.Helper()
+	f.mu.Lock()
+	f.found, f.hasFound = nil, true
+	f.mu.Unlock()
+	f.write(t, job.Status{State: st, Observed: &job.Observations{Certificates: certs}})
+}
+
 // restarted writes the final status a runner gives a job it found unfinished
 // at its start: failed, with no version and no findings.
 func (f *fakeScanner) restarted(t *testing.T) {
@@ -316,6 +337,110 @@ func (f *fakeScope) live() bool {
 	return f.isLive
 }
 
+// probeCall is one call of a fakeProber's Probe.
+type probeCall struct {
+	ScanID int64             `json:"scan_id"`
+	Round  egress.ProbeRound `json:"round"`
+	URLs   []string          `json:"urls"`
+}
+
+// fakeProber is one lane's probes of a scan's start URLs, in memory. Its
+// events are "probe <lane> <round> <scan id>". A round answers every URL 200,
+// not blocked, unless the test set its answers, its error, or that it holds
+// until its context ends or the test releases it.
+type fakeProber struct {
+	name string
+	rec  *recorder
+
+	mu      sync.Mutex
+	answers map[egress.ProbeRound]map[string]egress.ProbeResult
+	errs    map[egress.ProbeRound]error
+	// gates are the held rounds, each open until released.
+	gates map[egress.ProbeRound]chan struct{}
+	calls []probeCall
+}
+
+func newFakeProber(name string, rec *recorder) *fakeProber {
+	return &fakeProber{
+		name: name, rec: rec, answers: make(map[egress.ProbeRound]map[string]egress.ProbeResult),
+		errs: make(map[egress.ProbeRound]error), gates: make(map[egress.ProbeRound]chan struct{}),
+	}
+}
+
+func (f *fakeProber) Probe(ctx context.Context, scanID int64, round egress.ProbeRound, urls []string) ([]egress.ProbeResult, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, probeCall{ScanID: scanID, Round: round, URLs: slices.Clone(urls)})
+	f.rec.add("probe " + f.name + " " + string(round) + " " + strconv.FormatInt(scanID, 10))
+	gate := f.gates[round]
+	f.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("wait for the %s probe of scan %d: %w", round, scanID, ctx.Err())
+		case <-gate:
+		}
+	}
+	f.mu.Lock()
+	answers, err := f.answers[round], f.errs[round]
+	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]egress.ProbeResult, 0, len(urls))
+	for _, u := range urls {
+		r, ok := answers[u]
+		if !ok {
+			r = egress.ProbeResult{Status: http.StatusOK}
+		}
+		r.URL = u
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// answer makes round answer each of rs for its URL.
+func (f *fakeProber) answer(round egress.ProbeRound, rs ...egress.ProbeResult) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	byURL := make(map[string]egress.ProbeResult, len(rs))
+	for _, r := range rs {
+		byURL[r.URL] = r
+	}
+	f.answers[round] = byURL
+}
+
+// fail makes round fail with err.
+func (f *fakeProber) fail(round egress.ProbeRound, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.errs[round] = err
+}
+
+// hold makes round wait until its context ends, as a probe egress never
+// answers does, or until release.
+func (f *fakeProber) hold(round egress.ProbeRound) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.gates[round] = make(chan struct{})
+}
+
+// release lets a held round answer, the one waiting and every later one.
+func (f *fakeProber) release(round egress.ProbeRound) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if gate, ok := f.gates[round]; ok {
+		close(gate)
+		delete(f.gates, round)
+	}
+}
+
+// probed returns every call of Probe, oldest first.
+func (f *fakeProber) probed() []probeCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.calls)
+}
+
 // fakeTor is Tor's control socket in memory. Its events are "tor ready",
 // "tor exits" and "tor newnym". A call under a context that has ended fails,
 // as the real client's dial does, and its event is "tor cancelled" and the
@@ -332,6 +457,9 @@ type fakeTor struct {
 	// isolations are the nonces Exits was asked for, in order.
 	isolations []string
 	calls      int
+	// duringExits, when set, runs inside each call of Exits before it looks
+	// at its context, as a stop that lands during the read.
+	duringExits func()
 }
 
 func (f *fakeTor) Ready(ctx context.Context) (bool, error) {
@@ -363,6 +491,9 @@ func (f *fakeTor) Exits(ctx context.Context, isolation string) ([]torcontrol.Exi
 	defer f.mu.Unlock()
 	f.calls++
 	f.isolations = append(f.isolations, isolation)
+	if f.duringExits != nil {
+		f.duringExits()
+	}
 	if err := ctx.Err(); err != nil {
 		f.rec.add("tor cancelled exits")
 		return nil, err
@@ -408,20 +539,23 @@ func idleTor() *fakeTor {
 }
 
 // fixture is a service over a fresh database, with a fake scanner of each
-// bundled name and a fake scope on each lane: scope on the direct lane, whose
-// jobs name proxy, and torScope on the Tor lane, whose jobs name torProxy.
+// bundled name and a fake scope and prober on each lane: scope and prober on
+// the direct lane, whose jobs name proxy, and torScope and torProber on the
+// Tor lane, whose jobs name torProxy.
 type fixture struct {
-	t        *testing.T
-	db       *sql.DB
-	store    *scan.Store
-	sites    *site.Store
-	findings *finding.Store
-	scanners map[string]*fakeScanner
-	scope    *fakeScope
-	torScope *fakeScope
-	tor      *fakeTor
-	rec      *recorder
-	svc      *scan.Service
+	t         *testing.T
+	db        *sql.DB
+	store     *scan.Store
+	sites     *site.Store
+	findings  *finding.Store
+	scanners  map[string]*fakeScanner
+	scope     *fakeScope
+	torScope  *fakeScope
+	prober    *fakeProber
+	torProber *fakeProber
+	tor       *fakeTor
+	rec       *recorder
+	svc       *scan.Service
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -431,11 +565,13 @@ func newFixture(t *testing.T) *fixture {
 	rec := &recorder{}
 	f := &fixture{
 		t: t, db: d, store: store, sites: site.NewStore(d, store), findings: finding.NewStore(d),
-		scanners: make(map[string]*fakeScanner, len(names)),
-		scope:    newFakeScope("direct", rec),
-		torScope: newFakeScope("tor", rec),
-		tor:      &fakeTor{rec: rec, ready: true},
-		rec:      rec,
+		scanners:  make(map[string]*fakeScanner, len(names)),
+		scope:     newFakeScope("direct", rec),
+		torScope:  newFakeScope("tor", rec),
+		prober:    newFakeProber("direct", rec),
+		torProber: newFakeProber("tor", rec),
+		tor:       &fakeTor{rec: rec, ready: true},
+		rec:       rec,
 	}
 	dirs := make(map[string]scan.Scanner, len(names))
 	for _, n := range names {
@@ -449,8 +585,8 @@ func newFixture(t *testing.T) *fixture {
 // lanes are the fixture's two lanes.
 func (f *fixture) lanes() map[scan.Route]scan.Lane {
 	return map[scan.Route]scan.Lane{
-		scan.RouteDirect: {Scope: f.scope, Proxy: proxy},
-		scan.RouteTor:    {Scope: f.torScope, Proxy: torProxy},
+		scan.RouteDirect: {Scope: f.scope, Probe: f.prober, Proxy: proxy},
+		scan.RouteTor:    {Scope: f.torScope, Probe: f.torProber, Proxy: torProxy},
 	}
 }
 
@@ -1521,6 +1657,7 @@ func TestNewServiceRefusesNonPositiveDurations(t *testing.T) {
 		{"none set", scan.Config{}, []string{"Poll", "Stall", "Grace"}},
 		{"test rate above 1000", scan.Config{Poll: poll, Stall: stall, Grace: grace, TestRequestsPerSecond: 1001}, []string{"TestRequestsPerSecond"}},
 		{"negative test rate", scan.Config{Poll: poll, Stall: stall, Grace: grace, TestRequestsPerSecond: -1}, []string{"TestRequestsPerSecond"}},
+		{"zero probe wait", scan.Config{Poll: poll, Stall: stall, Grace: grace, ExitSample: exitSample}, []string{"ProbeWait"}},
 	}
 	for _, c := range cases {
 		svc, err := scan.NewService(nil, nil, nil, nil, someLanes(), idleTor(), c.cfg)
@@ -1733,8 +1870,8 @@ func TestCancelBetweenPickupAndStartWritesNoJob(t *testing.T) {
 func someLanes() map[scan.Route]scan.Lane {
 	rec := &recorder{}
 	return map[scan.Route]scan.Lane{
-		scan.RouteDirect: {Scope: newFakeScope("direct", rec), Proxy: proxy},
-		scan.RouteTor:    {Scope: newFakeScope("tor", rec), Proxy: torProxy},
+		scan.RouteDirect: {Scope: newFakeScope("direct", rec), Probe: newFakeProber("direct", rec), Proxy: proxy},
+		scan.RouteTor:    {Scope: newFakeScope("tor", rec), Probe: newFakeProber("tor", rec), Proxy: torProxy},
 	}
 }
 
@@ -1750,11 +1887,17 @@ func TestNewServiceRefusesALaneMissingOrIncomplete(t *testing.T) {
 		{"no direct lane", func(l map[scan.Route]scan.Lane) { delete(l, scan.RouteDirect) }, "direct"},
 		{"no lanes", func(l map[scan.Route]scan.Lane) { clear(l) }, "direct"},
 		{"a Tor lane without a proxy", func(l map[scan.Route]scan.Lane) {
-			l[scan.RouteTor] = scan.Lane{Scope: l[scan.RouteTor].Scope}
+			l[scan.RouteTor] = scan.Lane{Scope: l[scan.RouteTor].Scope, Probe: l[scan.RouteTor].Probe}
 		}, "tor"},
 		{"a direct lane without a scope", func(l map[scan.Route]scan.Lane) {
-			l[scan.RouteDirect] = scan.Lane{Proxy: proxy}
+			l[scan.RouteDirect] = scan.Lane{Probe: l[scan.RouteDirect].Probe, Proxy: proxy}
 		}, "direct"},
+		{"a Tor lane without a prober", func(l map[scan.Route]scan.Lane) {
+			l[scan.RouteTor] = scan.Lane{Scope: l[scan.RouteTor].Scope, Proxy: torProxy}
+		}, "tor lane has no prober"},
+		{"a direct lane without a prober", func(l map[scan.Route]scan.Lane) {
+			l[scan.RouteDirect] = scan.Lane{Scope: l[scan.RouteDirect].Scope, Proxy: proxy}
+		}, "direct lane has no prober"},
 		{"two lanes with one proxy", func(l map[scan.Route]scan.Lane) {
 			l[scan.RouteTor] = scan.Lane{Scope: l[scan.RouteTor].Scope, Proxy: proxy}
 		}, "share the proxy " + proxy},
@@ -2298,4 +2441,214 @@ func TestNewServiceRefusesANonPositiveExitSample(t *testing.T) {
 			t.Errorf("ExitSample %v: NewService = %v, %v, want an error naming ExitSample", d, svc, err)
 		}
 	}
+}
+
+// Start and the status route call Tor from request goroutines, and the worker
+// from its own, so a service without Tor's control socket is refused at its
+// construction rather than failing at the first call.
+func TestNewServiceRefusesANilTor(t *testing.T) {
+	svc, err := scan.NewService(nil, nil, nil, nil, someLanes(), nil, testConfig)
+	if err == nil || svc != nil || !strings.Contains(err.Error(), "no Tor control client") {
+		t.Fatalf("NewService without Tor = %v, %v, want an error naming the missing Tor control client", svc, err)
+	}
+}
+
+// A worker that stops after it marked a Tor scan running and before it asked
+// Tor is stopping, not looking at a Tor that is not ready: it asks nothing,
+// publishes nothing, and the scan stays running for Recover.
+func TestBeginStopsWhenTheWorkerStops(t *testing.T) {
+	f := newFixture(t)
+	st := f.site("Shop", "https://shop.example/")
+	sc, err := f.store.Enqueue(t.Context(), st.ID, job.Safe, scan.RouteTor, false, st.URLs, st.Hosts, names)
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	markRunning(t, f.store, sc.ID)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := f.svc.Begin(ctx, sc); !errors.Is(err, scan.ErrStopping) {
+		t.Fatalf("Begin after the stop = %v, want the worker's stop", err)
+	}
+	if steps := f.rec.matching("tor", "publish", "clear", "probe", "submit"); len(steps) != 0 {
+		t.Fatalf("steps = %v, want nothing asked, cleared, published, probed or written", steps)
+	}
+	wantStatus(t, f.get(sc.ID), scan.Running)
+}
+
+// A stop that lands on an exit sample's tick, or during the read it starts,
+// logs no failure to read the exits: the stop is why the read failed, and the
+// end reads them once more, under a context the stop does not end. The select
+// between the tick and the stop is random, so each round tries it again, and
+// the last case stops the worker inside the read itself.
+func TestStopOnAnExitSampleLogsNoExitFailure(t *testing.T) {
+	const msg = "cannot record the exits of the scan's circuits"
+	t.Run("the stop lands during the read", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			logs := captureLogs(t)
+			f := newFixture(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := safego.Go(func() error { return f.svc.Run(ctx) })
+			sc := f.startOn(scan.RouteTor, f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+			f.tor.mu.Lock()
+			f.tor.duringExits = cancel
+			f.tor.mu.Unlock()
+			f.advance(exitSample)
+			if err := <-done; err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			wantStatus(t, f.get(sc.ID), scan.Running)
+			if got := f.rec.matching("tor cancelled exits"); len(got) != 1 {
+				t.Fatalf("Tor got %v, want the one read the stop cut short", got)
+			}
+			if n := withMessage(logs.records(t), msg); n != 0 {
+				t.Fatalf("the stop logged %d failures to read the exits, want none", n)
+			}
+		})
+	})
+	for i := range 16 {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				logs := captureLogs(t)
+				f := newFixture(t)
+				ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(exitSample))
+				defer cancel()
+				done := safego.Go(func() error { return f.svc.Run(ctx) })
+				sc := f.startOn(scan.RouteTor, f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+				f.advance(exitSample)
+				if err := <-done; err != nil {
+					t.Fatalf("Run: %v", err)
+				}
+				wantStatus(t, f.get(sc.ID), scan.Running)
+				if n := withMessage(logs.records(t), msg); n != 0 {
+					t.Fatalf("the stop logged %d failures to read the exits, want none", n)
+				}
+			})
+		})
+	}
+}
+
+// A run's certificates are stored when the worker settles the run, while the
+// scan still runs, each on its host and port.
+func TestSettleStoresTheRunsCertificates(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		sc := f.start(f.site("Shop", "https://shop.example/", "https://api.example:8443/v1").ID, job.Safe, false, nil)
+		certs := []job.Certificate{
+			certAt("api.example", 8443, 'b'), certAt("shop.example", 443, 'a'), certAt("shop.example", 443, 'c'),
+		}
+		f.dir(testssl.Name).endCertified(t, job.Completed, certs...)
+		f.advance(poll)
+		wantStatus(t, f.get(sc.ID), scan.Running)
+		if got := storedCertificates(t, f.db, sc.ID); !reflect.DeepEqual(got, certs) {
+			t.Fatalf("once testssl's run settled, stored %+v, want %+v", got, certs)
+		}
+		f.dir(zap.Name).end(t, job.Completed, "")
+		f.dir(nuclei.Name).end(t, job.Completed, "")
+		f.advance(poll)
+		wantStatus(t, f.get(sc.ID), scan.Completed)
+		if got := storedCertificates(t, f.db, sc.ID); !reflect.DeepEqual(got, certs) {
+			t.Fatalf("once the scan ended, stored %+v, want %+v", got, certs)
+		}
+	})
+}
+
+// A run that did not complete may have reached only some of a host's
+// certificates, which would read as a change, so none of its certificates is
+// stored and the scan compares nothing.
+func TestCertificatesOfARunThatDidNotCompleteAreNotStored(t *testing.T) {
+	for _, st := range []job.State{job.Cancelled, job.TimedOut, job.Failed} {
+		t.Run(st.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(t)
+				f.runWorker()
+				shop := f.site("Shop", "https://shop.example/")
+				first := f.start(shop.ID, job.Safe, false, nil)
+				f.dir(testssl.Name).endCertified(t, job.Completed, certAt("shop.example", 443, 'a'), certAt("shop.example", 443, 'b'))
+				f.dir(zap.Name).end(t, job.Completed, "")
+				f.dir(nuclei.Name).end(t, job.Completed, "")
+				f.advance(poll)
+				wantStatus(t, f.get(first.ID), scan.Completed)
+
+				short := f.start(shop.ID, job.Safe, false, nil)
+				f.dir(testssl.Name).endCertified(t, st, certAt("shop.example", 443, 'a'))
+				f.dir(zap.Name).end(t, job.Completed, "")
+				f.dir(nuclei.Name).end(t, job.Completed, "")
+				f.advance(poll)
+				done := f.get(short.ID)
+				wantStatus(t, done, scan.Completed)
+				if got := storedCertificates(t, f.db, short.ID); len(got) != 0 {
+					t.Fatalf("a run that ended %v stored %+v, want none", st, got)
+				}
+				if certChanged(t, f.store, done) {
+					t.Fatal("the scan whose testssl run did not complete reads as a changed certificate")
+				}
+			})
+		})
+	}
+}
+
+// status.json is written by the scanner's container, so the worker keeps only
+// certificates whose fingerprint is 64 lowercase hex characters on a host and
+// port of the scan's targets, the host compared as onHosts compares a
+// finding's. It logs how many it dropped at warn, naming the job and none of
+// the values.
+func TestCertificatesOnOtherHostsAreDropped(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logs := captureLogs(t)
+		f := newFixture(t)
+		f.runWorker()
+		sc := f.start(f.site("Shop", "https://shop.example/", "https://[2001:db8::1]/").ID, job.Safe, false, nil)
+		var (
+			otherHost = "cdn.example"
+			upper     = strings.Repeat("E", 64)
+			notHex    = strings.Repeat("g", 64)
+		)
+		f.dir(testssl.Name).endCertified(t, job.Completed,
+			certAt("shop.example", 443, 'a'),
+			certAt("SHOP.example.", 443, 'b'),
+			certAt("2001:db8::1", 443, 'c'),
+			certAt(otherHost, 443, 'd'),
+			certAt("shop.example", 8443, 'd'),
+			certAt("", 443, 'd'),
+			certAt("[2001:db8::1]", 443, 'd'),
+			job.Certificate{Host: "shop.example", Port: 443, SHA256: upper},
+			job.Certificate{Host: "shop.example", Port: 443, SHA256: notHex},
+			job.Certificate{Host: "shop.example", Port: 443, SHA256: hexOf('d')[1:]},
+			job.Certificate{Host: "shop.example", Port: 443, SHA256: hexOf('d') + "\n"},
+			job.Certificate{Host: "shop.example", Port: 443},
+		)
+		f.dir(zap.Name).end(t, job.Completed, "")
+		f.dir(nuclei.Name).end(t, job.Completed, "")
+		f.advance(poll)
+
+		wantStatus(t, f.get(sc.ID), scan.Completed)
+		want := []job.Certificate{
+			certAt("2001:db8::1", 443, 'c'), certAt("shop.example", 443, 'a'), certAt("shop.example", 443, 'b'),
+		}
+		if got := storedCertificates(t, f.db, sc.ID); !reflect.DeepEqual(got, want) {
+			t.Fatalf("stored %+v, want %+v", got, want)
+		}
+		var warned int
+		for _, rec := range logs.records(t) {
+			if rec["msg"] != "dropped certificates that are not SHA-256 fingerprints on the scan's targets" {
+				continue
+			}
+			warned++
+			wantJob := strconv.FormatInt(sc.ID, 10) + "-" + testssl.Name
+			if rec["level"] != "WARN" || rec["scan_id"] != float64(sc.ID) || rec["scanner"] != testssl.Name ||
+				rec["job_id"] != wantJob || rec["dropped"] != float64(9) {
+				t.Errorf("the drop is logged as %v, want a warning naming job %s with 9 dropped", rec, wantJob)
+			}
+		}
+		if warned != 1 {
+			t.Fatalf("the drop was logged %d times, want once", warned)
+		}
+		for _, v := range []string{otherHost, hexOf('d')[1:], upper, notHex} {
+			if strings.Contains(logs.String(), v) {
+				t.Errorf("the log holds %q, a dropped certificate's value", v)
+			}
+		}
+	})
 }

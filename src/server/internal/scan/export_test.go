@@ -27,3 +27,7 @@ func (s *Service) Begin(ctx context.Context, sc Scan) (isolation string, err err
 
 // Span is span, which writes a run's deadline grace and stall timeout.
 var Span = span
+
+// ErrStopping is errStopping, what the worker's steps give once its context
+// has ended.
+var ErrStopping = errStopping

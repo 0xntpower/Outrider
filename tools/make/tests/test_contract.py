@@ -1,7 +1,9 @@
 import json
 import re
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlencode
 
 import pytest
 
@@ -192,6 +194,7 @@ def test_level_rate_defaults_to_the_test_rate(tmp_path: Path) -> None:
         ("", "rate_burst = nan", "rate_burst"),
         ("", "rate_burst = inf", "rate_burst"),
         ("", 'paths = "/api/js-only"', "paths"),
+        ("", 'fingerprint = "yes"', "fingerprint"),
         ("takes_session = 1\n\n", "", "takes_session"),
     ],
 )
@@ -416,6 +419,77 @@ def test_request_summary_gives_the_busiest_second_against_its_allowance() -> Non
         "attack: 3 requests, 0 answered 400 and left out of the session check, "
         "egress refused nothing, the busiest second held 2 of the 6 allowed"
     )
+
+
+FINGERPRINT = contract.LevelExpectation(rules=(), fingerprint=True)
+
+
+def fingerprint_uri(
+    time_zone: str = "UTC",
+    languages: Sequence[str] = ("en-US", "en"),
+    candidates: Sequence[str] = (),
+    *,
+    check: str | None = None,
+) -> str:
+    """The request /fingerprint.html sends: each field in the query, and a
+    check that repeats the three as the JSON array the page writes, unless
+    check gives another."""
+    written = json.dumps([time_zone, list(languages), list(candidates)], separators=(",", ":"))
+    query = [
+        ("timeZone", time_zone),
+        *(("languages", language) for language in languages),
+        *(("iceCandidates", candidate) for candidate in candidates),
+        ("check", written if check is None else check),
+    ]
+    return f"/fingerprint?{urlencode(query)}"
+
+
+def test_contract_reads_the_browser_fingerprints(tmp_path: Path) -> None:
+    write_expect(tmp_path, '[safe]\nrules = ["a"]\n\n[attack]\nrules = ["b"]\nfingerprint = true\n')
+    levels = contract.load_expectations(tmp_path, "nuclei").levels
+    assert levels["attack"] == contract.LevelExpectation(rules=("b",), fingerprint=True)
+    assert not levels["safe"].fingerprint
+    # A browser runs at Attack alone, so zap's and nuclei's ask for the
+    # fingerprint there and nowhere else.
+    for name in ("zap", "nuclei"):
+        shipped = contract.load_expectations(REPO, name).levels
+        assert shipped["attack"].fingerprint
+        assert not shipped["safe"].fingerprint
+
+    # Chromium reports UTC, as its image sets TZ, and Firefox, which
+    # resistFingerprinting holds to a zone of UTC without daylight time,
+    # Atlantic/Reykjavik.
+    chromium = requests_of("/", fingerprint_uri(languages=("en-US",)))
+    firefox = requests_of(fingerprint_uri("Atlantic/Reykjavik"))
+    assert problems_of(chromium, level=ATTACK, expect=FINGERPRINT) == []
+    assert problems_of(firefox, level=ATTACK, expect=FINGERPRINT) == []
+    assert problems_of(requests_of("/"), level=ATTACK) == []
+
+    # A spider's bare request for the path, and an active scan's or a
+    # fuzzer's replay of the page's request with one value changed, are no
+    # fingerprint: the check no longer repeats the fields.
+    replayed = requests_of(
+        "/fingerprint",
+        fingerprint_uri("Europe/Amsterdam", check='["UTC",["en-US","en"],[]]'),
+        fingerprint_uri(check="<script>alert(1)</script>"),
+    )
+    [problem] = problems_of(replayed, level=ATTACK, expect=FINGERPRINT)
+    assert "no browser" in problem
+    assert problems_of([*replayed, *chromium], level=ATTACK, expect=FINGERPRINT) == []
+
+
+def test_fingerprint_problems_name_each_leak() -> None:
+    leaks = requests_of(
+        fingerprint_uri("Europe/Amsterdam"),
+        fingerprint_uri(languages=("he-IL", "en-US")),
+        fingerprint_uri(candidates=("candidate:1 1 udp 2122260223 172.18.0.5 41000 typ host",)),
+        fingerprint_uri("Europe/Amsterdam"),
+    )
+    # Each leak is named once, however many pages sent it.
+    zone, language, candidate = problems_of(leaks, level=ATTACK, expect=FINGERPRINT)
+    assert "Europe/Amsterdam" in zone
+    assert "he-IL" in language
+    assert "172.18.0.5" in candidate
 
 
 def test_parse_refused_hosts_reads_egress_lines() -> None:

@@ -22,26 +22,35 @@ import (
 //
 // Refusals are the ones about the site itself: every reason but out of scope
 // (a port, plain HTTP in a session scan, an address that is not public, a
-// start URL that could not be reached), and an out-of-scope host on the
-// registrable domain of one of the scan's hosts, as a redirect from
-// example.com to www.example.com gives. Each means the scanners missed part
-// of what the site serves, and CoverageWarning says so.
+// start URL that could not be reached, a start URL that redirects to another
+// site), and an out-of-scope host on the registrable domain of one of the
+// scan's hosts, as a redirect from example.com to www.example.com gives. Each
+// means the scanners missed part of what the site serves, and
+// CoverageWarning says so.
 //
 // ThirdParty are the out-of-scope hosts of other sites, the fonts, analytics
 // and CDN files a page asks for. They are not the site's, so they never set
-// CoverageWarning.
+// CoverageWarning on their own. A host a start URL redirects to is in
+// Refusals too, with that start URL.
 //
 // Both are ordered by host, port and reason, and empty, never nil, when
 // there are none.
+//
+// CertificateChanged is set when a certificate the scan saw on a host and port
+// differs from those of the latest earlier scan of its site that recorded one
+// there, of either route (Store.CertificateChanged), and is false when there
+// is nothing to compare. A renewal sets it, and so can a Tor exit that
+// intercepts the connection.
 //
 // Exits are the Tor exits a Tor scan's circuits used, in the order first
 // seen, and empty, never nil, for a direct scan. The export leaves them out.
 type View struct {
 	Scan
-	Refusals        []Refused         `json:"refusals"`
-	ThirdParty      []Refused         `json:"third_party"`
-	CoverageWarning bool              `json:"coverage_warning"`
-	Exits           []torcontrol.Exit `json:"exits"`
+	Refusals           []Refused         `json:"refusals"`
+	ThirdParty         []Refused         `json:"third_party"`
+	CoverageWarning    bool              `json:"coverage_warning"`
+	CertificateChanged bool              `json:"certificate_changed"`
+	Exits              []torcontrol.Exit `json:"exits"`
 }
 
 // MarkedFinding is one of a scan's findings, marked by the comparison with
@@ -73,30 +82,40 @@ type FindingsView struct {
 
 // View returns the scan with id as its page shows it. A scan that has ended
 // has the refusals the worker stored at its end. A queued or running one has
-// those the egress of its route has logged so far, so the owner sees a
-// refused host while the scan still runs. Its exits are those the worker has
-// stored, which a running Tor scan's samples add to. A missing scan is
-// ErrNotFound.
+// those the egress of its route has logged so far, and the start URLs'
+// redirects to other sites the worker stored at its start, so the owner sees
+// a refused host while the scan still runs. Its exits, and the certificates
+// its certificate check compares, are those the worker has stored so far. A
+// missing scan is ErrNotFound.
 func (s *Service) View(ctx context.Context, id int64) (View, error) {
 	sc, err := s.store.Get(ctx, id)
 	if err != nil {
 		return View{}, fmt.Errorf("view scan %d: %w", id, err)
 	}
-	var refused []Refused
-	if sc.Status.terminal() {
-		refused, err = s.store.Refusals(ctx, id)
-	} else {
-		refused, err = s.liveRefusals(sc)
-	}
+	refused, err := s.store.Refusals(ctx, id)
 	if err != nil {
 		return View{}, fmt.Errorf("view scan %d: %w", id, err)
+	}
+	if !sc.Status.terminal() {
+		live, err := s.liveRefusals(sc)
+		if err != nil {
+			return View{}, fmt.Errorf("view scan %d: %w", id, err)
+		}
+		refused = sortRefused(append(refused, live...))
 	}
 	exits, err := s.store.Exits(ctx, id)
 	if err != nil {
 		return View{}, fmt.Errorf("view scan %d: %w", id, err)
 	}
+	changed, err := s.store.CertificateChanged(ctx, sc)
+	if err != nil {
+		return View{}, fmt.Errorf("view scan %d: %w", id, err)
+	}
 	cut, thirdParty := splitRefused(refused, sc.Hosts)
-	return View{Scan: sc, Refusals: cut, ThirdParty: thirdParty, CoverageWarning: len(cut) > 0, Exits: exits}, nil
+	return View{
+		Scan: sc, Refusals: cut, ThirdParty: thirdParty, CoverageWarning: len(cut) > 0, CertificateChanged: changed,
+		Exits: exits,
+	}, nil
 }
 
 // splitRefused splits refused, a scan's, into the ones that cut its coverage
@@ -151,6 +170,12 @@ func refusedOf(logged []egress.Refusal) []Refused {
 	for _, l := range logged {
 		refused = append(refused, Refused{Host: l.Host, Port: l.Port, Reason: l.Reason})
 	}
+	return sortRefused(refused)
+}
+
+// sortRefused is refused once per host, port and reason, in the order the
+// store gives refusals: by host, port and reason. It sorts refused in place.
+func sortRefused(refused []Refused) []Refused {
 	slices.SortFunc(refused, func(a, b Refused) int {
 		return cmp.Or(cmp.Compare(a.Host, b.Host), cmp.Compare(a.Port, b.Port), cmp.Compare(a.Reason, b.Reason))
 	})
@@ -211,21 +236,24 @@ func (s *Service) Report(ctx context.Context, id int64, version string) (report.
 		return report.Report{}, fmt.Errorf("report of scan %d: %w", id, err)
 	}
 	return report.Report{
-		SiteName:        st.Name,
-		URLs:            v.URLs,
-		Level:           v.Level.String(),
-		Route:           v.Route.String(),
-		HasSession:      v.HasSession,
-		Status:          v.Status.String(),
-		StartedAt:       v.StartedAt,
-		FinishedAt:      v.FinishedAt,
-		Runs:            reportRuns(v.Runs),
-		Findings:        undismissed(found.Findings),
-		DismissedCount:  found.DismissedCount,
-		Refusals:        reportRefusals(v.Refusals),
-		ThirdParty:      reportRefusals(v.ThirdParty),
-		OutriderVersion: version,
-		GeneratedAt:     time.Now().UTC(),
+		SiteName:           st.Name,
+		URLs:               v.URLs,
+		Level:              v.Level.String(),
+		Route:              v.Route.String(),
+		HasSession:         v.HasSession,
+		Status:             v.Status.String(),
+		BlockedWarning:     v.BlockedWarning,
+		BlockedReason:      v.BlockedReason,
+		CertificateChanged: v.CertificateChanged,
+		StartedAt:          v.StartedAt,
+		FinishedAt:         v.FinishedAt,
+		Runs:               reportRuns(v.Runs),
+		Findings:           undismissed(found.Findings),
+		DismissedCount:     found.DismissedCount,
+		Refusals:           reportRefusals(v.Refusals),
+		ThirdParty:         reportRefusals(v.ThirdParty),
+		OutriderVersion:    version,
+		GeneratedAt:        time.Now().UTC(),
 	}, nil
 }
 

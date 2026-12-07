@@ -56,6 +56,14 @@ type Scope interface {
 	Refusals(scanID int64) ([]egress.Refusal, error)
 }
 
+// Prober fetches a scan's start URLs through its lane's egress and says which
+// the site blocked. egress.ProbeFile implements it, and cmd/outrider wires it
+// in (HRA 5.2). The worker alone calls it, one probe at a time, and bounds
+// each call with Config.ProbeWait.
+type Prober interface {
+	Probe(ctx context.Context, scanID int64, round egress.ProbeRound, urls []string) ([]egress.ProbeResult, error)
+}
+
 // Tor is the Tor client's control socket. Start and the worker ask it whether
 // Tor has finished bootstrapping before a Tor scan starts, the worker reads
 // from it the exits of a running Tor scan's circuits, by the scan's nonce,
@@ -63,6 +71,9 @@ type Scope interface {
 // it. torcontrol.Client implements it, and cmd/outrider wires it in
 // (HRA 5.2). Each call ends within the implementation's own timeout, so the
 // worker can make the end's calls under a context its stop does not end.
+//
+// Start and Readiness call Ready from request goroutines while the worker
+// makes its own calls, so an implementation must be safe for concurrent use.
 type Tor interface {
 	Ready(ctx context.Context) (bool, error)
 	NewIdentity(ctx context.Context) error
@@ -70,7 +81,7 @@ type Tor interface {
 }
 
 // Config sets how the worker drives the scanners. NewService refuses a Poll,
-// Stall, Grace or ExitSample that is not positive.
+// Stall, Grace, ExitSample or ProbeWait that is not positive.
 //
 // Stall and Grace must outlast the longest a well-behaved runner writes no
 // status, or the worker stops a job whose runner is still reporting in its
@@ -96,6 +107,11 @@ type Config struct {
 	// ExitSample is how often the worker reads the exits of a running Tor
 	// scan's circuits.
 	ExitSample time.Duration // 15 s
+	// ProbeWait is how long the worker waits for a probe of the start URLs,
+	// at a scan's start and at a Tor scan's end. Egress probes four URLs at
+	// a time, each in at most two attempts of 45 s, so a site's 20 start URLs
+	// take at most 7.5 min.
+	ProbeWait time.Duration // 10 min
 	// TestRequestsPerSecond, when above zero, replaces the requests a second
 	// of every job's rate (concurrency stays). Only the test stacks make.py
 	// generates set it: the rate that keeps a real site comfortable makes a
@@ -110,7 +126,7 @@ func (c Config) validate() error {
 	durations := []struct {
 		name string
 		d    time.Duration
-	}{{"Poll", c.Poll}, {"Stall", c.Stall}, {"Grace", c.Grace}, {"ExitSample", c.ExitSample}}
+	}{{"Poll", c.Poll}, {"Stall", c.Stall}, {"Grace", c.Grace}, {"ExitSample", c.ExitSample}, {"ProbeWait", c.ProbeWait}}
 	var errs []error
 	for _, v := range durations {
 		if v.d <= 0 {
@@ -185,6 +201,12 @@ type dir struct {
 // and the worker each ask. While it runs the worker stores the exits of its
 // circuits, and its end asks Tor for new circuits.
 //
+// A scan the site blocked never reads as clean. The worker probes a Tor
+// scan's start URLs through Tor before any job and as the scan ends
+// (startProbe, endProbe), reads each run's share of walls among its answers
+// on either route (shareParts), and records what it finds as the scan's
+// blocked reason.
+//
 // Safe for concurrent use. Recover runs once before Run, and Run once.
 type Service struct {
 	store    *Store
@@ -213,17 +235,25 @@ type Service struct {
 	// cancels are the scans the owner asked to stop, for the worker to act
 	// on, so that only the worker ends a scan it may be starting.
 	cancels map[int64]struct{}
+	// readyErr is the text of the last failure of Readiness to ask Tor,
+	// empty once an ask works.
+	readyErr string
 }
 
 // NewService returns the service of the scans in store. scanners are the job
 // directories by scanner name, and every scan runs all of them. lanes are
-// the egresses by route: a scan's scope goes to its route's lane, and its
-// jobs name that lane's proxy. tor is Tor's control socket, which only Tor
-// scans use. A Config with a duration that is not positive, a route without
-// a lane, or a lane without a scope or a proxy is an error naming each, so
-// the server fails at its start rather than with a worker that cannot run.
+// the egresses by route: a scan's scope goes to its route's lane, its probes
+// to that lane's prober, and its jobs name that lane's proxy. tor is Tor's
+// control socket, which only Tor scans use. A Config with a duration that is
+// not positive, a route without a lane, a lane without a scope, a prober or a
+// proxy, or no tor is an error naming each, so the server fails at its start
+// rather than with a worker that cannot run.
 func NewService(store *Store, sites Sites, findings Findings, scanners map[string]Scanner, lanes map[Route]Lane, tor Tor, cfg Config) (*Service, error) {
-	if err := errors.Join(cfg.validate(), checkLanes(lanes)); err != nil {
+	var noTor error
+	if tor == nil {
+		noTor = errors.New("the scan service has no Tor control client")
+	}
+	if err := errors.Join(cfg.validate(), checkLanes(lanes), noTor); err != nil {
 		return nil, err
 	}
 	dirs := make([]dir, 0, len(scanners))
@@ -289,9 +319,26 @@ type Readiness struct {
 
 // Readiness answers Outrider's version, version, and whether Tor is ready. It
 // never fails: a control socket that cannot answer is Tor not ready, logged
-// at warn.
+// at warn once for each change of error, since the UI polls the status route.
 func (s *Service) Readiness(ctx context.Context, version string) Readiness {
-	return Readiness{Version: version, TorReady: s.torReady(ctx)}
+	ready, err := s.tor.Ready(ctx)
+	s.noteReadyError(ctx, err)
+	return Readiness{Version: version, TorReady: err == nil && ready}
+}
+
+// noteReadyError logs err, Readiness's failure to ask Tor, when its text
+// differs from the last one's, and forgets the last one when err is nil.
+func (s *Service) noteReadyError(ctx context.Context, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err == nil {
+		s.readyErr = ""
+		return
+	}
+	if msg := err.Error(); msg != s.readyErr {
+		s.readyErr = msg
+		slog.WarnContext(ctx, "cannot ask Tor whether it is ready", "error", err)
+	}
 }
 
 // torReady reports whether Tor has finished bootstrapping. A control socket
@@ -468,9 +515,10 @@ func (s *Service) List(ctx context.Context, siteID int64) ([]Scan, error) {
 	return s.store.ListForSite(ctx, siteID)
 }
 
-// Delete deletes a scan that has ended, with its runs, findings, refusals and
-// exits. A queued or running scan is an error matching ErrConflict whose
-// message tells the owner to cancel it first, and a missing one ErrNotFound.
+// Delete deletes a scan that has ended, with its runs, findings, refusals,
+// exits and certificates. A queued or running scan is an error matching
+// ErrConflict whose message tells the owner to cancel it first, and a missing
+// one ErrNotFound.
 func (s *Service) Delete(ctx context.Context, id int64) error {
 	err := s.store.Delete(ctx, id)
 	if errors.Is(err, ErrConflict) {
@@ -513,8 +561,8 @@ func (s *Service) Recover(ctx context.Context) error {
 }
 
 // checkLanes names every route lanes holds no lane for, every lane without a
-// scope or a proxy, and the two lanes when they name one proxy, which would
-// send one route's jobs to the other's egress.
+// scope, a prober or a proxy, and the two lanes when they name one proxy,
+// which would send one route's jobs to the other's egress.
 func checkLanes(lanes map[Route]Lane) error {
 	var errs []error
 	for r := RouteDirect; r <= RouteTor; r++ {
@@ -524,6 +572,8 @@ func checkLanes(lanes map[Route]Lane) error {
 			errs = append(errs, fmt.Errorf("the scan service has no lane for the %v route", r))
 		case l.Scope == nil:
 			errs = append(errs, fmt.Errorf("the scan service's %v lane has no scope", r))
+		case l.Probe == nil:
+			errs = append(errs, fmt.Errorf("the scan service's %v lane has no prober", r))
 		case l.Proxy == "":
 			errs = append(errs, fmt.Errorf("the scan service's %v lane has no proxy", r))
 		}

@@ -36,7 +36,7 @@ import random
 import re
 import secrets
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -347,6 +347,8 @@ class Stack:
     argv: tuple[str, ...]
     # The run's settings, which outrank the empty env file.
     env: Mapping[str, str]
+    # The /24s its networks are pinned to, the ones it came up on.
+    subnets: Subnets
 
     def compose(
         self,
@@ -384,8 +386,9 @@ def run_stack(  # noqa: PLR0913
     The project is named prefix and a random suffix. env is the run's compose
     settings, OUTRIDER_VERSION among them. start names the services to start,
     every one when empty. extra_volumes are named volumes the run's env points
-    a service at, which the override declares. TESTTARGET_IMAGE must be built,
-    and FAKETOR_IMAGE too when compose.yaml runs Tor.
+    a service at, which the override declares. work gets the stack on the
+    subnets it came up on. TESTTARGET_IMAGE must be built, and FAKETOR_IMAGE
+    too when compose.yaml runs Tor.
     """
     project = f"{prefix}{secrets.token_hex(_PROJECT_HEX_BYTES)}"
     with tempfile.TemporaryDirectory(prefix=prefix) as scratch:
@@ -408,9 +411,16 @@ def run_stack(  # noqa: PLR0913
             ci_run=_env(container.CI_RUN_VAR),
             cgroup=_env(container.CGROUP_PARENT_VAR),
         )
-        stack = Stack(root=root, project=project, argv=(*base, "-f", str(path)), env=env)
+        stack = Stack(
+            root=root,
+            project=project,
+            argv=(*base, "-f", str(path)),
+            env=env,
+            subnets=pick_subnets(random.SystemRandom()),
+        )
         try:
-            ok = _up(stack, start, wait_s, path, render) and work(stack)
+            started = _up(stack, start, wait_s, path, render)
+            ok = started is not None and work(started)
         finally:
             down = _down(stack)
         return ok and down
@@ -432,27 +442,29 @@ def _up(
     wait_s: float,
     path: Path,
     render: Callable[[Subnets], str],
-) -> bool:
-    """Write the override, render's text for subnets of its own, to path and
+) -> Stack | None:
+    """Write the override, render's text for the stack's subnets, to path and
     start the stack. When the daemon says the subnets overlap a network it
-    already has, take down what started and try once more on others. A
-    failure is reported with what compose and the containers said."""
-    rng = random.SystemRandom()
-    subnets = pick_subnets(rng)
-    path.write_text(render(subnets), encoding="utf-8")
-    output.detail(f"project {stack.project} on {subnets}")
+    already has, take down what started and try once more on others. The
+    stack on the subnets it came up on, or None, having reported the failure
+    with what compose and the containers said."""
+    path.write_text(render(stack.subnets), encoding="utf-8")
+    output.detail(f"project {stack.project} on {stack.subnets}")
     up = _up_once(stack, start, wait_s)
     if not up.ok and _POOL_OVERLAP in up.combined and _down(stack):
+        rng = random.SystemRandom()
         retry = pick_subnets(rng)
-        while retry == subnets:
+        while retry == stack.subnets:
             retry = pick_subnets(rng)
-        output.detail(f"{subnets} overlap a network the daemon has, retrying on {retry}")
+        output.detail(f"{stack.subnets} overlap a network the daemon has, retrying on {retry}")
+        stack = replace(stack, subnets=retry)
         path.write_text(render(retry), encoding="utf-8")
         up = _up_once(stack, start, wait_s)
     if not up.ok:
         logs = stack.compose(["logs", "--no-color"])
         output.error("the stack did not come up healthy", f"{up.combined}\n{logs.combined}")
-    return up.ok
+        return None
+    return stack
 
 
 def _up_once(stack: Stack, start: Sequence[str], wait_s: float) -> runner.RunResult:

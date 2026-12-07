@@ -5,9 +5,10 @@
 // anything else, so it reads the same opened from disk as served.
 //
 // A report says which scanners ran, at which level, and which did not
-// complete, ahead of its findings, so a scanner that failed never makes a
-// site look clean. It says whether the scan had a session and never holds the
-// session itself: Report has no field that could carry one.
+// complete, and whether the site blocked the scan, ahead of its findings, so
+// a scanner that failed or a site that blocked never makes a site look clean.
+// It says whether the scan had a session and never holds the session itself:
+// Report has no field that could carry one.
 //
 // Report, Run and Refusal are plain values. Render and Filename are safe for
 // concurrent use.
@@ -45,8 +46,17 @@ type Report struct {
 	Route      string
 	HasSession bool
 	Status     string
-	StartedAt  time.Time
-	FinishedAt time.Time
+	// BlockedWarning is set when something says the site blocked or
+	// challenged the scan, and the report warns of it at the coverage
+	// warning's weight, with BlockedReason, the owner's account of why.
+	BlockedWarning bool
+	BlockedReason  string
+	// CertificateChanged is set when a certificate the scan saw differs from
+	// the one the site's earlier scans saw on the same host and port, and the
+	// report warns of it at the coverage warning's weight, with what to check.
+	CertificateChanged bool
+	StartedAt          time.Time
+	FinishedAt         time.Time
 	// Runs are the scanners' runs, in the order the report lists them.
 	Runs []Run
 	// Findings are listed in the order given. The caller leaves out the

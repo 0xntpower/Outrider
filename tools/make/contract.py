@@ -22,6 +22,7 @@ against deploy/scanners/<name>/expect.toml, which reads
 
     [attack]
     rules = ["<rule id>", ...]
+    fingerprint = true        # optional, default false
 
 A job passes when it completed and found every rule its level lists. Finding
 more passes too: the test target's weaknesses are fixed, but a scanner may
@@ -30,7 +31,10 @@ asked for each of paths, submitted no form at Safe, sent the session on every
 request nginx did not reject with 400 and requested no logout path when the
 scanner takes one, and with rate_check, never sent more than rate + 1
 requests in one second, or with rate_burst, ceil(rate * rate_burst) when
-that is more. [observed] names what its final status must carry besides the
+that is more. With fingerprint, a level where the scanner runs a browser, its
+browsers sent at least one fingerprint from the target's /fingerprint.html,
+and every one reports a time zone of UTC, en-US as its first language and no
+ICE candidate. [observed] names what its final status must carry besides the
 findings: with certificates, at least one certificate the site served, and
 with answers, answers with a total above zero. And egress must have
 refused no host but the test target and the third-party host its home page
@@ -57,7 +61,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, TypeGuard
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 from . import output, runner, scanners, teststack, toolversions
 
@@ -93,6 +97,15 @@ LOGOUT_PATH = re.compile(
     r"(?:/[^/?#]*(?:log[-_]?out|logoff|sign[-_]?out|signoff)[^/?#]*(?:[/?#].*)?"
     r"|\?(?:[^#]*&)?[^=&#]*=(?:log[-_]?out|logoff|sign[-_]?out|signoff)(?:[&#].*)?)$"
 )
+# Where the test target's /fingerprint.html sends what its browser shows a
+# page about the host: one timeZone, the languages and the iceCandidates in
+# order, and a check that repeats the three as a JSON array.
+FINGERPRINT_PATH = "/fingerprint"
+# The time zones a hardened browser reports whatever the host's: UTC, as
+# Chromium reports the TZ its image sets, and Atlantic/Reykjavik, the zone of
+# UTC without daylight time that Firefox's resistFingerprinting reports.
+_UTC_ZONES = frozenset({"UTC", "Atlantic/Reykjavik"})
+_FIRST_LANGUAGE = "en-US"
 # What nginx answers a request it rejects at its request line or a header,
 # before it reads the Cookie, so the request log shows no session on it
 # whatever the scanner sent. The session check leaves these out.
@@ -128,7 +141,7 @@ LEVELS = (
 # check off unseen.
 _FILE_KEYS = frozenset({"takes_session", "observed", *(level.name for level in LEVELS)})
 _OBSERVED_KEYS = frozenset({"certificates", "answers"})
-_LEVEL_KEYS = frozenset({"rules", "paths", "rate", "rate_check", "rate_burst"})
+_LEVEL_KEYS = frozenset({"rules", "paths", "rate", "rate_check", "rate_burst", "fingerprint"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,13 +152,27 @@ class LevelExpectation:
     rate the job's requests a second. With rate_check, the job may send at
     most rate + 1 requests in any one second, or ceil(rate * rate_burst)
     when that is more, for a scanner whose limiter lets short bursts past
-    its rate. rate_burst is 1 or more, and 1 allows no burst."""
+    its rate. rate_burst is 1 or more, and 1 allows no burst. With
+    fingerprint, the job's browsers must send fingerprints that show nothing
+    of the host (fingerprint_problems)."""
 
     rules: tuple[str, ...]
     paths: tuple[str, ...] = ()
     rate: int = DEFAULT_RATE
     rate_check: bool = False
     rate_burst: float = 1.0
+    fingerprint: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Fingerprint:
+    """What a browser running the test target's /fingerprint.html showed the
+    page: its time zone, its languages in order, and the ICE candidates a
+    peer connection gathered."""
+
+    time_zone: str
+    languages: tuple[str, ...]
+    ice_candidates: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,6 +315,7 @@ def _level_expectation(rel: str, name: str, table: object) -> LevelExpectation:
         rate=rate,
         rate_check=_flag(rel, f"[{name}] rate_check", fields.get("rate_check", False)),
         rate_burst=float(burst),
+        fingerprint=_flag(rel, f"[{name}] fingerprint", fields.get("fingerprint", False)),
     )
 
 
@@ -453,11 +481,12 @@ def request_problems(
     """How requests, those the test target logged during one job at level,
     fall short of expect: each of its paths no request asked for, each
     submission of a form at Safe, the requests nginx served that lacked
-    session and each request to a logout path when takes_session, and with
-    its rate_check, more than its rate + 1 in one second, or than
-    ceil(rate * rate_burst) when that is more. A window of one second can
-    catch the first request of the limiter's next second, hence the one.
-    Empty when they pass."""
+    session and each request to a logout path when takes_session, with its
+    rate_check, more than its rate + 1 in one second, or than
+    ceil(rate * rate_burst) when that is more, and with its fingerprint, what
+    fingerprint_problems finds. A window of one second can catch the first
+    request of the limiter's next second, hence the one. Empty when they
+    pass."""
     asked = {request.path() for request in requests}
     problems = [
         f"the target was never asked for {path}" for path in expect.paths if path not in asked
@@ -486,7 +515,59 @@ def request_problems(
                 f"{busiest} requests reached the target in one second, "
                 f"past the job's rate of {expect.rate} a second{allowance}"
             )
+    if expect.fingerprint:
+        problems.extend(fingerprint_problems(requests))
     return problems
+
+
+def fingerprints(requests: Sequence[teststack.Request]) -> list[Fingerprint]:
+    """The fingerprints among requests: each request for FINGERPRINT_PATH
+    whose query holds one timeZone and one check, and whose check is the JSON
+    array the page writes of its timeZone, languages and iceCandidates. A
+    spider that asks for the path bare sends no check, and an active scan or
+    a fuzzer that replays the page's request with one value changed sends a
+    check that no longer repeats the values, so neither is a fingerprint."""
+    found: list[Fingerprint] = []
+    for request in requests:
+        if request.path() != FINGERPRINT_PATH:
+            continue
+        query = parse_qs(request.uri.partition("?")[2], keep_blank_values=True)
+        zones, checks = query.get("timeZone", []), query.get("check", [])
+        languages, candidates = query.get("languages", []), query.get("iceCandidates", [])
+        if len(zones) != 1 or len(checks) != 1:
+            continue
+        try:
+            check: object = json.loads(checks[0])
+        except json.JSONDecodeError:
+            continue
+        if check == [zones[0], languages, candidates]:
+            found.append(Fingerprint(zones[0], tuple(languages), tuple(candidates)))
+    return found
+
+
+def fingerprint_problems(requests: Sequence[teststack.Request]) -> list[str]:
+    """How the fingerprints among requests show the host: none sent at all,
+    or one that reports a time zone other than UTC, a first language other
+    than en-US, or an ICE candidate, which holds an address of the container
+    or the host. Each problem is named once, however many pages showed it.
+    Empty when they pass."""
+    found = fingerprints(requests)
+    if not found:
+        return [f"no browser sent the fingerprint /fingerprint.html takes to {FINGERPRINT_PATH}"]
+    problems: list[str] = []
+    for fingerprint in found:
+        if fingerprint.time_zone not in _UTC_ZONES:
+            problems.append(f"a browser showed the time zone {fingerprint.time_zone}, not UTC")
+        first = fingerprint.languages[0] if fingerprint.languages else "no language"
+        if first != _FIRST_LANGUAGE:
+            problems.append(
+                f"a browser showed {first} as its first language, not {_FIRST_LANGUAGE}"
+            )
+        problems.extend(
+            f"a browser showed the ICE candidate {candidate}"
+            for candidate in fingerprint.ice_candidates
+        )
+    return list(dict.fromkeys(problems))
 
 
 def request_summary(
@@ -497,7 +578,8 @@ def request_summary(
 ) -> str:
     """The line that sums up level's job: how many requests the test target
     logged, how many of them nginx answered 400, the hosts egress refused,
-    and with expect's rate_check, the busiest second against its allowance.
+    with expect's fingerprint, how many fingerprints its browsers sent, and
+    with its rate_check, the busiest second against its allowance.
     The session check leaves the 400s out, and nginx also answers 400 to
     some requests after it has read their headers, so their count is shown
     on every run, where a jump from the scanner's usual number shows. A
@@ -509,6 +591,8 @@ def request_summary(
         f"{rejected} answered 400 and left out of the session check, "
         f"egress refused {', '.join(sorted(refused)) or 'nothing'}"
     )
+    if expect.fingerprint:
+        summary = f"{summary}, {len(fingerprints(requests))} browser fingerprints"
     if not expect.rate_check:
         return summary
     busiest = _busiest_second(requests)

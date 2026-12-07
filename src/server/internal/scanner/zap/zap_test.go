@@ -79,8 +79,13 @@ func TestCommandRunsThePlan(t *testing.T) {
 	// scan on one host at a time, so its threads per host bound what is in
 	// flight. ZAP answers the requests a browser it drives makes of its own,
 	// Firefox's settings and telemetry among them, with a 403 rather than
-	// send them.
+	// send them. Its API takes the job's own key for every call
+	// (TestCommandKeysZAPsAPIForTheJobAlone).
+	got := configs(args)
+	delete(got, "api.key")
 	want := map[string]string{
+		"api.disablekey":                              "false",
+		"api.nokeyforsafeops":                         "false",
 		"network.connection.httpProxy.enabled":        "true",
 		"network.connection.httpProxy.host":           "outrider-egress",
 		"network.connection.httpProxy.port":           "3128",
@@ -93,12 +98,73 @@ func TestCommandRunsThePlan(t *testing.T) {
 		"scanner.hostPerScan":                         "1",
 		"network.localServers.browserRequestAction":   "BLOCK",
 	}
-	if got := configs(args); !reflect.DeepEqual(got, want) {
+	if !reflect.DeepEqual(got, want) {
 		t.Errorf("configs = %v, want %v", got, want)
 	}
 	for _, flag := range []string{"-addoninstall", "-addoninstallall", "-addonupdate", "-daemon", "-host", "-port"} {
 		if slices.Contains(args, flag) {
 			t.Errorf("args %q hold %s", args, flag)
+		}
+	}
+}
+
+// At Attack the Client Spider's proxy serves ZAP's API to the browser, which
+// runs the site's own scripts, and the API would hand one the replacer's
+// rules, which carry the session. So every call takes a key of the job's own,
+// random and never the same twice, and neither a key that is off nor safe
+// operations without one let a call past it.
+func TestCommandKeysZAPsAPIForTheJobAlone(t *testing.T) {
+	j := testJob(job.Attack, 40*time.Minute, "https://site.example/")
+	j.Headers = fixtureSession
+	first, work := command(t, j)
+	second, _ := command(t, j)
+	key := configs(first)["api.key"]
+	if len(key) < 26 || strings.Trim(key, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") != "" {
+		t.Errorf("api.key %q, want at least 26 characters of base32, 128 random bits", key)
+	}
+	if other := configs(second)["api.key"]; other == key {
+		t.Errorf("two jobs share the API key %q", key)
+	}
+	for name, want := range map[string]string{"api.disablekey": "false", "api.nokeyforsafeops": "false"} {
+		if got := configs(first)[name]; got != want {
+			t.Errorf("%s = %q, want %q", name, got, want)
+		}
+	}
+	// The key reaches ZAP on its command line alone, never in the plan,
+	// which ZAP prints.
+	plan, err := os.ReadFile(filepath.Join(work, "plan.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(plan), key) {
+		t.Error("the plan carries the API key")
+	}
+}
+
+// ZAP's browsers keep their profiles and caches in the work directory, which
+// the runner removes with the job, even one it stopped: geckodriver makes
+// each Firefox profile under TMPDIR, and Firefox caches under
+// XDG_CACHE_HOME. In the container's /tmp they would outlive the job, and a
+// cookie the site set reach the next one.
+func TestZAPCommandKeepsBrowserFilesUnderWork(t *testing.T) {
+	j := testJob(job.Attack, 40*time.Minute, "https://site.example/")
+	work := t.TempDir()
+	cmd, err := zap.New().Command(t.Context(), j, work)
+	if err != nil {
+		t.Fatalf("Command: %v", err)
+	}
+	for key, dir := range map[string]string{"TMPDIR": "tmp", "XDG_CACHE_HOME": "cache"} {
+		got := ""
+		for _, kv := range cmd.Env {
+			if v, ok := strings.CutPrefix(kv, key+"="); ok {
+				got = v
+			}
+		}
+		if want := filepath.Join(work, dir); got != want {
+			t.Errorf("%s = %q, want %q", key, got, want)
+		}
+		if info, err := os.Stat(got); err != nil || !info.IsDir() {
+			t.Errorf("%s %q is not a directory: %v", key, got, err)
 		}
 	}
 }
@@ -129,7 +195,17 @@ func TestStepsAreTheWholeJob(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Command: %v", err)
 	}
-	if got.Path != want.Path || !slices.Equal(got.Args, want.Args) || got.Dir != want.Dir || !slices.Equal(got.Env, want.Env) {
+	// Each run gets an API key of its own, the one argument that differs.
+	unkeyed := func(args []string) []string {
+		out := slices.Clone(args)
+		for i, arg := range out {
+			if strings.HasPrefix(arg, "api.key=") {
+				out[i] = "api.key="
+			}
+		}
+		return out
+	}
+	if got.Path != want.Path || !slices.Equal(unkeyed(got.Args), unkeyed(want.Args)) || got.Dir != want.Dir || !slices.Equal(got.Env, want.Env) {
 		t.Fatalf("the step runs %q %q in %q, want Command's %q %q in %q", got.Path, got.Args, got.Dir, want.Path, want.Args, want.Dir)
 	}
 }

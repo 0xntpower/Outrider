@@ -576,6 +576,70 @@ func TestStatusRoute(t *testing.T) {
 	}
 }
 
+// The UI polls the status route, so a control socket that keeps failing is
+// logged once for each change of error, and once more when it fails again
+// after an answer.
+func TestStatusWarnsOncePerChangeOfError(t *testing.T) {
+	logs := captureLogs(t)
+	f := newFixture(t)
+	mux := http.NewServeMux()
+	scan.Routes(mux, f.svc, "1.2.3")
+	gone := errors.New("dial tor's control socket: no such file or directory")
+	refused := errors.New("dial tor's control socket: connection refused")
+	steps := []struct {
+		ready  bool
+		err    error
+		warned int
+	}{
+		{false, gone, 1}, {false, gone, 1}, {false, gone, 1},
+		{false, refused, 2}, {false, refused, 2},
+		{true, nil, 2}, {false, nil, 2},
+		{false, refused, 3},
+	}
+	for i, s := range steps {
+		f.tor.setReady(s.ready, s.err)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/status", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("call %d: GET /api/v1/status = %d, want 200", i, rec.Code)
+		}
+		if n := withMessage(logs.records(t), "cannot ask Tor whether it is ready"); n != s.warned {
+			t.Fatalf("after call %d the warning was logged %d times, want %d", i, n, s.warned)
+		}
+	}
+}
+
+// Every answer that carries a scan carries its blocked warning and reason:
+// none for a scan just started, and once the worker recorded one, the list
+// and the scan's view both carry it.
+func TestScanJSONCarriesTheBlockedWarning(t *testing.T) {
+	f := newFixture(t)
+	a := f.api()
+	shop := f.site("Shop", "https://shop.example/")
+	rec := a.do(http.MethodPost, sitePath(shop.ID), `{"level":"safe","route":"tor"}`)
+	sc := decode[scan.Scan](t, rec, http.StatusCreated)
+	if !strings.Contains(rec.Body.String(), `"blocked_warning":false,"blocked_reason":""`) {
+		t.Errorf("the start answered %s, want no blocked warning and an empty reason", rec.Body.String())
+	}
+	markRunning(t, f.store, sc.ID)
+	const reason = "Blocked through Tor at the start: https://shop.example/."
+	if err := f.store.SetBlocked(t.Context(), sc.ID, reason); err != nil {
+		t.Fatalf("SetBlocked: %v", err)
+	}
+	want := `"blocked_warning":true,"blocked_reason":"` + reason + `"`
+	for what, body := range map[string]string{
+		"the list": a.do(http.MethodGet, sitePath(shop.ID), "").Body.String(),
+		"the scan": a.do(http.MethodGet, scanPath(sc.ID), "").Body.String(),
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("%s answered %s, want %s", what, body, want)
+		}
+	}
+	if v := a.view(sc.ID); !v.BlockedWarning || v.BlockedReason != reason {
+		t.Errorf("the view = %+v, want the warning and %q", v, reason)
+	}
+}
+
 // The exits a Tor scan used are on its page, and never in its export.
 func TestExportNeverHoldsExits(t *testing.T) {
 	f := newFixture(t)
