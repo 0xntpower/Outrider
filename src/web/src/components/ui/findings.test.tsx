@@ -569,6 +569,42 @@ test("a scan still running without findings says when they come", async () => {
   ).toBeInTheDocument()
 })
 
+const blockedReason = "zap met a challenge or a block in 74% of its 1200 answers."
+
+// The server sets the warning on a scan of any status, while it still runs too.
+test.each<[string, Scan]>([
+  ["completed", completed],
+  ["running", { ...completed, status: "running", runs: [{ scanner: "zap", state: "running" }] }],
+])("an empty list of a blocked scan never reads clean (%s)", async (_, scan) => {
+  renderFindings(
+    { [findingsPath]: json({ has_baseline: false, findings: [], fixed: [], dismissed_count: 0 }) },
+    { ...scan, blocked_warning: true, blocked_reason: blockedReason },
+  )
+  expect(
+    await screen.findByText(
+      "No findings, but the site blocked or challenged this scan, so this is not a clean result.",
+    ),
+  ).toBeInTheDocument()
+  expect(screen.queryByText(/^No findings (in this scan|yet)/)).not.toBeInTheDocument()
+})
+
+// A finding a blocked scan did not see may only have been behind the block.
+test("Fixed since says a blocked scan's missing findings may not be fixed", async () => {
+  renderFindings({}, { ...completed, blocked_warning: true, blocked_reason: blockedReason })
+  const fixed = await screen.findByRole("region", { name: "Fixed since the earlier scan" })
+  expect(
+    within(fixed).getByText(
+      "The site blocked or challenged this scan, so a finding it no longer shows may not be fixed.",
+    ),
+  ).toBeInTheDocument()
+})
+
+test("Fixed since says nothing of blocks for a scan the site did not block", async () => {
+  renderFindings({})
+  const fixed = await screen.findByRole("region", { name: "Fixed since the earlier scan" })
+  expect(within(fixed).queryByText(/blocked/)).not.toBeInTheDocument()
+})
+
 test("a scan whose every finding is dismissed says where they are", async () => {
   renderFindings({ [findingsPath]: json({ ...view, findings: [noCsp], dismissed_count: 1 }) })
   expect(

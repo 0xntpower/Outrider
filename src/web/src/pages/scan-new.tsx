@@ -119,6 +119,7 @@ function ScanForm(props: { site: Site }) {
   const navigate = useNavigate()
   const levelId = createUniqueId()
   const routeId = createUniqueId()
+  const linkId = createUniqueId()
   const agreedId = createUniqueId()
   const [level, setLevel] = createSignal<Level>("safe")
   const [route, setRoute] = createSignal<Route>("direct")
@@ -242,8 +243,15 @@ function ScanForm(props: { site: Site }) {
             </span>
             <RadioGroup
               aria-labelledby={routeId}
+              aria-describedby={linkable() ? linkId : undefined}
               value={route()}
-              onValueChange={(value) => setRoute(value === "tor" ? "tor" : "direct")}
+              onValueChange={(value) => {
+                setRoute(value === "tor" ? "tor" : "direct")
+                // A refusal is about the start on the route it was sent with,
+                // and Tor's says to scan directly. A start in flight keeps its
+                // busy button.
+                if (start.isError) start.reset()
+              }}
               class="md:grid-cols-2"
             >
               <Choice
@@ -258,16 +266,24 @@ function ScanForm(props: { site: Site }) {
               />
             </RadioGroup>
             <Show when={linkable()}>
-              <p class="text-muted-foreground">
+              <p id={linkId} class="text-muted-foreground">
                 {`${route() === "tor" ? "This site has direct scans." : "This site has scans through Tor."} A site that sees both can link them to this one by their pattern.`}
               </p>
             </Show>
+            {/* The scans decide only the line above, so a failed read is a
+                quiet line with its retry, not an alert over the form. */}
             <Show when={scans.isLoadingError}>
-              <LoadError
-                variant="warn"
-                title="Scans of this site could not be loaded"
-                query={scans}
-              />
+              <p class="flex flex-wrap items-center gap-x-2 text-muted-foreground">
+                Could not check this site's earlier scans.
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  busy={scans.fetchStatus === "fetching"}
+                  onClick={() => scans.refetch()}
+                >
+                  Retry
+                </Button>
+              </p>
             </Show>
           </div>
           <Show when={route() === "tor"}>

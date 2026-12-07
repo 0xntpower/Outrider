@@ -131,7 +131,7 @@ export function Findings(props: ParentProps<{ scan: Scan; source?: boolean }>) {
         </Switch>
       </Section>
       <Show when={loaded() && findings.data.has_baseline}>
-        <Fixed findings={findings.data.fixed} />
+        <Fixed findings={findings.data.fixed} blocked={props.scan.blocked_warning} />
       </Show>
     </>
   )
@@ -187,9 +187,7 @@ function FindingsList(props: { view: FindingsView; scan: Scan; source: boolean }
       </Show>
       <Show
         when={shown().length > 0}
-        fallback={
-          <EmptyState>{emptyText(filter(), props.view, scanEnded(props.scan.status))}</EmptyState>
-        }
+        fallback={<EmptyState>{emptyText(filter(), props.view, props.scan)}</EmptyState>}
       >
         {/* A sheet under the heading: a rule above the rows and rules
             between them, with no box to clip a focus outline (HRW 8.1). */}
@@ -206,10 +204,15 @@ function FindingsList(props: { view: FindingsView; scan: Scan; source: boolean }
 }
 
 /** What an empty list says: why the scan has no findings, or why the filter
- *  holds none, and where to look instead. */
-function emptyText(filter: Filter, view: FindingsView, ended: boolean): string {
+ *  holds none, and where to look instead. A scan the site blocked never reads
+ *  clean, while it runs either, since the server warns as soon as it sees a
+ *  block. */
+function emptyText(filter: Filter, view: FindingsView, scan: Scan): string {
   if (view.findings.length === 0) {
-    return ended
+    if (scan.blocked_warning) {
+      return "No findings, but the site blocked or challenged this scan, so this is not a clean result."
+    }
+    return scanEnded(scan.status)
       ? "No findings in this scan."
       : "No findings yet. Each scanner's findings show here when it ends."
   }
@@ -666,11 +669,21 @@ function Dismissal(props: {
  *  as what the list covers.
  *  It names no scanner: the view holds only this scan's runs, and a scanner
  *  that failed in the baseline but completed now with nothing found leaves
- *  no trace in it, so a list would read as complete when it may not be. */
-function Fixed(props: { findings: Finding[] }) {
+ *  no trace in it, so a list would read as complete when it may not be.
+ *  When the site blocked or challenged this scan, a scanner that completed
+ *  may have met the block where the finding was, so the section says so. */
+function Fixed(props: { findings: Finding[]; blocked: boolean }) {
   return (
     <Section title="Fixed since the earlier scan">
-      <p class="text-muted-foreground">Covers scanners that completed in both scans.</p>
+      <div class="flex flex-col gap-1 text-muted-foreground">
+        <p>Covers scanners that completed in both scans.</p>
+        <Show when={props.blocked}>
+          <p>
+            The site blocked or challenged this scan, so a finding it no longer shows may not be
+            fixed.
+          </p>
+        </Show>
+      </div>
       <Show
         when={props.findings.length > 0}
         fallback={<EmptyState>Nothing fixed since the earlier scan.</EmptyState>}
