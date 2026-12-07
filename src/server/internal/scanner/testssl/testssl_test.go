@@ -582,10 +582,57 @@ func TestObserveOfARunWithoutHTTPSIsEmpty(t *testing.T) {
 	}
 }
 
+// Each host's results are a file of their own, and Observe reads every one,
+// in the order they are listed.
+func TestObserveReadsEveryHostsResults(t *testing.T) {
+	work := workWith(t, "testtarget_p443.json", "twocerts_p443.json")
+	got, err := testssl.New().Observe(t.Context(), testJob("https://testtarget/", "https://site.example/"), work)
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	want := job.Observations{Certificates: []job.Certificate{
+		{Host: "testtarget", Port: 443, SHA256: "12d6709824da3326b5d40afafc934896f3394c57130cff6eac1117538c2a93f4"},
+		{Host: "site.example", Port: 443, SHA256: "ccbf76d20974e563eb51d22ff1171a30472e0ae643b17863befd53614e7fefad"},
+		{Host: "site.example", Port: 443, SHA256: "bac57df66fe6368188d1d4521bcffaecee76a03a50ff297a13439f7164de0a5f"},
+	}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Observe = %+v, want %+v", got, want)
+	}
+}
+
+// A host testssl.sh could not reach served no certificate, which is no error
+// of Observe's. Findings reports the host it could not test.
+func TestObserveOfAHostItCouldNotReachIsEmpty(t *testing.T) {
+	work := workWith(t, "refused_p443.json")
+	got, err := testssl.New().Observe(t.Context(), testJob("https://outside.example/"), work)
+	if err != nil || !reflect.DeepEqual(got, job.Observations{}) {
+		t.Fatalf("Observe = %+v, %v, want nothing observed", got, err)
+	}
+}
+
+// A run that was stopped closes its file on testssl.sh's own marker, a WARN
+// scanTime of "Scan interrupted", which hosts it could not test end on too.
+// The certificates it reached before the stop still count, and the job's
+// state says it did not complete. The fixture is a run cancelled during the
+// vulnerability checks, after the certificate's entries.
+func TestObserveOfACancelledRunReportsWhatItReached(t *testing.T) {
+	work := workWith(t, "testtarget_p443_cancelled.json")
+	got, err := testssl.New().Observe(t.Context(), testJob("https://testtarget/"), work)
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	want := job.Observations{Certificates: []job.Certificate{
+		{Host: "testtarget", Port: 443, SHA256: "12d6709824da3326b5d40afafc934896f3394c57130cff6eac1117538c2a93f4"},
+	}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Observe = %+v, want %+v", got, want)
+	}
+}
+
 // A certificate list goes on the job's status as Observe returns it, so
-// Observe refuses one it cannot vouch for whole: a fingerprint that is not
-// SHA-256, a certificate of a host and port the job never named, and a
-// results file it cannot read to its end.
+// Observe refuses one that holds what it cannot vouch for, a fingerprint
+// that is not SHA-256 or a certificate of a host and port the job never
+// named, and one read from a results file cut off before its end.
 func TestObserveRefusesWhatItCannotTrust(t *testing.T) {
 	sum := strings.Repeat("AB", 32)
 	for name, c := range map[string]struct {
