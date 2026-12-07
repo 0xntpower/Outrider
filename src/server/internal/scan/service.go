@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -45,8 +47,8 @@ type Scanner interface {
 	Clear() error
 }
 
-// Scope publishes the running scan's scope to egress and reads back what
-// egress refused. egress.ScopeFile implements it.
+// Scope publishes the running scan's scope to one route's egress and reads
+// back what that egress refused. egress.ScopeFile implements it.
 type Scope interface {
 	Publish(s egress.Scope) error
 	Clear() error
@@ -67,8 +69,6 @@ type Scope interface {
 // (findingsTimeout, 2 min, in scanner/runner). A runner past its deadline
 // reports within the same window. 4 min each leaves room above it.
 type Config struct {
-	// Proxy is the egress address each job sends its requests through.
-	Proxy string // http://outrider-egress:3128
 	// Poll is how often the worker looks at the queue, and at the running
 	// scan's jobs.
 	Poll time.Duration // 1 s
@@ -166,8 +166,9 @@ type Service struct {
 	findings Findings
 	// dirs are the scanners' job directories, sorted by name, the order a
 	// scan's runs take.
-	dirs  []dir
-	scope Scope
+	dirs []dir
+	// lanes hold a lane for every route.
+	lanes map[Route]Lane
 	cfg   Config
 	// wake tells the worker that Start queued a scan or Cancel asked for one
 	// to stop. It holds one signal, and a signal already pending covers the
@@ -187,12 +188,14 @@ type Service struct {
 }
 
 // NewService returns the service of the scans in store. scanners are the job
-// directories by scanner name, every scan runs all of them, and scope is
-// where the running scan's scope goes. A Config with a duration that is not
-// positive is an error naming each, so the server fails at its start rather
-// than with a worker that cannot run.
-func NewService(store *Store, sites Sites, findings Findings, scanners map[string]Scanner, scope Scope, cfg Config) (*Service, error) {
-	if err := cfg.validate(); err != nil {
+// directories by scanner name, and every scan runs all of them. lanes are
+// the egresses by route: a scan's scope goes to its route's lane, and its
+// jobs name that lane's proxy. A Config with a duration that is not positive,
+// a route without a lane, or a lane without a scope or a proxy is an error
+// naming each, so the server fails at its start rather than with a worker
+// that cannot run.
+func NewService(store *Store, sites Sites, findings Findings, scanners map[string]Scanner, lanes map[Route]Lane, cfg Config) (*Service, error) {
+	if err := errors.Join(cfg.validate(), checkLanes(lanes)); err != nil {
 		return nil, err
 	}
 	dirs := make([]dir, 0, len(scanners))
@@ -205,7 +208,7 @@ func NewService(store *Store, sites Sites, findings Findings, scanners map[strin
 		sites:    sites,
 		findings: findings,
 		dirs:     dirs,
-		scope:    scope,
+		lanes:    maps.Clone(lanes),
 		cfg:      cfg,
 		wake:     make(chan struct{}, 1),
 		sessions: make(map[int64]job.Headers),
@@ -213,54 +216,100 @@ func NewService(store *Store, sites Sites, findings Findings, scanners map[strin
 	}, nil
 }
 
-// Start queues a scan of the site at level, by every scanner, and wakes the
-// worker. An attack scan needs confirmAttack. headers is the session, empty
-// for none: it must pass job.ValidateHeaders, and every start URL of the site
-// must be https, so the session never crosses the wire in clear text, and
-// off a logout path, which every scanner leaves out of a session job. A
+// Start queues a scan of the site at level on route, by every scanner, and
+// wakes the worker. An attack scan needs confirmAttack. headers is the
+// session, empty for none: it must pass job.ValidateHeaders, every start URL
+// of the site must be https, so the session never crosses the wire in clear
+// text, and none may be on a logout path, which feroxbuster and nuclei's own
+// run would request with the session, ending it, while the other steps leave
+// out everything under it (checkLogout). A Tor scan takes no session, and
+// needs start URLs whose hosts are names, since Tor refuses an address. A
 // request that fails any of these is an error matching ErrInvalid, and
 // nothing is queued. A site that does not exist is the Sites error, which
 // site.Store gives as site.ErrNotFound.
-func (s *Service) Start(ctx context.Context, siteID int64, level job.Level, confirmAttack bool, headers job.Headers) (Scan, error) {
-	if err := checkRequest(level, confirmAttack, headers); err != nil {
+func (s *Service) Start(ctx context.Context, siteID int64, level job.Level, route Route, confirmAttack bool, headers job.Headers) (Scan, error) {
+	if err := checkRequest(level, route, confirmAttack, headers); err != nil {
 		return Scan{}, err
 	}
 	st, err := s.sites.Get(ctx, siteID)
 	if err != nil {
 		return Scan{}, fmt.Errorf("start a scan of site %d: %w", siteID, err)
 	}
-	if len(headers) > 0 {
-		if err := checkHTTPS(st.URLs); err != nil {
-			return Scan{}, err
-		}
-		if err := checkLogout(st.URLs); err != nil {
-			return Scan{}, err
-		}
+	if err := checkSite(st.URLs, route, len(headers) > 0); err != nil {
+		return Scan{}, err
 	}
-	sc, err := s.enqueue(ctx, st, level, slices.Clone(headers))
+	sc, err := s.enqueue(ctx, st, level, route, slices.Clone(headers))
 	if err != nil {
 		return Scan{}, fmt.Errorf("start a scan of site %d: %w", siteID, err)
 	}
 	s.wakeWorker()
 	slog.InfoContext(ctx, "scan queued", "scan_id", sc.ID, "site_id", siteID, "level", level.String(),
-		"has_session", sc.HasSession)
+		"route", route.String(), "has_session", sc.HasSession)
 	return sc, nil
 }
 
 // checkRequest checks what Start is asked for that needs no site.
-func checkRequest(level job.Level, confirmAttack bool, headers job.Headers) error {
+func checkRequest(level job.Level, route Route, confirmAttack bool, headers job.Headers) error {
 	switch {
 	case level != job.Safe && level != job.Attack:
 		return invalid("Choose the scan's level, safe or attack.")
+	case !route.valid():
+		return invalid("Choose the scan's route, direct or tor.")
 	case level == job.Attack && !confirmAttack:
 		return invalid("An attack scan submits forms with attack payloads, which can send mail and create records " +
 			"on the site. Confirm the attack to start it.")
+	case route == RouteTor && len(headers) > 0:
+		// Checked before the headers themselves, so a Tor scan never takes
+		// one whatever it holds.
+		return invalid("A scan through Tor takes no session. The scanners do not check certificates, so a Tor " +
+			"exit could read it, and a session names your account. Start it without one, or directly.")
 	}
 	// ValidateHeaders names a header by its position and never quotes it.
 	if err := job.ValidateHeaders(headers); err != nil {
 		return invalid("Session " + err.Error() + ", or start the scan without a session.")
 	}
 	return nil
+}
+
+// checkSite checks the site's start URLs, urls, for a scan on route, with a
+// session or without.
+func checkSite(urls []string, route Route, session bool) error {
+	if route == RouteTor {
+		if err := checkHostNames(urls); err != nil {
+			return err
+		}
+	}
+	if !session {
+		return nil
+	}
+	if err := checkHTTPS(urls); err != nil {
+		return err
+	}
+	return checkLogout(urls)
+}
+
+// checkHostNames refuses a Tor scan of a site with start URLs whose hosts
+// are IP addresses, naming each. Tor's SafeSocks refuses a connection that
+// names an address in place of a host name, as one whose name was resolved
+// before it reached Tor would. A stored start URL is in site.ParseURL's form,
+// which spells an IP address in its canonical form.
+func checkHostNames(urls []string) error {
+	var addresses []string
+	for _, raw := range urls {
+		u, err := url.Parse(raw)
+		if err != nil {
+			// A stored start URL always parses, as site.ParseURL checked it.
+			continue
+		}
+		if _, err := netip.ParseAddr(u.Hostname()); err == nil {
+			addresses = append(addresses, raw)
+		}
+	}
+	if len(addresses) == 0 {
+		return nil
+	}
+	return invalid("A scan through Tor needs host names, and Tor refuses an address in place of a name. " +
+		"These start URLs are IP addresses: " + strings.Join(addresses, ", ") + ". Use host names, or scan directly.")
 }
 
 // checkHTTPS refuses a session for a site with start URLs that are not https,
@@ -280,40 +329,44 @@ func checkHTTPS(urls []string) error {
 		strings.Join(plain, ", ") + ". Change them to https, or start the scan without a session.")
 }
 
-// checkLogout refuses a session for a site with start URLs that
-// job.LogoutPath matches, naming each. A session job never requests a URL on
-// a logout path, as one may end the session, so ZAP, the crawl and the key
-// check and fuzzing would leave out everything under it and the scan would
-// still read complete.
+// checkLogout refuses a session for a site with start URLs on a logout path,
+// naming each: URLs whose text job.LogoutPath matches, or whose path and query
+// it matches percent-decoded (job.LogsOut), as the site reads them. feroxbuster
+// and nuclei's own run request a start URL itself, with the session, which a
+// logout path may end. ZAP, the crawl and the key check and fuzzing keep a
+// session job off a logout path, so they would leave out everything under it
+// while the scan still read complete.
 func checkLogout(urls []string) error {
 	var out []string
-	for _, u := range urls {
-		if job.LogoutPath.MatchString(u) {
-			out = append(out, u)
+	for _, raw := range urls {
+		u, err := url.Parse(raw)
+		if job.LogoutPath.MatchString(raw) || err == nil && job.LogsOut(u) {
+			out = append(out, raw)
 		}
 	}
 	if len(out) == 0 {
 		return nil
 	}
-	return invalid("A scan with a session never requests a logout path, and these start URLs are on one: " +
-		strings.Join(out, ", ") + ". Start the scan without a session, or from URLs off that path.")
+	return invalid("A scan with a session never requests a URL with logout, logoff, signout or signoff in a path " +
+		"segment or query value, and the site has start URLs with one: " + strings.Join(out, ", ") +
+		". Change them, or start the scan without a session.")
 }
 
 // enqueue queues the scan, and holds a session scan's session for the
 // worker. starting covers the gap between the two, so the worker never takes
 // the session for lost while this Start still has it.
-func (s *Service) enqueue(ctx context.Context, st site.Site, level job.Level, headers job.Headers) (Scan, error) {
+func (s *Service) enqueue(ctx context.Context, st site.Site, level job.Level, route Route, headers job.Headers) (Scan, error) {
 	names := make([]string, 0, len(s.dirs))
 	for _, d := range s.dirs {
 		names = append(names, d.name)
 	}
 	if len(headers) == 0 {
-		return s.store.Enqueue(ctx, st.ID, level, false, st.URLs, st.Hosts, names)
+		return s.store.Enqueue(ctx, st.ID, level, route, false, st.URLs, st.Hosts, names)
 	}
 	s.mu.Lock()
 	s.starting++
 	s.mu.Unlock()
-	sc, err := s.store.Enqueue(ctx, st.ID, level, true, st.URLs, st.Hosts, names)
+	sc, err := s.store.Enqueue(ctx, st.ID, level, route, true, st.URLs, st.Hosts, names)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.starting--
@@ -367,16 +420,18 @@ func (s *Service) Delete(ctx context.Context, id int64) error {
 	return err
 }
 
-// Recover settles what a restart left behind, and runs before Run. The
-// store's Recover fails the scans the restart interrupted, every scanner's
-// job directory is cleared, so each runner abandons the job it holds, and the
-// scope is cleared, so egress refuses everything until the next scan. The
-// service forgets the session of each queued scan the store failed.
+// Recover settles what a restart left behind, and runs before Run, before
+// the server answers. The store's Recover fails the scans the restart
+// interrupted, every scanner's job directory is cleared, so each runner
+// abandons the job it holds, and every lane's scope is cleared, so both
+// egresses refuse everything until the next scan. The service forgets the
+// session of each queued scan the store failed.
 //
-// A scope it cannot clear is an error, since egress would keep admitting the
-// interrupted scan's hosts. A job directory it cannot clear is logged: the
-// scanner side can leave one the server cannot empty, a restart would meet it
-// again, and the scanner's runs fail with reasonClear until it clears.
+// A scope it cannot clear is an error, since that egress would keep admitting
+// the interrupted scan's hosts. It still clears every other. A job directory
+// it cannot clear is logged: the scanner side can leave one the server cannot
+// empty, a restart would meet it again, and the scanner's runs fail with
+// reasonClear until it clears.
 func (s *Service) Recover(ctx context.Context) error {
 	failed, err := s.store.Recover(ctx)
 	if err != nil {
@@ -392,10 +447,44 @@ func (s *Service) Recover(ctx context.Context) error {
 				"scanner", d.name, "error", err)
 		}
 	}
-	if err := s.scope.Clear(); err != nil {
-		return fmt.Errorf("recover the scan service: clear the scope: %w", err)
+	if err := s.clearLanes(0); err != nil {
+		return fmt.Errorf("recover the scan service: %w", err)
 	}
 	return nil
+}
+
+// checkLanes names every route lanes holds no lane for, and every lane
+// without a scope or a proxy.
+func checkLanes(lanes map[Route]Lane) error {
+	var errs []error
+	for r := RouteDirect; r <= RouteTor; r++ {
+		l, ok := lanes[r]
+		switch {
+		case !ok:
+			errs = append(errs, fmt.Errorf("the scan service has no lane for the %v route", r))
+		case l.Scope == nil:
+			errs = append(errs, fmt.Errorf("the scan service's %v lane has no scope", r))
+		case l.Proxy == "":
+			errs = append(errs, fmt.Errorf("the scan service's %v lane has no proxy", r))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// clearLanes clears the scope of every lane but keep's, in route order, so
+// each of their egresses refuses everything. keep 0 clears them all. A lane
+// that fails does not stop the others, and the error names each.
+func (s *Service) clearLanes(keep Route) error {
+	var errs []error
+	for r := RouteDirect; r <= RouteTor; r++ {
+		if r == keep {
+			continue
+		}
+		if err := s.lanes[r].Scope.Clear(); err != nil {
+			errs = append(errs, fmt.Errorf("clear the %v scope: %w", r, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // wakeWorker signals the worker, or leaves the signal already pending.

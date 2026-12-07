@@ -17,8 +17,10 @@ import (
 	"testing"
 	"time"
 
+	"outrider/internal/egress"
 	"outrider/internal/platform/buildinfo"
 	"outrider/internal/platform/httpserve"
+	"outrider/internal/scan"
 )
 
 func env(vars map[string]string) func(string) string {
@@ -40,6 +42,10 @@ func TestLoadConfigDefaults(t *testing.T) {
 		cfg.egressProxy != "http://outrider-egress:3128" {
 		t.Fatalf("cfg = %+v, want /jobs, /scope/scope.json, /egress-log and http://outrider-egress:3128", cfg)
 	}
+	if cfg.torScopeFile != "/scope-tor/scope.json" || cfg.egressTorLogDir != "/egress-tor-log" ||
+		cfg.egressTorProxy != "http://outrider-egress-tor:3128" {
+		t.Fatalf("cfg = %+v, want /scope-tor/scope.json, /egress-tor-log and http://outrider-egress-tor:3128", cfg)
+	}
 }
 
 func TestLoadConfigReadsTheEnvironment(t *testing.T) {
@@ -52,6 +58,10 @@ func TestLoadConfigReadsTheEnvironment(t *testing.T) {
 		"OUTRIDER_SCOPE_FILE":     "/srv/scope/current.json",
 		"OUTRIDER_EGRESS_LOG_DIR": "/srv/refused",
 		"OUTRIDER_EGRESS_PROXY":   "http://10.0.0.5:8080",
+
+		"OUTRIDER_TOR_SCOPE_FILE":     "/srv/scope-tor/current.json",
+		"OUTRIDER_EGRESS_TOR_LOG_DIR": "/srv/refused-tor",
+		"OUTRIDER_EGRESS_TOR_PROXY":   "http://10.0.0.6:8080",
 	}))
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
@@ -65,6 +75,42 @@ func TestLoadConfigReadsTheEnvironment(t *testing.T) {
 	if cfg.jobsDir != "/srv/jobs" || cfg.scopeFile != "/srv/scope/current.json" || cfg.egressLogDir != "/srv/refused" ||
 		cfg.egressProxy != "http://10.0.0.5:8080" {
 		t.Fatalf("cfg = %+v, want the jobs, scope, egress log and proxy settings", cfg)
+	}
+	if cfg.torScopeFile != "/srv/scope-tor/current.json" || cfg.egressTorLogDir != "/srv/refused-tor" ||
+		cfg.egressTorProxy != "http://10.0.0.6:8080" {
+		t.Fatalf("cfg = %+v, want the Tor scope, egress log and proxy settings", cfg)
+	}
+}
+
+// Each lane pairs a route's scope file and refusal log with that route's
+// proxy. A Tor scope with the direct proxy would send a Tor scan's jobs to
+// the direct egress.
+func TestLanesPairEachScopeWithItsProxy(t *testing.T) {
+	cfg, err := loadConfig(env(nil))
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	got := lanes(cfg)
+	want := map[scan.Route]struct {
+		scope egress.ScopeFile
+		proxy string
+	}{
+		scan.RouteDirect: {egress.ScopeFile{Path: "/scope/scope.json", LogDir: "/egress-log"}, "http://outrider-egress:3128"},
+		scan.RouteTor: {
+			egress.ScopeFile{Path: "/scope-tor/scope.json", LogDir: "/egress-tor-log"}, "http://outrider-egress-tor:3128",
+		},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("lanes = %+v, want one for each of %d routes", got, len(want))
+	}
+	for route, w := range want {
+		lane, ok := got[route]
+		if !ok {
+			t.Fatalf("no lane for %v", route)
+		}
+		if scope, ok := lane.Scope.(egress.ScopeFile); !ok || scope != w.scope || lane.Proxy != w.proxy {
+			t.Errorf("the %v lane = %+v, want %+v through %s", route, lane, w.scope, w.proxy)
+		}
 	}
 }
 
@@ -96,18 +142,22 @@ func freeAddr(t *testing.T) string {
 }
 
 func TestRunServerExitsOneWhenRecoverFails(t *testing.T) {
-	vars := scanEnv(t)
-	// The scope file is a directory with a file in it, which Recover cannot
-	// remove when it clears the scope. A server that skipped Recover would
-	// serve until ctx ends and then exit 0.
-	if err := os.MkdirAll(filepath.Join(vars["OUTRIDER_SCOPE_FILE"], "planted"), 0o700); err != nil {
-		t.Fatalf("plant a directory at the scope file: %v", err)
-	}
-	vars["OUTRIDER_LISTEN"] = freeAddr(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	if code := runServer(ctx, env(vars)); code != 1 {
-		t.Fatalf("exit = %d when Recover fails, want 1", code)
+	for _, setting := range []string{"OUTRIDER_SCOPE_FILE", "OUTRIDER_TOR_SCOPE_FILE"} {
+		t.Run(setting, func(t *testing.T) {
+			vars := scanEnv(t)
+			// The scope file is a directory with a file in it, which Recover
+			// cannot remove when it clears the scope. A server that skipped
+			// Recover would serve until ctx ends and then exit 0.
+			if err := os.MkdirAll(filepath.Join(vars[setting], "planted"), 0o700); err != nil {
+				t.Fatalf("plant a directory at the scope file: %v", err)
+			}
+			vars["OUTRIDER_LISTEN"] = freeAddr(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if code := runServer(ctx, env(vars)); code != 1 {
+				t.Fatalf("exit = %d when Recover fails, want 1", code)
+			}
+		})
 	}
 }
 
@@ -125,6 +175,12 @@ func TestRunServerExitsOneWhenAScanDirectoryIsMissing(t *testing.T) {
 		}},
 		{"the egress log directory missing", "OUTRIDER_EGRESS_LOG_DIR", func(t *testing.T, vars map[string]string) string {
 			return remove(t, vars["OUTRIDER_EGRESS_LOG_DIR"])
+		}},
+		{"the Tor scope file's directory missing", "OUTRIDER_TOR_SCOPE_FILE", func(t *testing.T, vars map[string]string) string {
+			return remove(t, filepath.Dir(vars["OUTRIDER_TOR_SCOPE_FILE"]))
+		}},
+		{"the Tor egress log directory missing", "OUTRIDER_EGRESS_TOR_LOG_DIR", func(t *testing.T, vars map[string]string) string {
+			return remove(t, vars["OUTRIDER_EGRESS_TOR_LOG_DIR"])
 		}},
 		{"the egress log directory a file", "OUTRIDER_EGRESS_LOG_DIR", func(t *testing.T, vars map[string]string) string {
 			path := remove(t, vars["OUTRIDER_EGRESS_LOG_DIR"])
@@ -248,6 +304,9 @@ func TestRunServerRunsScansAndStopsItsWorker(t *testing.T) {
 	if _, err := os.Stat(vars["OUTRIDER_SCOPE_FILE"]); err != nil {
 		t.Fatalf("the scope was not published: %v", err)
 	}
+	if _, err := os.Stat(vars["OUTRIDER_TOR_SCOPE_FILE"]); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a direct scan left a Tor scope (%v), want none", err)
+	}
 
 	cancel()
 	select {
@@ -289,15 +348,18 @@ func TestLoadConfigTestRate(t *testing.T) {
 
 func TestLoadConfigNamesEveryBadField(t *testing.T) {
 	_, err := loadConfig(env(map[string]string{
-		"OUTRIDER_LISTEN":       "nowhere",
-		"OUTRIDER_LOG_LEVEL":    "loud",
-		"OUTRIDER_HOSTS":        "https://outrider.example.ts.net:8730",
-		"OUTRIDER_EGRESS_PROXY": "outrider-egress:3128",
+		"OUTRIDER_LISTEN":           "nowhere",
+		"OUTRIDER_LOG_LEVEL":        "loud",
+		"OUTRIDER_HOSTS":            "https://outrider.example.ts.net:8730",
+		"OUTRIDER_EGRESS_PROXY":     "outrider-egress:3128",
+		"OUTRIDER_EGRESS_TOR_PROXY": "socks5://outrider-egress-tor:3128",
 	}))
 	if err == nil {
-		t.Fatal("loadConfig accepted a bad listen address, log level, host list and proxy")
+		t.Fatal("loadConfig accepted a bad listen address, log level, host list and proxies")
 	}
-	for _, field := range []string{"OUTRIDER_LISTEN", "OUTRIDER_LOG_LEVEL", "OUTRIDER_HOSTS", "OUTRIDER_EGRESS_PROXY"} {
+	for _, field := range []string{
+		"OUTRIDER_LISTEN", "OUTRIDER_LOG_LEVEL", "OUTRIDER_HOSTS", "OUTRIDER_EGRESS_PROXY", "OUTRIDER_EGRESS_TOR_PROXY",
+	} {
 		if !strings.Contains(err.Error(), field) {
 			t.Fatalf("error %q does not name %s", err, field)
 		}
@@ -311,7 +373,9 @@ func scanEnv(t *testing.T) map[string]string {
 	t.Helper()
 	dir := t.TempDir()
 	jobs := filepath.Join(dir, "jobs")
-	for _, d := range []string{"jobs/feroxbuster", "jobs/nuclei", "jobs/testssl", "jobs/zap", "scope", "egress-log"} {
+	for _, d := range []string{
+		"jobs/feroxbuster", "jobs/nuclei", "jobs/testssl", "jobs/zap", "scope", "egress-log", "scope-tor", "egress-tor-log",
+	} {
 		if err := os.MkdirAll(filepath.Join(dir, d), 0o700); err != nil {
 			t.Fatalf("make %s: %v", d, err)
 		}
@@ -322,6 +386,9 @@ func scanEnv(t *testing.T) map[string]string {
 		"OUTRIDER_SCOPE_FILE":     filepath.Join(dir, "scope", "scope.json"),
 		"OUTRIDER_EGRESS_LOG_DIR": filepath.Join(dir, "egress-log"),
 		"OUTRIDER_LOG_LEVEL":      "error",
+
+		"OUTRIDER_TOR_SCOPE_FILE":     filepath.Join(dir, "scope-tor", "scope.json"),
+		"OUTRIDER_EGRESS_TOR_LOG_DIR": filepath.Join(dir, "egress-tor-log"),
 	}
 }
 

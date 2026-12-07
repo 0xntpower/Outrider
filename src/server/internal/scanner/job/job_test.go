@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -315,6 +316,32 @@ func TestLogoutPath(t *testing.T) {
 	} {
 		if job.LogoutPath.MatchString(p) {
 			t.Errorf("LogoutPath matches %q", p)
+		}
+	}
+}
+
+// LogsOut reads a URL's path and query as the site does, percent-decoded, so
+// a logout word escaped in the URL is still one. The query decodes one
+// &-separated piece at a time, so a bad escape in one parameter leaves a
+// logout value in another a match.
+func TestLogsOut(t *testing.T) {
+	for raw, want := range map[string]bool{
+		"https://site.example/logout":                          true,
+		"https://site.example/%6Cogout":                        true,
+		"https://site.example/release-sign%6Fff/":              true,
+		"https://site.example/sign%2Dout?q=%zz":                true,
+		"https://site.example/index.php?action=log%6Fut":       true,
+		"https://site.example/index.php?action=log%6Fut&x=%zz": true,
+		"https://site.example/a?x=1":                           false,
+		"https://site.example/home?next=%2Flogout":             false,
+		"https://logout.example/":                              false,
+	} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", raw, err)
+		}
+		if got := job.LogsOut(u); got != want {
+			t.Errorf("LogsOut(%q) = %v, want %v", raw, got, want)
 		}
 	}
 }

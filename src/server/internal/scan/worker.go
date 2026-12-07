@@ -3,6 +3,8 @@ package scan
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"io/fs"
 	"log/slog"
@@ -20,11 +22,12 @@ import (
 // The errors the worker gives a run it ends itself, and a scan it fails.
 const (
 	reasonNoScanner     = "Outrider does not have this scanner"
-	reasonNoLimits      = "Outrider has no deadline or rate for this scanner at this level"
+	reasonNoLimits      = "Outrider has no deadline or rate for this scanner at this level and route"
 	reasonClear         = "Outrider could not clear the scanner's job directory"
 	reasonSubmit        = "Outrider could not hand the job to the scanner"
 	reasonFindings      = "Outrider could not read the scanner's findings"
 	reasonScope         = "Outrider could not publish the scan's scope to egress"
+	reasonOtherScope    = "Outrider could not clear the scope of the other route's egress"
 	reasonNoneCompleted = "no scanner completed its run"
 )
 
@@ -94,8 +97,8 @@ func (t *task) open() bool {
 
 // Run is the worker. Until ctx ends it runs the queued scans, one at a time
 // and oldest first, each to its end, and acts on the owner's cancels. It
-// returns nil once ctx ends. A scan running then is abandoned: its scope and
-// job directories are cleared, which stops its jobs, and the store keeps it
+// returns nil once ctx ends. A scan running then is abandoned: every scope
+// and job directory is cleared, which stops its jobs, and the store keeps it
 // running for Recover to fail at the next start.
 func (s *Service) Run(ctx context.Context) error {
 	tick := time.NewTicker(s.cfg.Poll)
@@ -208,25 +211,47 @@ func (s *Service) run(ctx context.Context, sc Scan, headers job.Headers) bool {
 	return true
 }
 
-// begin publishes the scan's scope, then hands each scanner its job. A run
-// whose job cannot be handed over fails at once, and the scan goes on with
-// the others.
+// begin clears every other route's scope, then publishes the scan's on its
+// route's lane, then hands each scanner its job, which names that lane's
+// proxy. So the egress of the other route holds no scope and refuses
+// everything the scan sends it. A Tor scope carries a fresh isolation nonce,
+// which lives in it alone. A run whose job cannot be handed over fails at
+// once, and the scan goes on with the others.
 func (s *Service) begin(ctx context.Context, r *running, headers job.Headers) error {
+	lane := s.lanes[r.scan.Route]
 	scope := scopeOf(r.scan)
-	if err := s.scope.Publish(scope); err != nil {
+	if r.scan.Route == RouteTor {
+		scope.Isolation = newIsolation()
+	}
+	if err := s.clearLanes(r.scan.Route); err != nil {
+		return &failure{reason: reasonOtherScope, err: err}
+	}
+	if err := lane.Scope.Publish(scope); err != nil {
 		return &failure{reason: reasonScope, err: err}
 	}
-	slog.InfoContext(ctx, "scan started", "scan_id", r.scan.ID, "level", r.scan.Level.String(), "hosts", scope.Hosts,
-		"ports", scope.Ports, "https_only", scope.HTTPSOnly, "allow_oob", scope.AllowOOB)
+	slog.InfoContext(ctx, "scan started", "scan_id", r.scan.ID, "level", r.scan.Level.String(),
+		"route", r.scan.Route.String(), "hosts", scope.Hosts, "ports", scope.Ports, "https_only", scope.HTTPSOnly,
+		"allow_oob", scope.AllowOOB)
 	r.tasks = make([]*task, 0, len(r.scan.Runs))
 	for i := range r.scan.Runs {
-		t := s.submit(ctx, r.scan, r.scan.Runs[i].Scanner, headers)
+		t := s.submit(ctx, r.scan, r.scan.Runs[i].Scanner, lane.Proxy, headers)
 		r.tasks = append(r.tasks, t)
 		if err := s.record(ctx, r.scan.ID, t); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// newIsolation is a fresh isolation nonce for a Tor scope: 16 random bytes in
+// hex, which the Tor egress sends to Tor as the SOCKS user name, so no two
+// scans share a circuit.
+func newIsolation() string {
+	b := make([]byte, 16)
+	// crypto/rand.Read never returns an error: since Go 1.24 a failure to
+	// read randomness crashes the program instead.
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 // schemePorts are the ports a start URL's scheme implies when it names none.
@@ -269,12 +294,12 @@ func scopeOf(sc Scan) egress.Scope {
 	}
 }
 
-// submit hands the scanner its job of sc, with the session in headers. It
-// clears the directory first, so no file of an earlier job passes for this
-// one's (R14). The deadline is the scanner's per start URL times the scan's
-// start URLs, from now (R41). The task it returns is running, or failed with
-// the reason the job was not handed over.
-func (s *Service) submit(ctx context.Context, sc Scan, name string, headers job.Headers) *task {
+// submit hands the scanner its job of sc, through proxy, the scan's lane's,
+// with the session in headers. It clears the directory first, so no file of
+// an earlier job passes for this one's (R14). The deadline is the scanner's
+// limits' JobDeadline for the scan's start URLs, from now (R41). The task it
+// returns is running, or failed with the reason the job was not handed over.
+func (s *Service) submit(ctx context.Context, sc Scan, name, proxy string, headers job.Headers) *task {
 	failed := func(reason string, err error) *task {
 		attrs := []any{"scan_id", sc.ID, "scanner", name, "reason", reason}
 		if err != nil {
@@ -288,7 +313,7 @@ func (s *Service) submit(ctx context.Context, sc Scan, name string, headers job.
 		return failed(reasonNoScanner, nil)
 	}
 	scanner := s.dirs[i].scanner
-	lim := LimitsFor(name, sc.Level)
+	lim := LimitsFor(name, sc.Level, sc.Route)
 	if lim.Deadline <= 0 || lim.Rate.RequestsPerSecond <= 0 || lim.Rate.Concurrency <= 0 {
 		return failed(reasonNoLimits, nil)
 	}
@@ -306,8 +331,9 @@ func (s *Service) submit(ctx context.Context, sc Scan, name string, headers job.
 		Level:    sc.Level,
 		URLs:     sc.URLs,
 		Headers:  headers,
-		Proxy:    s.cfg.Proxy,
-		Deadline: now.Add(lim.Deadline * time.Duration(len(sc.URLs))),
+		Proxy:    proxy,
+		Tor:      sc.Route == RouteTor,
+		Deadline: now.Add(lim.JobDeadline(len(sc.URLs))),
 		Rate:     lim.Rate,
 	}
 	if err := scanner.Submit(j); err != nil {
@@ -512,20 +538,20 @@ func (s *Service) record(ctx context.Context, id int64, t *task) error {
 }
 
 // end ends the scan, whatever stopped it, cause being nil when every run
-// ended. In order: the refusals egress logged are saved while the scope still
-// names the scan (R11), the scope is cleared, so egress refuses everything,
-// every job directory is cleared, which also stops a job still open, and the
-// scan's end is recorded. A scan that vanished (R36) gets the cleanup and no
+// ended. In order: the refusals the scan's egress logged are saved while its
+// scope still names the scan (R11), every lane's scope is cleared, so both
+// egresses refuse everything, every job directory is cleared, which also
+// stops a job still open, and the scan's end is recorded. A scan that vanished (R36) gets the cleanup and no
 // record. When ctx has ended, the cleanup is all, and the store keeps the scan
 // running for Recover.
 func (s *Service) end(ctx context.Context, r *running, cause error) {
 	id := r.scan.ID
 	vanished, stopping := errors.Is(cause, errVanished), errors.Is(cause, errStopping)
 	if !vanished && !stopping {
-		vanished = s.saveRefusals(ctx, id)
+		vanished = s.saveRefusals(ctx, r.scan)
 	}
-	if err := s.scope.Clear(); err != nil {
-		slog.ErrorContext(ctx, "cannot clear the scope", "scan_id", id, "error", err)
+	if err := s.clearLanes(0); err != nil {
+		slog.ErrorContext(ctx, "cannot clear the scopes", "scan_id", id, "error", err)
 	}
 	for _, d := range s.dirs {
 		if err := d.scanner.Clear(); err != nil {
@@ -542,11 +568,12 @@ func (s *Service) end(ctx context.Context, r *running, cause error) {
 	}
 }
 
-// saveRefusals stores what egress refused during the scan, and reports
-// whether the scan has vanished. A failure to read or store them is logged,
+// saveRefusals stores what the egress of sc's route refused during sc, and
+// reports whether sc has vanished. A failure to read or store them is logged,
 // and the scan ends without them.
-func (s *Service) saveRefusals(ctx context.Context, id int64) (vanished bool) {
-	logged, err := s.scope.Refusals(id)
+func (s *Service) saveRefusals(ctx context.Context, sc Scan) (vanished bool) {
+	id := sc.ID
+	logged, err := s.lanes[sc.Route].Scope.Refusals(id)
 	if err != nil {
 		slog.ErrorContext(ctx, "cannot read the scan's refusals", "scan_id", id, "error", err)
 		return false

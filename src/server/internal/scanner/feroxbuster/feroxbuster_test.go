@@ -156,6 +156,26 @@ func TestStepsAttackRecursesTwoDeep(t *testing.T) {
 	}
 }
 
+// Over Tor at 5 requests a second Attack's list takes about 2.4 hours a
+// directory, so a Tor job takes Safe's common.txt at both levels, and Attack
+// keeps its recursion (scan's limits.go says why).
+func TestStepsOverTorTakeTheSafeWordlist(t *testing.T) {
+	for level, depth := range map[job.Level]string{job.Safe: "", job.Attack: "2"} {
+		j := testJob(level, "https://site.example/")
+		j.Tor = true
+		args, _, _ := run(t, feroxbuster.New(), j)
+		if got := valuesOf(args, "--wordlist"); !slices.Equal(got, []string{"/wordlists/common.txt"}) {
+			t.Errorf("a Tor %v job's --wordlist = %q, want common.txt alone", level, got)
+		}
+		if got := valuesOf(args, "--depth"); depth != "" && !slices.Equal(got, []string{depth}) {
+			t.Errorf("a Tor %v job's --depth = %q, want %s", level, got, depth)
+		}
+		if recurses := !slices.Contains(args, "--no-recursion"); recurses != (depth != "") {
+			t.Errorf("a Tor %v job recurses %v, want %v", level, recurses, depth != "")
+		}
+	}
+}
+
 // Each header is one argument, joined to its flag by =, since a name may
 // start with a hyphen, which feroxbuster would read as a flag of its own.
 func TestStepsPassTheSession(t *testing.T) {

@@ -15,13 +15,14 @@ var (
 	made     = finished.Add(5 * time.Minute)
 )
 
-// sample is a completed Safe scan without a session, by three scanners that
-// all completed, with two findings, most severe first.
+// sample is a completed direct Safe scan without a session, by three scanners
+// that all completed, with two findings, most severe first.
 func sample() report.Report {
 	return report.Report{
 		SiteName:   "Shop",
 		URLs:       []string{"https://shop.example/", "https://shop.example/account"},
 		Level:      "safe",
+		Route:      "direct",
 		Status:     "completed",
 		StartedAt:  started,
 		FinishedAt: finished,
@@ -267,6 +268,16 @@ func TestRenderPrintsLevelAndSession(t *testing.T) {
 			if !strings.Contains(head, want) {
 				t.Errorf("a %s scan with session %v does not say %s:\n%s", tc.level, tc.hasSession, want, head)
 			}
+		}
+	}
+}
+
+func TestRenderPrintsTheRoute(t *testing.T) {
+	for route, text := range map[string]string{"direct": "Direct", "tor": "Through Tor"} {
+		r := sample()
+		r.Route = route
+		if head := top(t, render(t, r)); !strings.Contains(head, "<dt>Route</dt><dd>"+text+"</dd>") {
+			t.Errorf("a %s scan's report does not say %s:\n%s", route, text, head)
 		}
 	}
 }

@@ -68,8 +68,8 @@ type FindingsView struct {
 
 // View returns the scan with id as its page shows it. A scan that has ended
 // has the refusals the worker stored at its end. A queued or running one has
-// those egress has logged so far, so the owner sees a refused host while the
-// scan still runs. A missing scan is ErrNotFound.
+// those the egress of its route has logged so far, so the owner sees a
+// refused host while the scan still runs. A missing scan is ErrNotFound.
 func (s *Service) View(ctx context.Context, id int64) (View, error) {
 	sc, err := s.store.Get(ctx, id)
 	if err != nil {
@@ -79,7 +79,7 @@ func (s *Service) View(ctx context.Context, id int64) (View, error) {
 	if sc.Status.terminal() {
 		refused, err = s.store.Refusals(ctx, id)
 	} else {
-		refused, err = s.liveRefusals(id)
+		refused, err = s.liveRefusals(sc)
 	}
 	if err != nil {
 		return View{}, fmt.Errorf("view scan %d: %w", id, err)
@@ -123,9 +123,10 @@ func domainOf(host string) string {
 	return domain
 }
 
-// liveRefusals reads what egress has refused so far during the scan with id.
-func (s *Service) liveRefusals(id int64) ([]Refused, error) {
-	logged, err := s.scope.Refusals(id)
+// liveRefusals reads what the egress of sc's route has refused so far during
+// sc.
+func (s *Service) liveRefusals(sc Scan) ([]Refused, error) {
+	logged, err := s.lanes[sc.Route].Scope.Refusals(sc.ID)
 	if err != nil {
 		return nil, fmt.Errorf("read the refusals egress logged: %w", err)
 	}
@@ -201,6 +202,7 @@ func (s *Service) Report(ctx context.Context, id int64, version string) (report.
 		SiteName:        st.Name,
 		URLs:            v.URLs,
 		Level:           v.Level.String(),
+		Route:           v.Route.String(),
 		HasSession:      v.HasSession,
 		Status:          v.Status.String(),
 		StartedAt:       v.StartedAt,

@@ -15,7 +15,10 @@
 // directory it finds, two levels deep. Both send GET alone and
 // keep feroxbuster's wildcard filter on, so a catch-all route that answers
 // every path is reported once, not once a word. A job with a session leaves
-// out the words of a logout path (job.LogoutPath), which would end it.
+// out the words of a logout path (job.LogoutPath), which would end it. A Tor
+// job requests common.txt's words alone at both levels, since Attack's list
+// would take hours a directory at the Tor rate (scan's limits.go), and at
+// Attack still recurses.
 package feroxbuster
 
 import (
@@ -223,13 +226,17 @@ func (Adapter) args(j job.Job) (args []string, targets string, err error) {
 	return args, targets, nil
 }
 
-// wordlistArgs returns a --wordlist for each of the wordlists of j's level.
+// wordlistArgs returns a --wordlist for each of the wordlists of j's level,
+// or of Safe for a Tor job at either level.
 // A job with a session reads a copy of each in work, without the words
 // job.LogoutPath matches as a path, such as common.txt's lat_signout, logoff,
 // logout, signoff and signout: many sites end the session on a GET of one.
 // work goes with the job.
 func (a Adapter) wordlistArgs(j job.Job, work string) ([]string, error) {
 	names := wordlists[j.Level]
+	if j.Tor {
+		names = wordlists[job.Safe]
+	}
 	args := make([]string, 0, 2*len(names))
 	for _, name := range names {
 		list := filepath.Join(a.wordlists, name)
