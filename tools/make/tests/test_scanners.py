@@ -193,11 +193,11 @@ def test_load_rejects_a_malformed_hash(
 KATANA = f"""
 [[scanner.tool]]
 name = "katana"
-image = "projectdiscovery/katana:v8.8.8"
 releases = "github:projectdiscovery/katana"
 channel = "stable"
 version = "8.8.8"
-digest = "sha256:{SHA_C}"
+source_tag = "v8.8.8"
+source_sha256 = "{SHA_C}"
 """
 
 
@@ -207,35 +207,58 @@ def test_load_reads_a_scanners_tools(tmp_path: Path) -> None:
     [katana] = nuclei.tools
     assert katana == scanners.ToolPin(
         name="katana",
-        image="projectdiscovery/katana:v8.8.8",
         releases="github:projectdiscovery/katana",
         channel="stable",
         version="8.8.8",
-        digest=f"sha256:{SHA_C}",
+        source_tag="v8.8.8",
+        source_sha256=SHA_C,
     )
-    assert katana.ref() == f"projectdiscovery/katana:v8.8.8@sha256:{SHA_C}"
-    # The ARG the scanner's Dockerfile takes the tool's image as.
-    assert katana.arg() == "KATANA_IMAGE"
+    # The ARGs the scanner's Dockerfile takes the tool's source as.
+    assert katana.args() == (
+        ("KATANA_SOURCE_TAG", "source_tag", "v8.8.8"),
+        ("KATANA_SOURCE_SHA256", "source_sha256", SHA_C),
+    )
     assert testssl.tools == ()
 
 
 @pytest.mark.parametrize(
     ("tools", "reason"),
     [
-        (KATANA.replace(f'digest = "sha256:{SHA_C}"\n', ""), r"tool 1 \(katana\) has no digest"),
+        (
+            KATANA.replace(f'source_sha256 = "{SHA_C}"\n', ""),
+            r"tool 1 \(katana\) has no source_sha256",
+        ),
         (KATANA.replace('version = "8.8.8"', "version = 8"), r"version must be a non-empty string"),
         (KATANA.replace('name = "katana"', 'name = "Katana"'), r"name 'Katana' must be"),
-        # The name becomes an ARG, <NAME>_IMAGE, which takes no hyphen.
+        # The name becomes ARGs, <NAME>_SOURCE_TAG and <NAME>_SOURCE_SHA256,
+        # which take no hyphen.
         (KATANA.replace('name = "katana"', 'name = "ka-tana"'), r"name 'ka-tana' must be"),
         (
             KATANA.replace('channel = "stable"', 'channel = "stable"\nsha256 = "x"'),
             r"tool 1 \(katana\) has fields the format does not define: sha256",
         ),
+        # The image a tool was once copied out of is no field now.
         (
-            KATANA.replace(f"sha256:{SHA_C}", SHA_C),
-            r"tool 1 \(katana\): digest must be sha256:",
+            KATANA.replace(
+                'channel = "stable"', 'channel = "stable"\nimage = "projectdiscovery/katana:v8.8.8"'
+            ),
+            r"tool 1 \(katana\) has fields the format does not define: image",
+        ),
+        (
+            KATANA.replace(f'"{SHA_C}"', f'"sha256:{SHA_C}"'),
+            r"tool 1 \(katana\): source_sha256 must be 64 lowercase hex digits",
         ),
         (KATANA + KATANA, r"tool 2 repeats the name katana"),
+        # A bump that moves version and not source_tag would build the old
+        # release under the new one's name.
+        (
+            KATANA.replace('source_tag = "v8.8.8"', 'source_tag = "v8.8.7"'),
+            r"tool 1 \(katana\): source_tag 'v8.8.7' must be its version, 8.8.8 or v8.8.8",
+        ),
+        (
+            KATANA.replace('source_tag = "v8.8.8"', 'source_tag = "release-8.8.8"'),
+            r"source_tag 'release-8.8.8' must be its version",
+        ),
     ],
     ids=[
         "missing-field",
@@ -243,8 +266,11 @@ def test_load_reads_a_scanners_tools(tmp_path: Path) -> None:
         "uppercase-name",
         "hyphenated-name",
         "unknown-field",
-        "digest-without-prefix",
+        "image-field",
+        "hash-with-prefix",
         "repeated-name",
+        "tag-off-version",
+        "tag-with-other-prefix",
     ],
 )
 def test_load_rejects_a_tool_without_a_field_or_with_a_bad_name(
@@ -253,6 +279,14 @@ def test_load_rejects_a_tool_without_a_field_or_with_a_bad_name(
     write_manifest(tmp_path, NUCLEI + tools)
     with pytest.raises(ValueError, match=rf"scanner 1 \(nuclei\).*{reason}"):
         scanners.load(tmp_path)
+
+
+def test_load_takes_a_source_tag_without_a_v(tmp_path: Path) -> None:
+    write_manifest(
+        tmp_path, NUCLEI + KATANA.replace('source_tag = "v8.8.8"', 'source_tag = "8.8.8"')
+    )
+    [nuclei] = scanners.load(tmp_path)
+    assert nuclei.tools[0].source_tag == "8.8.8"
 
 
 def test_load_rejects_tools_that_are_not_tables(tmp_path: Path) -> None:

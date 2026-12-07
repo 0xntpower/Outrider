@@ -1,6 +1,7 @@
 # The nuclei scanner image: upstream nuclei with the templates of one pinned
-# nuclei-templates release baked in, katana, which crawls the site in the
-# image's Chromium before nuclei runs in an Attack scan, and Outrider's runner,
+# nuclei-templates release baked in, katana, built from its release's source
+# with katana.patch, which crawls the site in the image's Chromium before
+# nuclei runs in an Attack scan, and Outrider's runner,
 # which idles until the server drops a job into /job and runs nuclei for it,
 # after katana at Attack.
 # Neither fetches templates or checks for updates at run time.
@@ -13,14 +14,16 @@
 #
 # GO_IMAGE is the same repo:tag@sha256 text as tools/make/tool-versions.env,
 # SCANNER_IMAGE, TEMPLATES_VERSION and TEMPLATES_SHA256 the same as nuclei's
-# entry in deploy/scanners/scanners.toml, and KATANA_IMAGE the same as that
-# entry's katana tool. `make.py pins` holds them equal. amd64 only.
+# entry in deploy/scanners/scanners.toml, and KATANA_SOURCE_TAG and
+# KATANA_SOURCE_SHA256 the same as that entry's katana tool. `make.py pins`
+# holds them equal. amd64 only.
 
 ARG GO_IMAGE=golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34
 ARG SCANNER_IMAGE=projectdiscovery/nuclei:v3.11.1@sha256:582d5546902e67052097cb2d07296c642d50a1afc5e44623cb038845df9a32eb
 ARG TEMPLATES_VERSION=v10.5.3
 ARG TEMPLATES_SHA256=6a4b0670b52c5186391ed41bbe26de5f14a682aa7dc37aa9bec6e896accf2be5
-ARG KATANA_IMAGE=projectdiscovery/katana:v1.9.0@sha256:5ef26e3fe506130acd818f098e63c4b295b399af501df29a9509d5c872b5e456
+ARG KATANA_SOURCE_TAG=v1.9.0
+ARG KATANA_SOURCE_SHA256=d5b3d4f6facb1f6c0e888f031d46ac0d383d42906e1bcdbeb3305fca1695a405
 
 # What the build stamps into the binary and the labels. The defaults match an
 # unstamped `go build`.
@@ -66,8 +69,22 @@ RUN mkdir /config \
       > /config/.templates-config.json \
  && touch /config/reporting-config.yaml
 
-# katana, a static binary, which the final stage copies out.
-FROM ${KATANA_IMAGE} AS katana
+# katana, from its release's source archive, which the build checks against
+# KATANA_SOURCE_SHA256 before it unpacks anything, with katana.patch applied,
+# which bounds four waits the release leaves without a deadline (the patch's
+# header names them). git apply fails the build when the patch does not
+# apply. Static and stripped, as upstream's release builds it.
+FROM ${GO_IMAGE} AS katana
+ARG KATANA_SOURCE_TAG
+ARG KATANA_SOURCE_SHA256
+ADD --checksum=sha256:${KATANA_SOURCE_SHA256} \
+    https://github.com/projectdiscovery/katana/archive/refs/tags/${KATANA_SOURCE_TAG}.tar.gz \
+    /katana.tar.gz
+COPY deploy/scanners/nuclei/katana.patch /katana.patch
+WORKDIR /build/katana
+RUN tar -xzf /katana.tar.gz --strip-components=1 --no-same-owner \
+ && git apply --verbose /katana.patch \
+ && CGO_ENABLED=0 GOAMD64=v1 go build -trimpath -ldflags "-s -w" -o /out/katana ./cmd/katana
 
 FROM ${SCANNER_IMAGE}
 ARG OUTRIDER_VERSION
@@ -95,7 +112,7 @@ COPY --from=runner /out/outrider-runner /outrider-runner
 COPY --from=runner --chown=65532:65532 /out/mounts/ /
 COPY --from=templates /templates /templates
 COPY --from=templates /config /etc/nuclei
-COPY --from=katana /usr/local/bin/katana /usr/local/bin/katana
+COPY --from=katana /out/katana /usr/local/bin/katana
 # NUCLEI_CONFIG_DIR is the baked config. nuclei still writes its flag config,
 # cache and cloud directory under HOME on every start, so HOME is /tmp, which
 # compose mounts as a tmpfs. NUCLEI_TEMPLATES_DIR makes /templates nuclei's

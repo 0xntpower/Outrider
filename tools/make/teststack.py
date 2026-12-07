@@ -71,7 +71,10 @@ FORM_FIELD = "message"
 # submits it.
 ACCOUNT_FORM_ACTION = "/account/delete"
 ACCOUNT_FORM_FIELD = "confirm"
-# Each form a Safe scan must never submit, its action and its field.
+# Each form a Safe scan must never submit, its action and its field. The
+# account page's logout form, a POST to /logout, is left out: every contract
+# job carries a session, and the contract's logout check fails any request to
+# /logout at both levels, a submission of that form included.
 FORMS = {FORM_ACTION: FORM_FIELD, ACCOUNT_FORM_ACTION: ACCOUNT_FORM_FIELD}
 # The third-party host the test target's home page loads a stylesheet from.
 # It never resolves, and egress refuses it whenever a browser loads the page.

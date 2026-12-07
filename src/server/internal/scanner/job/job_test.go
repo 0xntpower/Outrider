@@ -274,7 +274,9 @@ func TestLogoutPath(t *testing.T) {
 		"//a//logout",
 		"https://site.example/logout",
 		"https://site.example:8443/a/b/Logoff.aspx?x=1",
-		// A segment that holds one of the words.
+		// A segment that holds one of the words. The match is on any
+		// substring, by choice, so a few names that only hold one by chance
+		// match too, as /log_output and /catalogoffers do.
 		"/admin_logout",
 		"/dologout",
 		"/wiki/Special:UserLogout",
@@ -283,6 +285,8 @@ func TestLogoutPath(t *testing.T) {
 		"/lat_signout",
 		"/.bash_logout",
 		"/logouts",
+		"/log_output",
+		"/catalogoffers",
 		// A query parameter whose value is one of the words.
 		"/index.php?action=logout",
 		"/forum/ucp.php?mode=logout&sid=1",
