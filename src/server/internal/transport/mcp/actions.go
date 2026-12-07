@@ -96,16 +96,26 @@ func (s *server) actions() []tool {
 }
 
 // siteChange creates, updates or deletes a site, and answers the site the
-// API saved or what was deleted.
+// API saved or what was deleted. The change holds the sites slot across its
+// call to the API, so it never lands between an attack start's check of the
+// site and the start.
 func (s *server) siteChange(ctx context.Context, _ *mcp.CallToolRequest, a siteChangeArgs) (*mcp.CallToolResult, error) {
 	switch {
 	case !slices.Contains([]string{"create", "update", "delete"}, a.Action):
 		return failure(fmt.Sprintf("action %q is not one site_change takes: create, update or delete.", a.Action)), nil
-	case (a.Action == "create") != (a.Site == 0):
-		return failure("create makes a new site and takes no site, and update and delete name the site by its id."), nil
+	case a.Action == "create" && a.Site != 0:
+		return failure("create makes a new site and takes no site."), nil
+	case a.Action != "create" && a.Site == 0:
+		return failure("update and delete name the site by its id."), nil
 	case a.Action == "delete" && (a.Name != "" || len(a.URLs) > 0):
 		return failure("delete takes the site alone, without name or urls."), nil
-	case a.Action == "delete":
+	}
+	release, err := s.holdSites(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if a.Action == "delete" {
 		if _, err := s.send(ctx, http.MethodDelete, sitePath(a.Site), nil); err != nil {
 			return nil, err
 		}
@@ -140,22 +150,26 @@ func (s *server) scanStart(ctx context.Context, req *mcp.CallToolRequest, a scan
 // startAttack starts an attack scan of the site through route on the
 // owner's yes, or answers the question to put to them.
 //
-// One runs at a time. Two calls that carry one confirmation at once, as a
-// client that repeats a call sends them, would otherwise both read the scans
-// before either starts its own, and start two. In turn, the second reads the
-// scan the first started, and is asked again.
+// It holds the sites slot from reading what the confirmation binds to the
+// start it sends. The API's start reads the site again, so an agent's site
+// change in between would start the scan on start URLs the owner was not
+// asked about. And of two calls that carry one confirmation at once, the
+// second reads the scan the first started, and finds the confirmation spent.
 func (s *server) startAttack(ctx context.Context, req *mcp.CallToolRequest, siteID int64, route string) (*mcp.CallToolResult, error) {
-	select {
-	case s.attacks <- struct{}{}:
-	case <-ctx.Done():
-		return nil, fmt.Errorf("wait for another attack start to finish: %w", ctx.Err())
+	release, err := s.holdSites(ctx)
+	if err != nil {
+		return nil, err
 	}
-	defer func() { <-s.attacks }()
+	defer release()
 	st, bind, err := s.attackBind(ctx, siteID)
 	if err != nil {
 		return nil, err
 	}
-	if ok, ask := s.confirmed(req, question(st, route), bind); !ok {
+	ok, ask, err := s.confirmed(ctx, req, question(st, route), bind)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
 		return ask, nil
 	}
 	return s.start(ctx, siteID, startBody{Level: "attack", Route: route, ConfirmAttack: true})
@@ -163,9 +177,10 @@ func (s *server) startAttack(ctx context.Context, req *mcp.CallToolRequest, site
 
 // attackBind reads the site and its scans, and answers the site with what
 // the confirmation of an attack start of it binds: its start URLs, then the
-// largest id among its scans, 0 for none. The scan a confirmation starts
-// raises that id, which spends it, and a site edited since the question asks
-// again.
+// largest id among its scans, 0 for none. A site edited since the question,
+// or a scan started since, asks again. A deleted scan can bring the largest
+// id back down, so what keeps a confirmation from starting a second scan is
+// the record confirmed keeps of it.
 func (s *server) attackBind(ctx context.Context, siteID int64) (site.Site, []string, error) {
 	var st site.Site
 	if err := s.read(ctx, sitePath(siteID), &st); err != nil {

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"outrider/internal/platform/db"
 	mcptransport "outrider/internal/transport/mcp"
 )
 
@@ -106,24 +108,49 @@ type served struct {
 	log *logLines
 }
 
-// serve is the MCP server on api, listening until the test ends.
+// spentAt is the record of spent confirmations in the database at path,
+// which it creates when it is missing and closes when the test ends.
+func spentAt(t *testing.T, path string) mcptransport.Spender {
+	t.Helper()
+	d, err := db.Open(t.Context(), path)
+	if err != nil {
+		t.Fatalf("open the database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close the database: %v", err)
+		}
+	})
+	if err := db.Migrate(t.Context(), d); err != nil {
+		t.Fatalf("migrate the database: %v", err)
+	}
+	return db.NewSpentConfirmations(d)
+}
+
+// serve is the MCP server on api, listening until the test ends, with a
+// record of spent confirmations of its own.
 func serve(t *testing.T, api http.Handler) served {
 	t.Helper()
-	return listen(t, api, mcptransport.Handler)
+	return listen(t, api, spentAt(t, filepath.Join(t.TempDir(), "outrider.db")), nil)
 }
 
 // serveAt is serve with a server whose clock reads now.
 func serveAt(t *testing.T, api http.Handler, now func() time.Time) served {
 	t.Helper()
-	return listen(t, api, func(d mcptransport.Deps) http.Handler { return mcptransport.HandlerAt(d, now) })
+	return listen(t, api, spentAt(t, filepath.Join(t.TempDir(), "outrider.db")), now)
 }
 
-// listen serves what handler makes of api until the test ends, its log kept.
-func listen(t *testing.T, api http.Handler, handler func(mcptransport.Deps) http.Handler) served {
+// listen serves the MCP server on api with spent, its clock reading now or
+// time.Now when now is nil, until the test ends, its log kept.
+func listen(t *testing.T, api http.Handler, spent mcptransport.Spender, now func() time.Time) served {
 	t.Helper()
 	log := &logLines{}
-	d := mcptransport.Deps{API: api, Key: testKey, Version: "test", Log: slog.New(slog.NewJSONHandler(log, nil))}
-	srv := httptest.NewServer(handler(d))
+	d := mcptransport.Deps{API: api, Key: testKey, Spent: spent, Version: "test", Log: slog.New(slog.NewJSONHandler(log, nil))}
+	h := mcptransport.Handler(d)
+	if now != nil {
+		h = mcptransport.HandlerAt(d, now)
+	}
+	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	return served{Server: srv, log: log}
 }

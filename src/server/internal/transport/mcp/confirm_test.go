@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -11,6 +12,8 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"outrider/internal/platform/db"
 )
 
 const (
@@ -19,8 +22,8 @@ const (
 	// confirmArgs are the arguments of the call the owner is asked about.
 	confirmArgs = `{"site":1,"level":"attack"}`
 	// doesNotFit starts the answer to a confirmation that is not for this call.
-	doesNotFit = "Nothing was done. That confirmation does not fit this call: " +
-		"it ran out, or the arguments, the site or its scans changed since it was given. Ask the owner this"
+	doesNotFit = "Nothing was done. That confirmation does not fit this call: it was used already, it ran out, " +
+		"or the arguments, the site or its scans changed since it was given. Ask the owner this"
 )
 
 var (
@@ -37,11 +40,43 @@ var (
 	askedAt = time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 )
 
-// confirmServerAt is a server under key whose clock reads now.
-func confirmServerAt(key []byte, now time.Time) *server {
-	s := newServer(Deps{Key: key})
+// confirmSpent is a record of spent confirmations in a fresh database,
+// closed when the test ends.
+func confirmSpent(t *testing.T) db.SpentConfirmations {
+	t.Helper()
+	d, err := db.Open(t.Context(), filepath.Join(t.TempDir(), "outrider.db"))
+	if err != nil {
+		t.Fatalf("open the database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close the database: %v", err)
+		}
+	})
+	if err := db.Migrate(t.Context(), d); err != nil {
+		t.Fatalf("migrate the database: %v", err)
+	}
+	return db.NewSpentConfirmations(d)
+}
+
+// confirmServerAt is a server under key, with a record of spent
+// confirmations of its own, whose clock reads now.
+func confirmServerAt(t *testing.T, key []byte, now time.Time) *server {
+	t.Helper()
+	s := newServer(Deps{Key: key, Spent: confirmSpent(t)})
 	s.now = func() time.Time { return now }
 	return s
+}
+
+// confirmOn is s.confirmed on req, failing the test on an error of the
+// record of spent confirmations.
+func confirmOn(t *testing.T, s *server, req *mcp.CallToolRequest, question string, bind []string) (bool, *mcp.CallToolResult) {
+	t.Helper()
+	ok, res, err := s.confirmed(t.Context(), req, question, bind)
+	if err != nil {
+		t.Fatalf("confirmed: %v", err)
+	}
+	return ok, res
 }
 
 // confirmRequest is a call of scan_start with args as its arguments.
@@ -83,7 +118,7 @@ func tokenIn(t *testing.T, res *mcp.CallToolResult) string {
 // the confirmation its question gives.
 func askConfirm(t *testing.T, s *server, args string) string {
 	t.Helper()
-	ok, res := s.confirmed(confirmRequest(args), confirmQuestion, confirmBind)
+	ok, res := confirmOn(t, s, confirmRequest(args), confirmQuestion, confirmBind)
 	if ok || res == nil || res.IsError {
 		t.Fatalf("confirmed without a confirmation = %v, %+v, want a question", ok, res)
 	}
@@ -94,7 +129,7 @@ func askConfirm(t *testing.T, s *server, args string) string {
 // asks question again with a fresh confirmation, which it answers.
 func refusedAgain(t *testing.T, s *server, call, question string, bind []string) string {
 	t.Helper()
-	ok, res := s.confirmed(confirmRequest(call), question, bind)
+	ok, res := confirmOn(t, s, confirmRequest(call), question, bind)
 	if ok || res == nil || res.IsError {
 		t.Fatalf("confirmed(%s) = %v, %+v, want the question again", call, ok, res)
 	}
@@ -106,7 +141,7 @@ func refusedAgain(t *testing.T, s *server, call, question string, bind []string)
 }
 
 func TestConfirmedAsksWithoutAConfirmation(t *testing.T) {
-	ok, res := confirmServerAt(testKey, askedAt).confirmed(confirmRequest(confirmArgs), confirmQuestion, confirmBind)
+	ok, res := confirmOn(t, confirmServerAt(t, testKey, askedAt), confirmRequest(confirmArgs), confirmQuestion, confirmBind)
 	if ok || res == nil || res.IsError {
 		t.Fatalf("confirmed without a confirmation = %v, %+v, want a question that is not an error", ok, res)
 	}
@@ -122,25 +157,27 @@ func TestConfirmedAsksWithoutAConfirmation(t *testing.T) {
 	}
 }
 
-func TestConfirmedAcceptsItsOwnConfirmation(t *testing.T) {
-	s := confirmServerAt(testKey, askedAt)
+func TestConfirmedAcceptsItsOwnConfirmationOnce(t *testing.T) {
+	s := confirmServerAt(t, testKey, askedAt)
 	token := askConfirm(t, s, confirmArgs)
-	if ok, res := s.confirmed(confirmRequest(withConfirm(confirmArgs, token)), confirmQuestion, confirmBind); !ok || res != nil {
+	if ok, res := confirmOn(t, s, confirmRequest(withConfirm(confirmArgs, token)), confirmQuestion, confirmBind); !ok || res != nil {
 		t.Fatalf("confirmed with its own confirmation = %v, %+v, want true", ok, res)
 	}
+	// The same call with the same bind, so only the record refuses it.
+	refusedAgain(t, s, withConfirm(confirmArgs, token), confirmQuestion, confirmBind)
 }
 
 func TestConfirmedIgnoresKeyOrder(t *testing.T) {
-	s := confirmServerAt(testKey, askedAt)
+	s := confirmServerAt(t, testKey, askedAt)
 	token := askConfirm(t, s, confirmArgs)
 	reordered := `{"confirm":"` + token + `","level":"attack","site":1}`
-	if ok, res := s.confirmed(confirmRequest(reordered), confirmQuestion, confirmBind); !ok {
+	if ok, res := confirmOn(t, s, confirmRequest(reordered), confirmQuestion, confirmBind); !ok {
 		t.Fatalf("confirmed with the keys in another order = %q, want true", confirmText(t, res))
 	}
 }
 
 func TestConfirmedRefusesOtherArguments(t *testing.T) {
-	s := confirmServerAt(testKey, askedAt)
+	s := confirmServerAt(t, testKey, askedAt)
 	token := askConfirm(t, s, confirmArgs)
 	// The call names another site, so its question is that site's.
 	other, otherQuestion := `{"site":2,"level":"attack"}`, "Start an Attack scan of blog.example?"
@@ -148,7 +185,7 @@ func TestConfirmedRefusesOtherArguments(t *testing.T) {
 	if fresh == token {
 		t.Fatal("the question asked again gives the confirmation that did not fit")
 	}
-	if ok, res := s.confirmed(confirmRequest(withConfirm(other, fresh)), otherQuestion, confirmBind); !ok {
+	if ok, res := confirmOn(t, s, confirmRequest(withConfirm(other, fresh)), otherQuestion, confirmBind); !ok {
 		t.Fatalf("the fresh confirmation on its own call = %q, want true", confirmText(t, res))
 	}
 }
@@ -156,10 +193,10 @@ func TestConfirmedRefusesOtherArguments(t *testing.T) {
 // The tool is signed in, so a yes to scan_start counts for no other tool,
 // even one called with the same arguments about the same site.
 func TestConfirmedRefusesAnotherToolsConfirmation(t *testing.T) {
-	s := confirmServerAt(testKey, askedAt)
+	s := confirmServerAt(t, testKey, askedAt)
 	token := askConfirm(t, s, confirmArgs)
 	other := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "site_change", Arguments: json.RawMessage(withConfirm(confirmArgs, token))}}
-	ok, res := s.confirmed(other, confirmQuestion, confirmBind)
+	ok, res := confirmOn(t, s, other, confirmQuestion, confirmBind)
 	if ok || res == nil || res.IsError {
 		t.Fatalf("confirmed under site_change with scan_start's confirmation = %v, %+v, want the question again", ok, res)
 	}
@@ -173,7 +210,7 @@ func TestConfirmedRefusesAnotherToolsConfirmation(t *testing.T) {
 }
 
 func TestConfirmedRefusesAChangedBind(t *testing.T) {
-	s := confirmServerAt(testKey, askedAt)
+	s := confirmServerAt(t, testKey, askedAt)
 	token := askConfirm(t, s, confirmArgs)
 	for _, changed := range [][]string{{"https://shop.example/", "scans:4"}, {"https://shop.example/"}, nil} {
 		refusedAgain(t, s, withConfirm(confirmArgs, token), confirmQuestion, changed)
@@ -183,9 +220,9 @@ func TestConfirmedRefusesAChangedBind(t *testing.T) {
 // A start URL may hold a comma, so a yes for one URL must not count for the
 // two its text splits into, which reach a second host.
 func TestConfirmedTellsAURLWithACommaFromTwoURLs(t *testing.T) {
-	s := confirmServerAt(testKey, askedAt)
+	s := confirmServerAt(t, testKey, askedAt)
 	one := []string{"https://shop.example/a,https://blog.example/", "scans:3"}
-	ok, res := s.confirmed(confirmRequest(confirmArgs), confirmQuestion, one)
+	ok, res := confirmOn(t, s, confirmRequest(confirmArgs), confirmQuestion, one)
 	if ok {
 		t.Fatal("confirmed without a confirmation = true")
 	}
@@ -194,18 +231,18 @@ func TestConfirmedTellsAURLWithACommaFromTwoURLs(t *testing.T) {
 }
 
 func TestConfirmedRefusesAnExpiredConfirmation(t *testing.T) {
-	s := confirmServerAt(testKey, askedAt)
+	s := confirmServerAt(t, testKey, askedAt)
 	token := askConfirm(t, s, confirmArgs)
 	s.now = func() time.Time { return askedAt.Add(confirmTTL + time.Second) }
 	refusedAgain(t, s, withConfirm(confirmArgs, token), confirmQuestion, confirmBind)
 	s.now = func() time.Time { return askedAt.Add(confirmTTL - time.Second) }
-	if ok, res := s.confirmed(confirmRequest(withConfirm(confirmArgs, token)), confirmQuestion, confirmBind); !ok {
+	if ok, res := confirmOn(t, s, confirmRequest(withConfirm(confirmArgs, token)), confirmQuestion, confirmBind); !ok {
 		t.Fatalf("a confirmation a second short of 24 hours old = %q, want true", confirmText(t, res))
 	}
 }
 
 func TestConfirmedRefusesAForgedConfirmation(t *testing.T) {
-	s := confirmServerAt(testKey, askedAt)
+	s := confirmServerAt(t, testKey, askedAt)
 	token := askConfirm(t, s, confirmArgs)
 	stamp, mac, _ := strings.Cut(token, ".")
 	unix, err := strconv.ParseInt(stamp, 10, 64)
@@ -213,7 +250,7 @@ func TestConfirmedRefusesAForgedConfirmation(t *testing.T) {
 		t.Fatalf("the confirmation %q carries no expiry: %v", token, err)
 	}
 	forged := []string{
-		askConfirm(t, confirmServerAt(bytes.Repeat([]byte{8}, 32), askedAt), confirmArgs),
+		askConfirm(t, confirmServerAt(t, bytes.Repeat([]byte{8}, 32), askedAt), confirmArgs),
 		"abc",
 		"1.x",
 		// Its expiry moved a week on, the MAC kept as it was given.
@@ -222,15 +259,17 @@ func TestConfirmedRefusesAForgedConfirmation(t *testing.T) {
 	for _, c := range forged {
 		refusedAgain(t, s, withConfirm(confirmArgs, c), confirmQuestion, confirmBind)
 	}
-	if ok, res := s.confirmed(confirmRequest(`{"site":1,"level":"attack","confirm":7}`), confirmQuestion, confirmBind); ok || res == nil || !res.IsError {
+	if ok, res := confirmOn(t, s, confirmRequest(`{"site":1,"level":"attack","confirm":7}`), confirmQuestion, confirmBind); ok || res == nil || !res.IsError {
 		t.Fatalf("a confirmation that is no text = %v, %+v, want its arguments refused", ok, res)
 	}
 }
 
 func TestConfirmationHoldsAcrossARestart(t *testing.T) {
-	token := askConfirm(t, confirmServerAt(testKey, askedAt), confirmArgs)
-	restarted := confirmServerAt(bytes.Clone(testKey), askedAt)
-	if ok, res := restarted.confirmed(confirmRequest(withConfirm(confirmArgs, token)), confirmQuestion, confirmBind); !ok {
+	first := confirmServerAt(t, testKey, askedAt)
+	token := askConfirm(t, first, confirmArgs)
+	restarted := newServer(Deps{Key: bytes.Clone(testKey), Spent: first.deps.Spent})
+	restarted.now = first.now
+	if ok, res := confirmOn(t, restarted, confirmRequest(withConfirm(confirmArgs, token)), confirmQuestion, confirmBind); !ok {
 		t.Fatalf("a confirmation after a restart = %q, want true", confirmText(t, res))
 	}
 }
@@ -264,6 +303,9 @@ func TestAskToolTakesTheConfirmationOutBeforeDecoding(t *testing.T) {
 		{`{"site":1,"confirm":"1.x"}`, false},
 		{`{"site":1,"confirm":7}`, true},
 		{`{"site":1,"confirm":"1.x","headers":{}}`, true},
+		// Taking the confirmation out would keep one site of the two.
+		{`{"site":1,"site":2,"confirm":"1.x"}`, true},
+		{`{"site":1,"Confirm":"1.x"}`, true},
 	} {
 		res, err := tl.handle(t.Context(), confirmRequest(c.args), json.RawMessage(c.args))
 		if err != nil || res == nil || res.IsError != c.refused {
@@ -273,6 +315,15 @@ func TestAskToolTakesTheConfirmationOutBeforeDecoding(t *testing.T) {
 	if len(acted) != 1 || acted[0].Site != 1 {
 		t.Fatalf("the action ran with %+v, want once with site 1", acted)
 	}
+}
+
+func TestAServerRefusesNoRecordOfSpentConfirmations(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Error("a server was built with no record of spent confirmations")
+		}
+	}()
+	newServer(Deps{Key: testKey})
 }
 
 func TestAServerRefusesAKeyThatIsNot32Bytes(t *testing.T) {

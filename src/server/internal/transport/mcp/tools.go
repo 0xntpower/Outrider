@@ -63,13 +63,14 @@ func readTool[A any](name, description string, view func(ctx context.Context, a 
 // actTool is an action under name, its arguments decoded into A at the
 // boundary before act runs.
 func actTool[A any](name, description string, h hints, act func(ctx context.Context, req *mcp.CallToolRequest, a A) (*mcp.CallToolResult, error)) tool {
+	schema := schemaFor[A]()
 	return tool{
 		name:        name,
 		description: description,
 		hints:       h,
-		schema:      schemaFor[A](),
+		schema:      schema,
 		handle: func(ctx context.Context, req *mcp.CallToolRequest, args json.RawMessage) (*mcp.CallToolResult, error) {
-			a, err := decodeArgs[A](args)
+			a, err := decodeArgs[A](args, schema.Properties)
 			if err != nil {
 				return failure(err.Error()), nil
 			}
@@ -90,13 +91,17 @@ func schemaFor[T any]() *jsonschema.Schema {
 }
 
 // decodeArgs decodes a tool's arguments into T strictly. The schema a tool
-// advertises steers a model and gates nothing, so this refuses a field T
-// does not have, a value of the wrong type, and anything after the first
-// JSON value, rather than run a call that quietly dropped an argument.
-func decodeArgs[T any](raw json.RawMessage) (T, error) {
+// advertises steers a model and gates nothing, so this refuses a key that is
+// not exactly one of props, the properties of T's schema, a key given twice,
+// a value of the wrong type, and anything after the first JSON value, rather
+// than run a call that quietly dropped or swapped an argument.
+func decodeArgs[T any](raw json.RawMessage, props map[string]*jsonschema.Schema) (T, error) {
 	var v T
 	if len(raw) == 0 {
 		return v, nil
+	}
+	if err := checkKeys(raw, props); err != nil {
+		return v, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -111,4 +116,44 @@ func decodeArgs[T any](raw json.RawMessage) (T, error) {
 		return zero, errors.New("invalid arguments: unexpected data after the first JSON value")
 	}
 	return v, nil
+}
+
+// checkKeys refuses arguments whose object holds a key that is not exactly
+// one of props, or a key given twice, naming it. encoding/json matches keys
+// without regard to case and lets the last of two win, so "Route" beside
+// "route" decodes to whichever comes last, while a confirmation's digest
+// keeps both keys and so names the pair in either order. A key given twice
+// is as ambiguous. Arguments that are not an object are left to the decoder.
+func checkKeys(raw json.RawMessage, props map[string]*jsonschema.Schema) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	first, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("invalid arguments: %w", err)
+	}
+	if first != json.Delim('{') {
+		return nil
+	}
+	seen := make(map[string]bool, len(props))
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("invalid arguments: %w", err)
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return fmt.Errorf("invalid arguments: %v where a key belongs", tok)
+		}
+		switch {
+		case props[key] == nil:
+			return fmt.Errorf("invalid arguments: %q is not an argument this tool takes", key)
+		case seen[key]:
+			return fmt.Errorf("invalid arguments: %q is given twice", key)
+		}
+		seen[key] = true
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return fmt.Errorf("invalid arguments: %q: %w", key, err)
+		}
+	}
+	return nil
 }

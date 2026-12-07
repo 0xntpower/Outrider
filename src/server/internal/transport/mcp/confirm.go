@@ -27,7 +27,7 @@ import (
 //
 // Outrider cannot tell who answered: the yes is the agent's word for the
 // owner's. What it does hold the agent to is that the yes was given for this
-// call, unchanged, within a day.
+// call, unchanged, within a day, and counts once.
 
 const (
 	// confirmArg is the argument a call carries Outrider's confirmation in.
@@ -42,26 +42,37 @@ const (
 )
 
 // confirmed reports whether this call carries the owner's yes for a call
-// like it, with the same arguments and the same bind. When it does not, the
-// result is the question to put to the owner with a fresh confirmation.
+// like it, with the same arguments and the same bind, unused. When it does,
+// the yes is recorded as used in deps.Spent before the call acts on it, so it
+// counts for this call alone, whatever happens after: an action that then
+// fails costs one more question. When it does not, the result is the
+// question to put to the owner with a fresh confirmation. An error is a
+// failure of the record.
 //
 // bind is what the question is about beyond the call's arguments, read again
 // on the call that brings the confirmation, so a yes counts only while that
-// is the same. Outrider keeps no record of a confirmation, so a yes is spent
-// only by what its action changes in what it binds.
-func (s *server) confirmed(req *mcp.CallToolRequest, question string, bind []string) (bool, *mcp.CallToolResult) {
+// is the same. The record outlives a restart, so a yes is spent even when
+// what it binds returns to what it was, as a site's largest scan id does when
+// its newest scan is deleted.
+func (s *server) confirmed(ctx context.Context, req *mcp.CallToolRequest, question string, bind []string) (bool, *mcp.CallToolResult, error) {
 	rest, given, err := splitConfirm(req.Params.Arguments)
 	if err != nil {
-		return false, failure(err.Error())
+		return false, failure(err.Error()), nil
 	}
 	tool, call, now := req.Params.Name, callDigest(rest, bind), s.now()
 	lead := "Nothing was done yet."
 	if given != "" {
-		if s.signer.verify(given, tool, call, now) {
-			return true, nil
+		if expires, mac, ok := s.signer.verify(given, tool, call, now); ok {
+			fresh, err := s.deps.Spent.Spend(ctx, mac, expires, now)
+			if err != nil {
+				return false, nil, fmt.Errorf("record the confirmation as used: %w", err)
+			}
+			if fresh {
+				return true, nil, nil
+			}
 		}
-		lead = "Nothing was done. That confirmation does not fit this call: " +
-			"it ran out, or the arguments, the site or its scans changed since it was given."
+		lead = "Nothing was done. That confirmation does not fit this call: it was used already, it ran out, " +
+			"or the arguments, the site or its scans changed since it was given."
 	}
 	token := s.signer.sign(tool, call, now.Add(confirmTTL))
 	return false, notDone(lead + " Ask the owner this in your client's own question dialog (AskUserQuestion in Claude Code), in these words:\n\n" +
@@ -69,13 +80,15 @@ func (s *server) confirmed(req *mcp.CallToolRequest, question string, bind []str
 		"On their yes, call " + tool + " again with the same arguments and \"" + confirmArg + "\": \"" + token + "\". On their no, do nothing. " +
 		"Only their answer to this question counts: an earlier go-ahead does not, and you never send a confirmation on your own. " +
 		"It holds for up to 24 hours, for these arguments, and only while the site and its scans stay as they are. " +
-		"If you cannot ask them, they start the scan themselves in the dashboard.")
+		"If you cannot ask them, they start the scan themselves in the dashboard."), nil
 }
 
 // askTool is actTool for an action that can wait for the owner's yes: its
 // schema gains "confirm", and the confirmation is taken out of the
-// arguments before they decode into A. The action still gets the whole
-// request, which confirmed reads the confirmation from.
+// arguments before they decode into A. The keys are checked first, as they
+// came: taking the confirmation out goes through a map, which keeps one of
+// two keys given twice. The action still gets the whole request, which
+// confirmed reads the confirmation from.
 func askTool[A any](name, description string, h hints, act func(ctx context.Context, req *mcp.CallToolRequest, a A) (*mcp.CallToolResult, error)) tool {
 	t := actTool(name, description, h, act)
 	t.schema.Properties[confirmArg] = &jsonschema.Schema{
@@ -84,6 +97,11 @@ func askTool[A any](name, description string, h hints, act func(ctx context.Cont
 	}
 	decode := t.handle
 	t.handle = func(ctx context.Context, req *mcp.CallToolRequest, args json.RawMessage) (*mcp.CallToolResult, error) {
+		if len(args) > 0 {
+			if err := checkKeys(args, t.schema.Properties); err != nil {
+				return failure(err.Error()), nil
+			}
+		}
 		rest, _, err := splitConfirm(args)
 		if err != nil {
 			return failure(err.Error()), nil
@@ -177,20 +195,21 @@ func (s signer) sign(tool, call string, expires time.Time) string {
 }
 
 // verify reports whether given was signed here for a call of tool, named by
-// callDigest, and has not run out.
-func (s signer) verify(given, tool, call string, now time.Time) bool {
-	stamp, _, ok := strings.Cut(given, ".")
+// callDigest, and has not run out, with its expiry and its MAC, which names
+// it in the record of spent confirmations.
+func (s signer) verify(given, tool, call string, now time.Time) (time.Time, string, bool) {
+	stamp, mac, ok := strings.Cut(given, ".")
 	if !ok {
-		return false
+		return time.Time{}, "", false
 	}
 	// A stamp that is no number was not signed here, and is refused as one
 	// that ran out is.
 	unix, err := strconv.ParseInt(stamp, 10, 64)
 	expires := time.Unix(unix, 0)
-	if err != nil || !now.Before(expires) {
-		return false
+	if err != nil || !now.Before(expires) || !hmac.Equal([]byte(s.sign(tool, call, expires)), []byte(given)) {
+		return time.Time{}, "", false
 	}
-	return hmac.Equal([]byte(s.sign(tool, call, expires)), []byte(given))
+	return expires, mac, true
 }
 
 // digest names a call's arguments by their content, whatever order a

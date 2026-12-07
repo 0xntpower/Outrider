@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"maps"
 	"net/http"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -71,6 +72,9 @@ type actFake struct {
 	// onList runs after each read of a site's scans, and beforeStart as
 	// each start arrives, before it adds its scan.
 	onList, beforeStart func()
+	// startStatus, when set, is what every start answers, with an error and
+	// no scan.
+	startStatus int
 }
 
 // newActFake is a fake that holds actShop, with scans 5 and 2, and actBlog,
@@ -86,6 +90,7 @@ func newActFake(t *testing.T) *actFake {
 	f.handle("GET /api/v1/sites/{id}", f.getSite)
 	f.handle("GET /api/v1/sites/{id}/scans", f.listScans)
 	f.handle("POST /api/v1/sites/{id}/scans", f.startScan)
+	f.handle("DELETE /api/v1/scans/{id}", f.deleteScan)
 	return f
 }
 
@@ -112,6 +117,10 @@ func (f *actFake) startScan(w http.ResponseWriter, r *http.Request) {
 	if f.beforeStart != nil {
 		f.beforeStart()
 	}
+	if f.startStatus != 0 {
+		f.reply(w, f.startStatus, map[string]string{"error": "the scan could not be queued"})
+		return
+	}
 	var body struct {
 		Level string `json:"level"`
 	}
@@ -132,11 +141,22 @@ func (f *actFake) startScan(w http.ResponseWriter, r *http.Request) {
 	f.reply(w, http.StatusCreated, started)
 }
 
-// pathID is the site id in r's path.
+// deleteScan deletes the scan, as the API deletes one that has ended.
+func (f *actFake) deleteScan(w http.ResponseWriter, r *http.Request) {
+	id := f.pathID(r)
+	f.mu.Lock()
+	for siteID, scans := range f.scans {
+		f.scans[siteID] = slices.DeleteFunc(scans, func(sc scan.Scan) bool { return sc.ID == id })
+	}
+	f.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// pathID is the site or scan id in r's path.
 func (f *actFake) pathID(r *http.Request) int64 {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
-		f.t.Errorf("the path %s names no site: %v", r.URL.Path, err)
+		f.t.Errorf("the path %s names no id: %v", r.URL.Path, err)
 	}
 	return id
 }
@@ -467,6 +487,8 @@ func TestScanStartConfirmationIsSpentByTheScanItStarts(t *testing.T) {
 
 // Review Focus 2, the confirmation sent twice at once, as a client that
 // repeats a call or a model that calls in parallel sends it: one scan starts.
+// The sites slot orders the two, and the record of spent confirmations
+// refuses the second either way.
 func TestScanStartConfirmationStartsOneScanWhenSentTwiceAtOnce(t *testing.T) {
 	token := actAsked(t, callTool(t, connect(t, newActFake(t)), "scan_start", actAttack(3, "")), actQuestion)
 
@@ -653,4 +675,162 @@ func TestActionCallsLogNoArgumentValue(t *testing.T) {
 			t.Errorf("the log holds %q, an argument or answer of a call:\n%s", value, logged)
 		}
 	}
+}
+
+// actCall calls the tool under a deadline of its own, short of the server's,
+// so a call that waits on a slot nothing gives back fails the test in
+// seconds.
+func actCall(t *testing.T, session *mcp.ClientSession, name string, args any) *mcp.CallToolResult {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+	if err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	return res
+}
+
+// Review Focus 2: deleting the scan a confirmation started brings the site's
+// largest scan id back to what the owner was asked about, and the record of
+// spent confirmations still refuses it.
+func TestScanStartConfirmationStaysSpentWhenItsScanIsDeleted(t *testing.T) {
+	f := newActFake(t)
+	session := connect(t, f)
+	token := actAsked(t, callTool(t, session, "scan_start", actAttack(3, "")), actQuestion)
+	actStarted(t, callTool(t, session, "scan_start", actAttack(3, token)), actScan(6, &actShop, job.Attack))
+	viewAnswer(t, callTool(t, session, "scan_act", map[string]any{"scan": 6, "action": "delete"}))
+	if scans := f.listed(3); len(scans) != 2 || scans[0].ID != 5 {
+		t.Fatalf("the site's scans are %+v, want 5 and 2 again", scans)
+	}
+	actAskedAgain(t, callTool(t, session, "scan_start", actAttack(3, token)), actQuestion)
+	if got := actStarts(f.fakeAPI); len(got) != 1 {
+		t.Fatalf("the starts sent were %+v, want the first alone", got)
+	}
+}
+
+// A restart forgets nothing: a new server on the same database refuses the
+// confirmation the old one spent, its scan deleted in between.
+func TestScanStartConfirmationStaysSpentAcrossARestart(t *testing.T) {
+	f := newActFake(t)
+	path := filepath.Join(t.TempDir(), "outrider.db")
+	before := dial(t, listen(t, f, spentAt(t, path), nil))
+	token := actAsked(t, callTool(t, before, "scan_start", actAttack(3, "")), actQuestion)
+	actStarted(t, callTool(t, before, "scan_start", actAttack(3, token)), actScan(6, &actShop, job.Attack))
+	viewAnswer(t, callTool(t, before, "scan_act", map[string]any{"scan": 6, "action": "delete"}))
+
+	after := dial(t, listen(t, f, spentAt(t, path), nil))
+	actAskedAgain(t, callTool(t, after, "scan_start", actAttack(3, token)), actQuestion)
+	if got := actStarts(f.fakeAPI); len(got) != 1 {
+		t.Fatalf("the starts sent were %+v, want the first alone", got)
+	}
+}
+
+// The confirmation is spent before its start is sent, so a start the API
+// refuses costs one more question rather than leaving a yes to use later.
+func TestScanStartFailedStartLeavesTheConfirmationSpent(t *testing.T) {
+	f := newActFake(t)
+	f.startStatus = http.StatusConflict
+	session := connect(t, f)
+	token := actAsked(t, callTool(t, session, "scan_start", actAttack(3, "")), actQuestion)
+	if got := viewRefusal(t, callTool(t, session, "scan_start", actAttack(3, token))); got != "the scan could not be queued" {
+		t.Fatalf("the refused start says %q, want the API's words", got)
+	}
+	actAskedAgain(t, callTool(t, session, "scan_start", actAttack(3, token)), actQuestion)
+	if got := actStarts(f.fakeAPI); len(got) != 1 {
+		t.Fatalf("the starts sent were %+v, want the refused one alone", got)
+	}
+}
+
+// A site change the agent sends while a confirmed attack start holds the
+// sites slot reaches the API only once the start has been sent, so the API's
+// start, which reads the site again, reads the start URLs the owner was
+// asked about.
+func TestSiteChangeWaitsForAnAttackStart(t *testing.T) {
+	f := newActFake(t)
+	posting, updating := make(chan struct{}), make(chan struct{})
+	// Without the slot the update arrives while the start waits here, and a
+	// second is long enough for it to.
+	f.beforeStart = func() {
+		close(posting)
+		select {
+		case <-updating:
+		case <-time.After(time.Second):
+		}
+	}
+	scansAtUpdate := make(chan int, 1)
+	f.handle("PUT /api/v1/sites/3", func(w http.ResponseWriter, _ *http.Request) {
+		scansAtUpdate <- len(f.listed(3))
+		close(updating)
+		f.reply(w, http.StatusOK, actShop)
+	})
+	session := connect(t, f)
+	token := actAsked(t, callTool(t, session, "scan_start", actAttack(3, "")), actQuestion)
+
+	results, errs := make([]*mcp.CallToolResult, 2), make([]error, 2)
+	call := func(i int, name string, args map[string]any) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		results[i], errs[i] = session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() { call(0, "scan_start", actAttack(3, token)) })
+	select {
+	case <-posting:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the confirmed attack start never sent its start")
+	}
+	moved := map[string]any{"action": "update", "site": 3, "name": "Shop", "urls": []string{"https://admin.shop.example/"}}
+	wg.Go(func() { call(1, "site_change", moved) })
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("call %d: %v", i+1, err)
+		}
+	}
+	actStarted(t, results[0], actScan(6, &actShop, job.Attack))
+	viewAnswer(t, results[1])
+	if n := <-scansAtUpdate; n != 3 {
+		t.Fatalf("the update reached the API while the site had %d scans, want 3: it landed before the attack start was sent", n)
+	}
+}
+
+// A call that fails while it holds the sites slot gives it back: an attack
+// start of a site that does not exist, then one of a site that does.
+func TestTheSitesSlotIsFreedAfterAFailure(t *testing.T) {
+	f := newActFake(t)
+	session := connect(t, f)
+	if got := viewRefusal(t, actCall(t, session, "scan_start", actAttack(99, ""))); got != "no such site" {
+		t.Fatalf("an attack start of site 99 says %q, want the API's no such site", got)
+	}
+	token := actAsked(t, actCall(t, session, "scan_start", actAttack(3, "")), actQuestion)
+	actStarted(t, actCall(t, session, "scan_start", actAttack(3, token)), actScan(6, &actShop, job.Attack))
+}
+
+// Review Focus 3, an argument spelled in another case or given twice:
+// encoding/json would take either, and a confirmation's digest keeps both,
+// so the question could name one route and the start take the other.
+func TestScanStartRefusesAKeyInAnotherCaseOrGivenTwice(t *testing.T) {
+	f := newActFake(t)
+	session := connect(t, f)
+	token := actAsked(t, callTool(t, session, "scan_start", actAttack(3, "")), actQuestion)
+	for _, c := range []struct {
+		args, names string
+	}{
+		{`{"site":3,"level":"attack","route":"tor","Route":"direct"}`, `"Route"`},
+		{`{"site":3,"level":"attack","Route":"direct","route":"tor","confirm":"` + token + `"}`, `"Route"`},
+		{`{"site":3,"level":"attack","route":"direct","route":"tor"}`, `"route" is given twice`},
+		{`{"site":3,"level":"attack","route":"direct","route":"tor","confirm":"` + token + `"}`, `"route" is given twice`},
+		{`{"site":3,"Level":"attack"}`, `"Level"`},
+	} {
+		got := viewRefusal(t, callTool(t, session, "scan_start", json.RawMessage(c.args)))
+		if !strings.Contains(got, "invalid arguments") || !strings.Contains(got, c.names) {
+			t.Errorf("scan_start(%s) says %q, want its arguments refused naming %s", c.args, got, c.names)
+		}
+	}
+	if got := actStarts(f.fakeAPI); len(got) != 0 {
+		t.Fatalf("the starts sent were %+v, want none", got)
+	}
+	// The confirmation was never spent, so the call it was given for starts.
+	actStarted(t, callTool(t, session, "scan_start", actAttack(3, token)), actScan(6, &actShop, job.Attack))
 }

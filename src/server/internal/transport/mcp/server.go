@@ -83,35 +83,65 @@ type Deps struct {
 	// db.Key, the same after a restart. It is a secret, never in an answer,
 	// and its type prints and logs it as [redacted].
 	Key secretKey
+	// Spent records each confirmation a call has used, so it counts once, a
+	// restart included. db.SpentConfirmations is the one cmd/outrider wires.
+	Spent Spender
 	// Version is the running build, reported as the server's identity.
 	Version string
 	// Log takes one line per tool call. Nil logs through slog.Default.
 	Log *slog.Logger
 }
 
+// Spender is the record of the confirmations calls have used. It outlives a
+// restart and is safe for concurrent use.
+type Spender interface {
+	// Spend records the confirmation named mac, its MAC, as used until
+	// expires, and reports whether it was unused until now. It drops every
+	// record that expired by now.
+	Spend(ctx context.Context, mac string, expires, now time.Time) (bool, error)
+}
+
 // server is the MCP face.
 //
 // Safe for concurrent use: every field is read-only after construction, and
-// the channel in attacks is what orders the calls that share it.
+// the channel in sites is what orders the calls that share it.
 type server struct {
 	deps Deps
 	// signer signs and checks the confirmation of a question put to the
 	// owner, and now is the clock a confirmation's expiry is checked against.
 	signer signer
 	now    func() time.Time
-	// attacks admits one attack start at a time, held from reading what its
-	// confirmation binds to the start it sends.
-	attacks chan struct{}
+	// sites admits one call at a time that reads or changes a site's start
+	// URLs for an attack: an attack start, held from reading what its
+	// confirmation binds to the start it sends, and a site change, held
+	// across its call to the API. So no change of the agent's lands between
+	// an attack start's check and the start, which reads the site again.
+	sites chan struct{}
 }
 
-// newServer is the server on d. A key that is not 32 bytes is a wiring
-// fault, and it panics on one rather than take confirmations signed with a
-// key anyone could guess.
+// newServer is the server on d. A key that is not 32 bytes, or no record of
+// spent confirmations, is a wiring fault, and it panics on one rather than
+// take confirmations signed with a key anyone could guess, or that count
+// more than once.
 func newServer(d Deps) *server {
 	if len(d.Key) != sha256.Size {
 		panic(fmt.Sprintf("mcptransport: the confirmation key is %d bytes, want %d", len(d.Key), sha256.Size))
 	}
-	return &server{deps: d, signer: signer{key: d.Key}, now: time.Now, attacks: make(chan struct{}, 1)}
+	if d.Spent == nil {
+		panic("mcptransport: no record of spent confirmations")
+	}
+	return &server{deps: d, signer: signer{key: d.Key}, now: time.Now, sites: make(chan struct{}, 1)}
+}
+
+// holdSites waits under ctx for the sites slot, and answers the function
+// that gives it back.
+func (s *server) holdSites(ctx context.Context) (func(), error) {
+	select {
+	case s.sites <- struct{}{}:
+		return func() { <-s.sites }, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("wait for another attack start or site change to finish: %w", ctx.Err())
+	}
 }
 
 // Handler is the endpoint: one protocol server, built once, that answers

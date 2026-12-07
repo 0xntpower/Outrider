@@ -358,7 +358,9 @@ func newServer(logger *slog.Logger, cfg config, database *sql.DB, key []byte) (*
 	// Stateless, the MCP server answers GET and DELETE with its 405, which
 	// keeps them off the UI's page. An any-method pattern would conflict with
 	// the UI's GET-only one.
-	agents := mcptransport.Handler(mcptransport.Deps{API: mux, Key: key, Version: buildinfo.Version, Log: logger})
+	agents := mcptransport.Handler(mcptransport.Deps{
+		API: mux, Key: key, Spent: db.NewSpentConfirmations(database), Version: buildinfo.Version, Log: logger,
+	})
 	mux.Handle("POST /mcp", agents)
 	mux.Handle("GET /mcp", agents)
 	mux.Handle("DELETE /mcp", agents)
