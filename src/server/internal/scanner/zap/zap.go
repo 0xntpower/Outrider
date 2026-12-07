@@ -2,7 +2,8 @@
 // Framework plan per job: it spiders the job's URLs, at Attack crawls them
 // again with a browser, waits for the passive scan of what it found, at
 // Attack runs the active scan too, and writes its findings as a report into
-// the work directory.
+// the work directory, then how many answers of each status it got, which
+// Observe reads.
 //
 // Every request goes through egress, which also resolves the hosts' names,
 // since the scan network resolves none. ZAP runs with -silent, so it never
@@ -24,6 +25,7 @@ import (
 	"fmt"
 	"html"
 	"io/fs"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -57,6 +59,12 @@ const (
 	// passiveLeftFile, in the work directory, is where the plan's script
 	// writes how many records the passive scan had left once its wait ended.
 	passiveLeftFile = "passive-left.txt" //nolint:gosec // G101: a file's name, whose "pass" in passive the rule reads as a password, and no credential
+	// answersFile, in the work directory, is where the plan's last script
+	// writes ZAP's statistics of each site's answers by status.
+	answersFile = "answers.json"
+	// statsCodePrefix starts the name of each of those statistics, which
+	// ends in the status.
+	statsCodePrefix = "stats.code."
 	// scriptEngine is the script engine of the image's Graal.js add-on.
 	scriptEngine = "ECMAScript : Graal.js"
 	// zapLog, in ZAP's home, is the log ZAP writes whatever the plan's
@@ -350,6 +358,65 @@ func (a *alert) finding(host string) (finding.Finding, error) {
 		References:  paragraphs(a.Reference),
 		Locations:   locations,
 	}, nil
+}
+
+// Observe counts the answers ZAP got on the job's hosts, whatever their
+// scheme and port, from the statistics the plan's last script wrote in work
+// (answersJobs): ZAP's stats.code.<status> counter of each site. ZAP's
+// passive scanner adds to them for each answer it reads from ZAP's history,
+// which holds every answer to the spiders, the Client Spider's browser
+// included, and few of the active scan's, since a plan run from the command
+// line keeps the rest out of it. Blocked counts the 403s, a Cloudflare
+// challenge among them, and the 429s. ZAP filters no answer, so a site that
+// answers every path with one challenge page shows here as every answer
+// blocked. A site of another host, such as a third party a page's script
+// came from, is left out.
+//
+// A run the runner stopped, or a plan that ended before the script ran,
+// leaves no statistics. That, or statistics it cannot read, is an error,
+// never a run that got no answers.
+func (Adapter) Observe(_ context.Context, j job.Job, work string) (job.Observations, error) {
+	_, hosts, err := contextURLs(j.URLs)
+	if err != nil {
+		return job.Observations{}, err
+	}
+	ours := make(map[string]bool, len(hosts))
+	for _, h := range hosts {
+		ours[finding.NormalizeHost(h)] = true
+	}
+	b, err := os.ReadFile(filepath.Join(work, answersFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return job.Observations{}, errors.New("ZAP wrote no statistics, so its plan did not run to its end")
+	}
+	if err != nil {
+		return job.Observations{}, fmt.Errorf("read the statistics: %w", err)
+	}
+	var sites map[string]map[string]int
+	if err := json.Unmarshal(b, &sites); err != nil {
+		return job.Observations{}, fmt.Errorf("read %s: %w", answersFile, err)
+	}
+	var a job.Answers
+	for site, counts := range sites {
+		u, err := url.Parse(site)
+		if err != nil || u.Hostname() == "" {
+			return job.Observations{}, fmt.Errorf("the statistics' site %q is not a URL with a host", site)
+		}
+		if !ours[finding.NormalizeHost(u.Hostname())] {
+			continue
+		}
+		for name, n := range counts {
+			code, ok := strings.CutPrefix(name, statsCodePrefix)
+			status, err := strconv.Atoi(code)
+			if !ok || err != nil {
+				return job.Observations{}, fmt.Errorf("the statistic %q of %s is not a count of a status", name, site)
+			}
+			a.Total += n
+			if status == http.StatusForbidden || status == http.StatusTooManyRequests {
+				a.Blocked += n
+			}
+		}
+	}
+	return job.Observations{Answers: &a}, nil
 }
 
 // cwe returns the CWE id, or 0 for none, which ZAP writes as 0 or -1.
