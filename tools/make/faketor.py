@@ -4,18 +4,21 @@ them, since tests cannot use the real one.
 
 The SOCKS server listens on OUTRIDER_TOR_SOCKS_ADDRESS port 9050 and refuses
 every client but OUTRIDER_TOR_CLIENT_ADDRESS, closing the connection unanswered
-as Tor's SocksPolicy does. It demands a user and password, prints each CONNECT
-as one JSON line on stdout, then connects to the host itself, by name when the
-request names one, and pipes the two together. The control socket answers what
-the server's Tor control client sends: AUTHENTICATE (any cookie), the bootstrap
-phase (always done), the circuit status (one BUILT circuit per SOCKS user seen,
-each leaving through one made-up exit), that exit's router status, and SIGNAL
-NEWNYM, which it prints as a JSON line too. A test reads those lines from the
-container's log, and the fake's own notices go to stderr.
+as Tor's SocksPolicy does. It demands a user and password and prints each
+CONNECT as one JSON line on stdout. A CONNECT that names a host it connects to
+by name and pipes to. One that names an address it refuses, as Tor does under
+torrc's SafeSocks 1, and connects nowhere. The control socket takes the cookie
+it writes at each start, as Tor does, and answers what the server's Tor
+control client sends: the bootstrap phase (always done), the circuit status
+(one BUILT circuit per SOCKS user whose CONNECT it took, each leaving through
+one made-up exit), that exit's router status, and SIGNAL NEWNYM, which it
+prints as a JSON line too. A test reads those lines from the container's log,
+and the fake's own notices go to stderr.
 
-`faketor.py healthcheck` is the image's health probe. It asks the control
-socket for the bootstrap phase, since a connection to the SOCKS port from
-inside the container comes from an address the fake refuses.
+`faketor.py healthcheck` is the image's health probe. It reads the cookie as
+its owner and asks the control socket for the bootstrap phase, since a
+connection to the SOCKS port from inside the container comes from an address
+the fake refuses.
 
 It runs as a script in the fake Tor image (deploy/faketor/Dockerfile), so it
 stays on the standard library and imports nothing from tools.make.
@@ -25,6 +28,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import dataclasses
+import hmac
 import ipaddress
 import json
 import os
@@ -32,7 +37,6 @@ import secrets
 import signal
 import socket
 import sys
-from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -73,6 +77,10 @@ _ROUTER_STATUS = (
 )
 _BOOTSTRAP_DONE = 'NOTICE BOOTSTRAP PROGRESS=100 TAG=done SUMMARY="Done"'
 _OK = "250 OK\r\n"
+# What Tor answers a command before AUTHENTICATE, and a wrong cookie, before
+# it closes the connection.
+_AUTH_REQUIRED = "514 Authentication required.\r\n"
+_AUTH_FAILED = "515 Authentication failed: Authentication cookie did not match expected value.\r\n"
 
 # SOCKS5 (RFC 1928) and its user and password method (RFC 1929).
 _SOCKS_VERSION = 5
@@ -92,6 +100,8 @@ _AUTH_HEAD = 2
 _CONNECT_HEAD = 4
 _SUCCEEDED = 0
 _FAILED = 1
+# Tor's answer to a CONNECT that names an address under SafeSocks.
+_NOT_ALLOWED = 2
 # How long a client has for the whole handshake, the fake's connection to the
 # host included. A client that sends nothing never holds a task for good.
 _HANDSHAKE_TIMEOUT_S = 30.0
@@ -99,7 +109,7 @@ _HEALTHCHECK_TIMEOUT_S = 5.0
 _CHUNK = 64 * 1024
 
 
-@dataclass(frozen=True, slots=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class SocksRequest:
     """One CONNECT the fake took: its address type (1 IPv4, 3 a name, 4 IPv6),
     host and port, the credentials it came with, and the client's address."""
@@ -149,9 +159,10 @@ def parse_connect(data: bytes) -> tuple[int, str, int]:
 
 
 def control_answer(line: str, users: Sequence[str]) -> str:
-    """Tor's reply to line, one command of its control protocol, CRLFs
-    included. users are the SOCKS users seen, one BUILT circuit each. SIGNAL
-    NEWNYM prints its JSON line too."""
+    """Tor's reply to line, one command of its control protocol on a
+    connection that has authenticated (serve_control checks the cookie), CRLFs
+    included. users are the SOCKS users whose CONNECT the fake took, one BUILT
+    circuit each. SIGNAL NEWNYM prints its JSON line too."""
     verb, _, argument = line.partition(" ")
     verb = verb.upper()
     if verb == "AUTHENTICATE":
@@ -219,7 +230,11 @@ async def _open(
     request = await _handshake(reader, writer, client)
     if request is None:
         return None
-    _event(_connect_event(request))
+    _event({"event": "connect", **dataclasses.asdict(request)})
+    if request.atyp != _NAME:
+        _notice(f"refused a CONNECT to the address {request.host}, as SafeSocks does")
+        writer.write(_reply(_NOT_ALLOWED))
+        return None
     if request.user not in users:
         users.append(request.user)
     try:
@@ -300,18 +315,6 @@ def _reply(status: int) -> bytes:
     return bytes([_SOCKS_VERSION, status, 0, _IPV4, 0, 0, 0, 0, 0, 0])
 
 
-def _connect_event(request: SocksRequest) -> dict[str, str | int]:
-    return {
-        "event": "connect",
-        "atyp": request.atyp,
-        "host": request.host,
-        "port": request.port,
-        "user": request.user,
-        "password": request.password,
-        "client": request.client,
-    }
-
-
 async def _pipe_both(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
@@ -339,41 +342,69 @@ async def _pipe(source: asyncio.StreamReader, sink: asyncio.StreamWriter) -> Non
 
 
 async def serve_control(
-    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, users: Sequence[str]
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    *,
+    users: Sequence[str],
+    cookie: str,
 ) -> None:
-    """Serve one control connection, answering each line as control_answer
-    does, until the client closes."""
+    """Serve one control connection until the client closes. Its first line
+    must be AUTHENTICATE with cookie, the hex of the cookie file, and every
+    line after it is answered as control_answer does. As Tor does, any other
+    first command gets 514 and a wrong cookie 515, and either closes the
+    connection."""
+    authenticated = False
     try:
         while line := await reader.readline():
             text = line.decode("utf-8", "replace").rstrip("\r\n")
-            writer.write(control_answer(text, users).encode())
+            if authenticated:
+                answer = control_answer(text, users)
+            else:
+                answer = _authenticate(text, cookie)
+                authenticated = answer == _OK
+            writer.write(answer.encode())
             await writer.drain()
+            if not authenticated:
+                return
     except (OSError, ValueError) as exc:
         _notice(f"a control connection ended: {exc!r}")
     finally:
         writer.close()
 
 
-def healthcheck(control_socket: Path) -> int:
-    """0 when control_socket answers GETINFO status/bootstrap-phase with 250,
-    else 1."""
+def _authenticate(line: str, cookie: str) -> str:
+    """The answer to line, the first of a control connection, which must be
+    AUTHENTICATE with cookie in hex, in either case."""
+    verb, _, argument = line.partition(" ")
+    if verb.upper() != "AUTHENTICATE":
+        return _AUTH_REQUIRED
+    if not hmac.compare_digest(argument.lower().encode(), cookie.encode()):
+        return _AUTH_FAILED
+    return _OK
+
+
+def healthcheck(control_socket: Path, cookie_file: Path) -> int:
+    """0 when control_socket takes the cookie in cookie_file and answers
+    GETINFO status/bootstrap-phase, else 1."""
     try:
+        login = f"AUTHENTICATE {cookie_file.read_bytes().hex()}\r\n"
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
             conn.settimeout(_HEALTHCHECK_TIMEOUT_S)
             conn.connect(str(control_socket))
-            conn.sendall(b"GETINFO status/bootstrap-phase\r\n")
-            answer = conn.recv(_CHUNK)
+            conn.sendall(f"{login}GETINFO status/bootstrap-phase\r\n".encode())
+            with conn.makefile("rb") as replies:
+                answers = [replies.readline(), replies.readline()]
     except OSError as exc:
         _notice(f"the control socket does not answer: {exc}")
         return 1
-    return 0 if answer.startswith(b"250") else 1
+    return 0 if all(answer.startswith(b"250") for answer in answers) else 1
 
 
-def _control_listener() -> socket.socket:
-    """Write a new cookie, as Tor does at each start, and listen on the
+def _control_listener(cookie: bytes) -> socket.socket:
+    """Write cookie, new at each start as Tor's is, and listen on the
     control socket, which only the group may use besides the owner. A socket
     a previous run left is replaced."""
-    COOKIE_FILE.write_bytes(secrets.token_bytes(_COOKIE_BYTES))
+    COOKIE_FILE.write_bytes(cookie)
     COOKIE_FILE.chmod(0o640)
     CONTROL_SOCKET.unlink(missing_ok=True)
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -383,15 +414,18 @@ def _control_listener() -> socket.socket:
     return listener
 
 
-async def _serve(socks_address: str, client: str, control_listener: socket.socket) -> None:
+async def _serve(
+    socks_address: str, client: str, control_listener: socket.socket, cookie: str
+) -> None:
     """Serve the SOCKS port and the control socket, and return once SIGTERM
-    or SIGINT arrives, which as PID 1 nothing else handles."""
+    or SIGINT arrives, which as PID 1 nothing else handles, having closed
+    every client's connection."""
     users: list[str] = []
     socks = await asyncio.start_server(
         partial(serve_socks, client=client, users=users), socks_address, SOCKS_PORT
     )
     control = await asyncio.start_unix_server(
-        partial(serve_control, users=users), sock=control_listener
+        partial(serve_control, users=users, cookie=cookie), sock=control_listener
     )
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -400,6 +434,13 @@ async def _serve(socks_address: str, client: str, control_listener: socket.socke
     _notice(f"SOCKS on {socks_address}:{SOCKS_PORT} for {client}, control on {CONTROL_SOCKET}")
     async with socks, control:
         await stop.wait()
+        # Leaving waits for every client's connection to close, and the Tor
+        # egress keeps its connections open for reuse. close_clients arrived in
+        # Python 3.13: the image runs 3.15, the gate type-checks tools/make at
+        # the host floor, 3.11.
+        if sys.version_info >= (3, 13):
+            socks.close_clients()
+            control.close_clients()
 
 
 def main(argv: Sequence[str]) -> int:
@@ -407,7 +448,7 @@ def main(argv: Sequence[str]) -> int:
     control socket. 0 when it served or the probe passed, 1 when it cannot
     serve or the probe failed, 2 for any other arguments."""
     if list(argv) == ["healthcheck"]:
-        return healthcheck(CONTROL_SOCKET)
+        return healthcheck(CONTROL_SOCKET, COOKIE_FILE)
     if argv:
         _notice(f"usage: faketor.py [healthcheck], not {' '.join(argv)}")
         return 2
@@ -419,8 +460,9 @@ def main(argv: Sequence[str]) -> int:
     except ValueError as exc:
         _notice(f"{SOCKS_ADDRESS_VAR} and {CLIENT_ADDRESS_VAR} must be IPv4 addresses: {exc}")
         return 1
+    cookie = secrets.token_bytes(_COOKIE_BYTES)
     try:
-        asyncio.run(_serve(socks_address, client, _control_listener()))
+        asyncio.run(_serve(socks_address, client, _control_listener(cookie), cookie.hex()))
     except OSError as exc:
         _notice(f"cannot serve: {exc}")
         return 1

@@ -1,9 +1,9 @@
-import itertools
 import json
 
 import pytest
 
 from tools.make import container, smoke, teststack
+from tools.make.tests.overridedoc import entry
 
 SUBNETS = teststack.Subnets(
     default="10.236.10.0/24",
@@ -49,13 +49,6 @@ def smoke_doc(services: list[str], *, ci_run: str = "", cgroup: str = "") -> str
         ci_run=ci_run,
         cgroup=cgroup,
     )
-
-
-def entry(doc: str, name: str) -> str:
-    """The lines of the override's entry name, a service, network or volume,
-    each ending in a newline."""
-    lines = doc.split(f"\n  {name}:\n", 1)[1].splitlines(keepends=True)
-    return "".join(itertools.takewhile(lambda line: line.startswith("    "), lines))
 
 
 def test_smoke_override_renames_every_service_and_drops_ports() -> None:
