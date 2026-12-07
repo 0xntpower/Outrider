@@ -79,9 +79,9 @@ type Deps struct {
 	// agent reads and changes exactly what the dashboard's requests do.
 	API http.Handler
 	// Key signs the confirmation an Attack start waits for: 32 bytes from
-	// db.Key, the same after a restart. It is a secret, never logged and
-	// never in an answer.
-	Key []byte
+	// db.Key, the same after a restart. It is a secret, never in an answer,
+	// and its type prints and logs it as [redacted].
+	Key secretKey
 	// Version is the running build, reported as the server's identity.
 	Version string
 	// Log takes one line per tool call. Nil logs through slog.Default.
@@ -189,6 +189,12 @@ func (s *server) call(t tool) mcp.ToolHandler {
 // answer is a tool's value as a result: its JSON as the text a model reads
 // and as the structured content a client parses.
 func answer(name string, v any) (*mcp.CallToolResult, error) {
+	return answerWithin(name, v, "Narrow it with its own arguments.")
+}
+
+// answerWithin is answer with advice for a value over the budget: how to ask
+// for less of it, or where to get it whole.
+func answerWithin(name string, v any, advice string) (*mcp.CallToolResult, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	// The value quotes what a site and its scanners wrote, and escaping it
@@ -198,15 +204,21 @@ func answer(name string, v any) (*mcp.CallToolResult, error) {
 		return nil, fmt.Errorf("%s: encode its answer: %w", name, err)
 	}
 	encoded := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
-	// Refused, never cut: a cut document is well-formed and wrong.
 	if len(encoded) > resultBudget {
-		return failure(fmt.Sprintf("%s answered %d KiB, over the %d KiB one call may return. Narrow it with its own arguments.",
-			name, len(encoded)>>10, resultBudget>>10)), nil
+		return overBudget(name, len(encoded), advice), nil
 	}
 	return &mcp.CallToolResult{
 		Content:           []mcp.Content{&mcp.TextContent{Text: string(encoded)}},
 		StructuredContent: json.RawMessage(encoded),
 	}, nil
+}
+
+// overBudget refuses an answer of size bytes, over resultBudget, with advice
+// on how to get it another way. Refused, never cut: a cut document is
+// well-formed and wrong.
+func overBudget(name string, size int, advice string) *mcp.CallToolResult {
+	return failure(fmt.Sprintf("%s answered %d KiB, over the %d KiB one call may return. %s",
+		name, size>>10, resultBudget>>10, advice))
 }
 
 // failure is a refusal or an error the model reads. It is a result with
