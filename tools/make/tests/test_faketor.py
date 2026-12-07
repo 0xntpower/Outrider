@@ -185,7 +185,8 @@ def test_socks_server_records_a_name_request_and_pipes_to_the_host(
     answers, port, reached = socks_session(talk, users)
     assert answers == [bytes([5, 2]), bytes([1, 0]), reply(0), b"hello"]
     assert reached
-    assert json.loads(capsys.readouterr().out) == {
+    out = capsys.readouterr().out
+    assert json.loads(out) == {
         "event": "connect",
         "atyp": 3,
         "host": "localhost",
@@ -194,6 +195,12 @@ def test_socks_server_records_a_name_request_and_pipes_to_the_host(
         "password": EGRESS_TOR,
         "client": LOOPBACK,
     }
+    # read_log, which smoke reads the fake's log with, reads what it printed.
+    assert faketor.read_log(out) == [
+        faketor.SocksRequest(
+            atyp=3, host="localhost", port=port, user=NONCE, password=EGRESS_TOR, client=LOOPBACK
+        )
+    ]
     assert users == [NONCE]
 
 
@@ -333,3 +340,38 @@ def test_healthcheck_logs_in_with_the_cookie(tmp_path: Path) -> None:
     assert asyncio.run(scenario(COOKIE)) == 0
     # A socket that does not take the file's cookie fails the probe.
     assert asyncio.run(scenario("cd" * 32)) == 1
+
+
+def test_read_log_reads_each_connect_and_skips_notices_and_newnym() -> None:
+    connect = {"atyp": 3, "host": "testtarget", "port": 443, "user": NONCE, "password": EGRESS_TOR}
+    text = "\n".join(
+        [
+            "faketor: SOCKS on 10.236.13.2:9050 for 10.236.13.3, control on /run/tor-control",
+            json.dumps({"event": "connect", **connect, "client": EGRESS_TOR}),
+            json.dumps({"event": "newnym"}),
+            "",
+        ]
+    )
+    assert faketor.read_log(text) == [
+        faketor.SocksRequest(
+            atyp=3, host="testtarget", port=443, user=NONCE, password=EGRESS_TOR, client=EGRESS_TOR
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Traceback (most recent call last):",
+        "[]",
+        '{"event": "connect", "atyp": "3", "host": "testtarget"}',
+        (
+            '{"event": "connect", "atyp": true, "host": "t", "port": 1, "user": "u",'
+            ' "password": "p", "client": "c"}'
+        ),
+        '{"event": "stream"}',
+    ],
+)
+def test_read_log_rejects_a_line_it_cannot_read(line: str) -> None:
+    with pytest.raises(ValueError, match="fake Tor"):
+        faketor.read_log(line)
