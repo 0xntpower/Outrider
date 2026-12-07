@@ -2,7 +2,7 @@ import { Pencil, Radar, Trash2 } from "@lucide/solid"
 import { useNavigate, useParams } from "@solidjs/router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/solid-query"
 import { For, Match, Repeat, Show, Switch } from "solid-js"
-import { getScan, listSiteScans, scanEnded, scanKey } from "~/api/scans"
+import { getScan, listSiteScans, routeNames, scanEnded, scanKey } from "~/api/scans"
 import { deleteSite, getSite, siteKey, siteScansKey, sitesKey } from "~/api/sites"
 import type { RunState, Scan, Site } from "~/api/types"
 import { Alert, AlertDescription, AlertTitle } from "~/components/primitives/alert"
@@ -28,11 +28,12 @@ import {
   TableRow,
 } from "~/components/primitives/table"
 import { Button } from "~/components/ui/button"
+import { CertificateChanged } from "~/components/ui/certificate-changed"
 import { Findings } from "~/components/ui/findings"
 import { LoadError } from "~/components/ui/load-error"
 import { EmptyState, Fact, Facts, PageHeader, Section } from "~/components/ui/page"
 import { PageTrail, sitesCrumb } from "~/components/ui/page-trail"
-import { LevelBadge, ScanStatusBadge } from "~/components/ui/status-badge"
+import { LevelBadge, ScanBlockedBadge, ScanStatusBadge } from "~/components/ui/status-badge"
 import { TextLink } from "~/components/ui/text-link"
 import { Time } from "~/components/ui/time"
 
@@ -144,6 +145,9 @@ function SiteScans(props: { siteId: number }) {
                     <div class="px-3 lg:w-28">
                       <Skeleton class="h-5 w-12" />
                     </div>
+                    <div class="px-3 lg:w-32">
+                      <Skeleton class="h-5 w-16" />
+                    </div>
                     <div class="px-3 lg:w-24">
                       <Skeleton class="h-5 w-8" />
                     </div>
@@ -172,6 +176,7 @@ function SiteScans(props: { siteId: number }) {
                   <TableRow>
                     <TableHead class="lg:w-48">Queued</TableHead>
                     <TableHead class="lg:w-28">Level</TableHead>
+                    <TableHead class="lg:w-32">Route</TableHead>
                     <TableHead class="lg:w-24">Session</TableHead>
                     <TableHead>Status</TableHead>
                   </TableRow>
@@ -191,11 +196,19 @@ function SiteScans(props: { siteId: number }) {
                         <TableCell class="whitespace-nowrap">
                           <LevelBadge level={scan().level} />
                         </TableCell>
+                        <TableCell data-label="Route" class="whitespace-nowrap">
+                          {routeNames[scan().route]}
+                        </TableCell>
                         <TableCell data-label="Session" class="whitespace-nowrap">
                           {scan().has_session ? "Yes" : "No"}
                         </TableCell>
-                        <TableCell class="whitespace-nowrap">
-                          <ScanStatusBadge status={scan().status} />
+                        <TableCell>
+                          <span class="flex flex-wrap items-center gap-1.5">
+                            <ScanStatusBadge status={scan().status} />
+                            <Show when={scan().blocked_warning}>
+                              <ScanBlockedBadge />
+                            </Show>
+                          </span>
                         </TableCell>
                       </TableRow>
                     )}
@@ -253,30 +266,42 @@ const notCompleted: Record<Exclude<RunState, "completed">, string> = {
 }
 
 /** What a scan that has ended may have missed, so its findings never read as
- *  the whole site when a scanner failed or timed out, or when egress refused
- *  or could not reach a destination: each run that did not complete, from
- *  scan, and whether coverage was cut short, from the scan's own view, read
- *  once since the scan has ended. Nothing when it missed nothing.
+ *  the whole site when a scanner failed or timed out, when egress refused or
+ *  could not reach a destination, or when the site blocked or challenged the
+ *  scan: each run that did not complete and the block, from scan, and whether
+ *  coverage was cut short, from the scan's own view, read once since the scan
+ *  has ended. Nothing when it missed nothing. Then, apart, whether the scan
+ *  saw another certificate than the site's earlier scans, from the view too.
  *
  *  The notice is an alert, which a screen reader reads when it appears and
  *  again when its text changes, so it waits for the view and appears once
- *  with all of its text. A view that cannot be read leaves the runs alone. */
+ *  with all of its text. A view that cannot be read leaves the runs and the
+ *  block alone. */
 function ScanGaps(props: { scan: Scan }) {
   const view = useQuery(() => ({
     queryKey: scanKey(props.scan.id),
     queryFn: ({ queryKey }) => getScan(queryKey[1]),
   }))
+  // solid-query throws from data while the query has none, so each read
+  // checks first.
   const cutShort = () => (view.isSuccess || view.isRefetchError) && view.data.coverage_warning
+  const certificateChanged = () =>
+    (view.isSuccess || view.isRefetchError) && view.data.certificate_changed
   const missed = () => [
     ...props.scan.runs.flatMap((run) =>
       run.state === "completed" ? [] : [`${run.scanner} ${notCompleted[run.state]}`],
     ),
     ...(cutShort() ? ["Outrider refused or could not reach some destinations"] : []),
+    ...(props.scan.blocked_warning ? ["the site blocked or challenged it"] : []),
   ]
   return (
     <>
       <Show when={view.isLoadingError}>
-        <LoadError variant="warn" title="Coverage of this scan could not be loaded" query={view} />
+        <LoadError
+          variant="warn"
+          title="Coverage and certificate of this scan could not be loaded"
+          query={view}
+        />
       </Show>
       <Show when={!view.isPending && missed().length > 0}>
         <Alert variant="warn">
@@ -286,6 +311,9 @@ function ScanGaps(props: { scan: Scan }) {
             <TextLink href={`/scans/${props.scan.id}`}>Open the scan</TextLink> to see why.
           </AlertDescription>
         </Alert>
+      </Show>
+      <Show when={certificateChanged()}>
+        <CertificateChanged />
       </Show>
     </>
   )
