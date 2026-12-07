@@ -536,7 +536,7 @@ test("hosts of other sites are listed apart, with no coverage warning", async ()
   expect(hosts).toEqual(["fonts.example.net", "static.third-party.invalid"])
   expect(
     screen.getByText(
-      "These alone do not cut coverage. A start URL that redirects to another site does, and is listed above when Outrider saw the redirect as the scan started.",
+      "These alone do not cut coverage. A start URL that redirects to another site does, and a scan without a session lists it above.",
     ),
   ).toBeInTheDocument()
   expect(screen.queryByText("Coverage cut short")).not.toBeInTheDocument()

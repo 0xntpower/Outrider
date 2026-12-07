@@ -359,13 +359,13 @@ func TestBlockShareWarnsOnBothRoutes(t *testing.T) {
 		reason  string
 	}{
 		{"1000 answers, 700 blocked", map[string]job.Answers{zap.Name: {Total: 1000, Blocked: 700}},
-			"zap met a challenge, 403 or 429 in 70% of its 1000 answers."},
+			"zap met a challenge or a block in 70% of its 1000 answers."},
 		{"50 answers, half blocked", map[string]job.Answers{zap.Name: {Total: 50, Blocked: 25}},
-			"zap met a challenge, 403 or 429 in 50% of its 50 answers."},
+			"zap met a challenge or a block in 50% of its 50 answers."},
 		{"two scanners blocked, in the runs' order", map[string]job.Answers{
 			zap.Name: {Total: 1000, Blocked: 999}, nuclei.Name: {Total: 200, Blocked: 150},
-		}, "nuclei met a challenge, 403 or 429 in 75% of its 200 answers. " +
-			"zap met a challenge, 403 or 429 in 99% of its 1000 answers."},
+		}, "nuclei met a challenge or a block in 75% of its 200 answers. " +
+			"zap met a challenge or a block in 99% of its 1000 answers."},
 		{"49 answers, all blocked", map[string]job.Answers{zap.Name: {Total: 49, Blocked: 49}}, ""},
 		{"1000 answers, 400 blocked", map[string]job.Answers{zap.Name: {Total: 1000, Blocked: 400}}, ""},
 		{"no answers", map[string]job.Answers{zap.Name: {}}, ""},
@@ -416,11 +416,11 @@ func TestFullBlockShareOfFewAnswersWarnsBehindAWalledStartURL(t *testing.T) {
 		reason     string
 	}{
 		{"direct, a bare 403 at the start", scan.RouteDirect, bare(http.StatusForbidden), bare(0), job.Answers{Total: 5, Blocked: 5},
-			"zap met a challenge, 403 or 429 in 100% of its 5 answers."},
+			"zap met a challenge or a block in 100% of its 5 answers."},
 		{"Tor, a bare 429 at the start", scan.RouteTor, bare(http.StatusTooManyRequests), bare(http.StatusOK),
-			job.Answers{Total: 5, Blocked: 5}, "zap met a challenge, 403 or 429 in 100% of its 5 answers."},
+			job.Answers{Total: 5, Blocked: 5}, "zap met a challenge or a block in 100% of its 5 answers."},
 		{"Tor, a bare 503 at the end", scan.RouteTor, bare(http.StatusOK), bare(http.StatusServiceUnavailable),
-			job.Answers{Total: 3, Blocked: 3}, "zap met a challenge, 403 or 429 in 100% of its 3 answers."},
+			job.Answers{Total: 3, Blocked: 3}, "zap met a challenge or a block in 100% of its 3 answers."},
 		{"a 403 at the start and one answer not blocked", scan.RouteTor, bare(http.StatusForbidden), bare(http.StatusOK),
 			job.Answers{Total: 5, Blocked: 4}, ""},
 		{"a 403 at the start and no answers", scan.RouteTor, bare(http.StatusForbidden), bare(http.StatusOK),
@@ -568,6 +568,194 @@ func TestStartURLRedirectingOffSiteCutsCoverage(t *testing.T) {
 						t.Errorf("the export lacks %s", row)
 					}
 				}
+			})
+		})
+	}
+}
+
+// Fix round 1: the start probe can take up to the probe wait, and a cancel
+// that comes meanwhile ends the scan cancelled before any job is written,
+// with its scope cleared, on either route, an Attack scan included.
+func TestCancelDuringTheStartProbeWritesNoJob(t *testing.T) {
+	for _, route := range []scan.Route{scan.RouteDirect, scan.RouteTor} {
+		t.Run(route.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(t)
+				f.runWorker()
+				p := f.prober
+				if route == scan.RouteTor {
+					p = f.torProber
+				}
+				p.hold(egress.ProbeStart)
+				sc := f.startOn(route, f.site("Shop", shopURL).ID, job.Attack, true, nil)
+				f.cancel(sc.ID)
+				wantStatus(t, f.get(sc.ID), scan.Running)
+				p.release(egress.ProbeStart)
+				synctest.Wait()
+
+				got := f.get(sc.ID)
+				wantStatus(t, got, scan.Cancelled)
+				for _, n := range names {
+					wantRun(t, got, n, scan.RunCancelled)
+				}
+				wantNoJob(t, f, sc.ID)
+				if f.scope.live() || f.torScope.live() {
+					t.Errorf("after the cancel the direct scope is live %v and the Tor scope %v", f.scope.live(), f.torScope.live())
+				}
+				if r := rounds(p, sc.ID); !reflect.DeepEqual(r, []egress.ProbeRound{egress.ProbeStart}) {
+					t.Errorf("the cancelled scan was probed %v, want at its start alone", r)
+				}
+			})
+		})
+	}
+}
+
+// Fix round 1: a cancel that comes while a Tor scan's end probe runs ends the
+// scan cancelled, as one a moment sooner would have, and what the probe found
+// still counts.
+func TestCancelDuringTheEndProbeEndsCancelled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		sc := f.startOn(scan.RouteTor, f.site("Shop", shopURL).ID, job.Safe, false, nil)
+		f.torProber.hold(egress.ProbeEnd)
+		f.torProber.answer(egress.ProbeEnd, challenged(shopURL))
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+		f.cancel(sc.ID)
+		wantStatus(t, f.get(sc.ID), scan.Running)
+		f.torProber.release(egress.ProbeEnd)
+		synctest.Wait()
+
+		got := f.get(sc.ID)
+		wantStatus(t, got, scan.Cancelled)
+		for _, n := range names {
+			wantRun(t, got, n, scan.RunCompleted)
+		}
+		wantBlocked(t, got, "Blocked through Tor at the end: "+shopURL+".")
+	})
+}
+
+// Fix round 1: a worker that stops while a Tor scan's end probe waits
+// abandons the scan as any stop does. Its scopes are cleared and Tor gets new
+// circuits, nothing is saved or recorded, and Recover fails it at the next
+// start. The probe's failure under the stopped context adds no reason.
+func TestStopDuringTheEndProbeLeavesTheScanForRecover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		stop := f.runWorker()
+		sc := f.startOn(scan.RouteTor, f.site("Shop", shopURL).ID, job.Safe, false, nil)
+		f.torProber.hold(egress.ProbeEnd)
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+		stop()
+
+		got := f.get(sc.ID)
+		wantStatus(t, got, scan.Running)
+		wantNotBlocked(t, got)
+		if steps := f.rec.matching("refusals tor " + strconv.FormatInt(sc.ID, 10)); len(steps) != 0 {
+			t.Errorf("the abandoned scan's refusals were saved: %v", steps)
+		}
+		if f.scope.live() || f.torScope.live() {
+			t.Errorf("after the stop the direct scope is live %v and the Tor scope %v", f.scope.live(), f.torScope.live())
+		}
+		if newnym := f.rec.matching("tor newnym"); len(newnym) != 1 {
+			t.Errorf("Tor got %v, want one NEWNYM at the stop", newnym)
+		}
+	})
+}
+
+// Fix round 1: the start stores a start URL's redirect to another site at
+// once, so the page lists it while the scan runs. When that store fails, the
+// scan runs on, and its end stores the redirect.
+func TestEndStoresTheRedirectsTheStartCouldNotStore(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logs := captureLogs(t)
+		f := newFixture(t)
+		f.runWorker()
+		a := f.api()
+		exec(t, f.db, `CREATE TRIGGER refusals_fail BEFORE INSERT ON refusals BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`)
+		f.prober.answer(egress.ProbeStart, egress.ProbeResult{
+			URL: accountURL, Status: http.StatusFound, Location: "https://login.other.example/",
+		})
+		sc := f.start(f.site("Shop", shopURL, accountURL).ID, job.Safe, false, nil)
+		const msg = "cannot store the start URLs' redirects to other sites, the scan's end tries again"
+		if n := withMessage(logs.records(t), msg); n != 1 {
+			t.Fatalf("%q logged %d times, want once", msg, n)
+		}
+		if v := a.view(sc.ID); v.Status != "running" || v.CoverageWarning || len(v.Refusals) != 0 {
+			t.Fatalf("while running, the view = %+v, want nothing stored yet", v)
+		}
+		exec(t, f.db, `DROP TRIGGER refusals_fail`)
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+
+		want := []refusedJSON{{Host: "login.other.example", Port: 443, Reason: "the start URL " + accountURL + " redirects to this host"}}
+		if v := a.view(sc.ID); v.Status != "completed" || !v.CoverageWarning || !reflect.DeepEqual(v.Refusals, want) {
+			t.Fatalf("once ended, the view = %+v, want completed with the warning and refusals %+v", v, want)
+		}
+	})
+}
+
+// Fix round 1: a scan with a session is direct, and its probe carries no
+// session, so a start URL that sends a visitor without one to an identity
+// provider on another site cuts nothing. The scanners carry the session and
+// are not sent there. The same start URLs scanned without a session cut
+// coverage.
+func TestSessionScanRecordsNoOffSiteRedirect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.runWorker()
+		a := f.api()
+		f.prober.answer(egress.ProbeStart, egress.ProbeResult{
+			URL: accountURL, Status: http.StatusFound, Location: "https://login.idp.example/authorize?client_id=shop",
+		})
+		st := f.site("Shop", shopURL, accountURL)
+		sc := f.start(st.ID, job.Safe, false, job.Headers{{Name: "Cookie", Value: "sid=abcdef"}})
+		if v := a.view(sc.ID); v.CoverageWarning || len(v.Refusals) != 0 {
+			t.Fatalf("while the session scan runs, the view = %+v, want no cut", v)
+		}
+		f.endAll(job.Completed, "")
+		f.advance(poll)
+		if v := a.view(sc.ID); v.Status != "completed" || v.CoverageWarning || len(v.Refusals) != 0 {
+			t.Fatalf("once the session scan ended, the view = %+v, want completed with no cut", v)
+		}
+
+		plain := f.start(st.ID, job.Safe, false, nil)
+		if v := a.view(plain.ID); !v.CoverageWarning || len(v.Refusals) != 1 || v.Refusals[0].Host != "login.idp.example" {
+			t.Fatalf("the scan without a session has the view %+v, want the redirect as its cut", v)
+		}
+	})
+}
+
+// Fix round 1: no start URL answering through Tor is no proof that the site
+// refused Tor, since the site may drop Tor's connections or Tor may reach
+// nothing, so the failure says that no start URL answered. When the site
+// answered every start URL with a block, or one of them
+// (TestTorScanBlockedAtStartEndsBeforeAnyJob), the design's words stand.
+func TestTorScanWhoseStartURLsNoneAnsweredSaysSo(t *testing.T) {
+	cases := []struct {
+		name    string
+		results []egress.ProbeResult
+		msg     string
+	}{
+		{"none answered", []egress.ProbeResult{unreached(shopURL), unreached(accountURL)}, "No start URL answered through Tor"},
+		{"every one challenged", []egress.ProbeResult{challenged(shopURL), challenged(accountURL)}, msgBlockedAtStart},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(t)
+				f.runWorker()
+				f.torProber.answer(egress.ProbeStart, c.results...)
+				sc := f.startOn(scan.RouteTor, f.site("Shop", shopURL, accountURL).ID, job.Safe, false, nil)
+
+				got := f.get(sc.ID)
+				if got.Status != scan.Failed || got.Error != c.msg {
+					t.Fatalf("scan = %v %q, want failed with %q", got.Status, got.Error, c.msg)
+				}
+				wantBlocked(t, got, c.msg)
+				wantNoJob(t, f, sc.ID)
 			})
 		})
 	}

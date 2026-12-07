@@ -337,7 +337,7 @@ type probeCall struct {
 // fakeProber is one lane's probes of a scan's start URLs, in memory. Its
 // events are "probe <lane> <round> <scan id>". A round answers every URL 200,
 // not blocked, unless the test set its answers, its error, or that it holds
-// until its context ends.
+// until its context ends or the test releases it.
 type fakeProber struct {
 	name string
 	rec  *recorder
@@ -345,14 +345,15 @@ type fakeProber struct {
 	mu      sync.Mutex
 	answers map[egress.ProbeRound]map[string]egress.ProbeResult
 	errs    map[egress.ProbeRound]error
-	holds   map[egress.ProbeRound]bool
-	calls   []probeCall
+	// gates are the held rounds, each open until released.
+	gates map[egress.ProbeRound]chan struct{}
+	calls []probeCall
 }
 
 func newFakeProber(name string, rec *recorder) *fakeProber {
 	return &fakeProber{
 		name: name, rec: rec, answers: make(map[egress.ProbeRound]map[string]egress.ProbeResult),
-		errs: make(map[egress.ProbeRound]error), holds: make(map[egress.ProbeRound]bool),
+		errs: make(map[egress.ProbeRound]error), gates: make(map[egress.ProbeRound]chan struct{}),
 	}
 }
 
@@ -360,12 +361,18 @@ func (f *fakeProber) Probe(ctx context.Context, scanID int64, round egress.Probe
 	f.mu.Lock()
 	f.calls = append(f.calls, probeCall{ScanID: scanID, Round: round, URLs: slices.Clone(urls)})
 	f.rec.add("probe " + f.name + " " + string(round) + " " + strconv.FormatInt(scanID, 10))
-	answers, err, hold := f.answers[round], f.errs[round], f.holds[round]
+	gate := f.gates[round]
 	f.mu.Unlock()
-	if hold {
-		<-ctx.Done()
-		return nil, fmt.Errorf("wait for the %s probe of scan %d: %w", round, scanID, ctx.Err())
+	if gate != nil {
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("wait for the %s probe of scan %d: %w", round, scanID, ctx.Err())
+		case <-gate:
+		}
 	}
+	f.mu.Lock()
+	answers, err := f.answers[round], f.errs[round]
+	f.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -400,11 +407,21 @@ func (f *fakeProber) fail(round egress.ProbeRound, err error) {
 }
 
 // hold makes round wait until its context ends, as a probe egress never
-// answers does.
+// answers does, or until release.
 func (f *fakeProber) hold(round egress.ProbeRound) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.holds[round] = true
+	f.gates[round] = make(chan struct{})
+}
+
+// release lets a held round answer, the one waiting and every later one.
+func (f *fakeProber) release(round egress.ProbeRound) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if gate, ok := f.gates[round]; ok {
+		close(gate)
+		delete(f.gates, round)
+	}
 }
 
 // probed returns every call of Probe, oldest first.
@@ -430,6 +447,9 @@ type fakeTor struct {
 	// isolations are the nonces Exits was asked for, in order.
 	isolations []string
 	calls      int
+	// duringExits, when set, runs inside each call of Exits before it looks
+	// at its context, as a stop that lands during the read.
+	duringExits func()
 }
 
 func (f *fakeTor) Ready(ctx context.Context) (bool, error) {
@@ -461,6 +481,9 @@ func (f *fakeTor) Exits(ctx context.Context, isolation string) ([]torcontrol.Exi
 	defer f.mu.Unlock()
 	f.calls++
 	f.isolations = append(f.isolations, isolation)
+	if f.duringExits != nil {
+		f.duringExits()
+	}
 	if err := ctx.Err(); err != nil {
 		f.rec.add("tor cancelled exits")
 		return nil, err
@@ -2442,11 +2465,37 @@ func TestBeginStopsWhenTheWorkerStops(t *testing.T) {
 	wantStatus(t, f.get(sc.ID), scan.Running)
 }
 
-// A stop that lands on an exit sample's tick reads no exits under the
-// stopped context, so it logs no failure to read them. The end still reads
-// them once, under a context the stop does not end. The select between the
-// two is random, so each round tries it again.
+// A stop that lands on an exit sample's tick, or during the read it starts,
+// logs no failure to read the exits: the stop is why the read failed, and the
+// end reads them once more, under a context the stop does not end. The select
+// between the tick and the stop is random, so each round tries it again, and
+// the last case stops the worker inside the read itself.
 func TestStopOnAnExitSampleLogsNoExitFailure(t *testing.T) {
+	const msg = "cannot record the exits of the scan's circuits"
+	t.Run("the stop lands during the read", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			logs := captureLogs(t)
+			f := newFixture(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := safego.Go(func() error { return f.svc.Run(ctx) })
+			sc := f.startOn(scan.RouteTor, f.site("Shop", "https://shop.example/").ID, job.Safe, false, nil)
+			f.tor.mu.Lock()
+			f.tor.duringExits = cancel
+			f.tor.mu.Unlock()
+			f.advance(exitSample)
+			if err := <-done; err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			wantStatus(t, f.get(sc.ID), scan.Running)
+			if got := f.rec.matching("tor cancelled exits"); len(got) != 1 {
+				t.Fatalf("Tor got %v, want the one read the stop cut short", got)
+			}
+			if n := withMessage(logs.records(t), msg); n != 0 {
+				t.Fatalf("the stop logged %d failures to read the exits, want none", n)
+			}
+		})
+	})
 	for i := range 16 {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -2461,10 +2510,7 @@ func TestStopOnAnExitSampleLogsNoExitFailure(t *testing.T) {
 					t.Fatalf("Run: %v", err)
 				}
 				wantStatus(t, f.get(sc.ID), scan.Running)
-				if got := f.rec.matching("tor cancelled exits"); len(got) != 0 {
-					t.Fatalf("Tor got %v, want no read of the exits under the stopped context", got)
-				}
-				if n := withMessage(logs.records(t), "cannot record the exits of the scan's circuits"); n != 0 {
+				if n := withMessage(logs.records(t), msg); n != 0 {
 					t.Fatalf("the stop logged %d failures to read the exits, want none", n)
 				}
 			})
