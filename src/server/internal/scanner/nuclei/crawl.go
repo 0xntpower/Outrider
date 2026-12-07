@@ -3,6 +3,7 @@ package nuclei
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -140,28 +141,27 @@ func crawlStep(j job.Job) runner.Step {
 }
 
 // deadlineWaits names, for a job's error, what each of the patched katana's
-// added page deadlines bounds.
+// added deadlines that crawlCut counts bounds: a page's load, its state, a
+// step back in history to it, and a document's body.
 var deadlineWaits = map[string]string{
-	"page-load":    "the load of",
-	"page-state":   "the state of",
-	"history-back": "a step back in history to",
+	"page-load":     "the load of",
+	"page-state":    "the state of",
+	"history-back":  "a step back in history to",
+	"body:Document": "the body of",
 }
 
-// bodyDeadline is the patched katana's deadline on a paused response's body,
-// which crawlCut leaves out: the response is then continued, and its page
-// goes on. It fired in 1 of 3 contract runs for an XHR whose document a run
-// of history steps had already replaced, so the crawl missed nothing, and a
-// body that holds its page back holds the page's state too, whose deadline
-// counts.
-const bodyDeadline = "body"
-
 // crawlCut reports a crawl that gave up waiting on a page, as the image's
-// patched katana writes each of its added deadlines that fires to
-// deadlineFile in work: a page whose navigation never committed or that
-// never finished loading, or a step back in history that never came back.
-// The crawl went on without that page, so it may have missed the pages
-// beyond it, unlike a crawl duration that ran out, which leaves the crawl
-// whole. A crawl that wrote none, or only body deadlines, is whole.
+// patched katana writes each of its added deadlines that fires on its own
+// timer to deadlineFile in work: a page whose navigation never committed or
+// that never finished loading, a step back in history that never came back,
+// or a document whose body katana never read, nor the links it holds. The
+// crawl went on without that page, so it may have missed the pages beyond
+// it, unlike a crawl duration that ran out, which leaves the crawl whole and
+// makes katana report nothing. The body of anything but a document,
+// body:XHR or body:Script say, does not count: the response is then
+// continued and its page goes on, and one fired in 1 of 3 contract runs for
+// an XHR whose document a run of history steps had already replaced, which
+// missed nothing. A crawl that wrote none of the counted ones is whole.
 func crawlCut(work string) error {
 	b, err := os.ReadFile(filepath.Join(work, deadlineFile))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -174,19 +174,16 @@ func crawlCut(work string) error {
 	count := 0
 	for line := range strings.Lines(string(b)) {
 		what, url, _ := strings.Cut(strings.TrimPrefix(strings.TrimSpace(line), deadlineMark), " ")
-		if what == "" || what == bodyDeadline {
+		if _, counted := deadlineWaits[what]; !counted {
 			continue
 		}
 		if count == 0 {
-			first, target = what, url
+			first, target = deadlineWaits[what], url
 		}
 		count++
 	}
 	if count == 0 {
 		return nil
-	}
-	if wait, ok := deadlineWaits[first]; ok {
-		first = wait
 	}
 	// katana writes unknown for a page whose URL it could not read either.
 	if target == "unknown" {
@@ -397,57 +394,115 @@ func phased(phase string) func(line string) string {
 }
 
 // keysTargets returns the URLs the key check of j fetches: the crawled GETs
-// on a start URL's origin, one on each path, at most maxKeyURLs.
+// on a start URL's origin, one on each path, at most maxKeyURLs. The check
+// is there for the bundles a page loads, so scripts come first, then the
+// shallowest paths, then the URL's text, which on a large site keeps a
+// deep /wp-content/.../app.js ahead of a hundred /2023/... pages.
 func keysTargets(crawl string, j job.Job) ([]string, error) {
-	return firstCrawled(crawl, j, maxKeyURLs, func(u *url.URL) (string, bool) {
+	return pickCrawled(crawl, j, maxKeyURLs, func(u *url.URL) (string, bool) {
 		return origin(u) + u.EscapedPath(), true
+	}, compareText, func(a, b *url.URL) int {
+		return cmp.Or(
+			cmp.Compare(rankScript(a), rankScript(b)),
+			cmp.Compare(depth(a), depth(b)),
+			compareText(a, b),
+		)
 	})
 }
 
 // dastTargets returns the URLs the fuzzing of j fuzzes: the crawled GETs on
 // a start URL's origin that carry a query, one for each path and set of
-// parameter names, at most maxDASTURLs.
+// parameter names, at most maxDASTURLs: the shallowest paths first, then
+// those with more parameters, then the URL's text. Of the URLs of one path
+// and set of names it takes one whose values are not empty, which the
+// templates fuzz as the site meant them, as search?q=test over search?q=.
 func dastTargets(crawl string, j job.Job) ([]string, error) {
-	return firstCrawled(crawl, j, maxDASTURLs, func(u *url.URL) (string, bool) {
+	return pickCrawled(crawl, j, maxDASTURLs, func(u *url.URL) (string, bool) {
 		if u.RawQuery == "" {
 			return "", false
 		}
 		names := slices.Sorted(maps.Keys(u.Query()))
 		return origin(u) + u.EscapedPath() + "?" + strings.Join(names, "\x00"), true
+	}, func(a, b *url.URL) int {
+		return cmp.Or(cmp.Compare(emptyValues(a), emptyValues(b)), compareText(a, b))
+	}, func(a, b *url.URL) int {
+		return cmp.Or(
+			cmp.Compare(depth(a), depth(b)),
+			cmp.Compare(len(b.Query()), len(a.Query())),
+			compareText(a, b),
+		)
 	})
 }
 
-// firstCrawled returns the crawled GETs in crawl on the origin of one of j's
-// start URLs that key gives a key, in sorted order, the first of each key's,
-// no more than limit of them. Sorted, the same set of crawled URLs gives the
-// same ones, whatever order the crawl wrote them in, so two scans of an
-// unchanged site that crawls more than limit check the same ones. katana
-// writes each link it finds, whether its crawl may follow it or not, so a
-// job with a session leaves out every URL on a logout path
+// pickCrawled returns the crawled GETs in crawl on the origin of one of j's
+// start URLs that key gives a key: of each key's URLs the one prefer puts
+// first, then those in the order rank puts them, no more than limit of
+// them. Neither depends on the order the crawl wrote its URLs in, so two
+// scans of an unchanged site that crawls more than limit check the same
+// ones. katana writes each link it finds, whether its crawl may follow it
+// or not, so a job with a session leaves out every URL on a logout path
 // (job.LogoutPath), which would end the session.
-func firstCrawled(crawl string, j job.Job, limit int, key func(*url.URL) (string, bool)) ([]string, error) {
+func pickCrawled(crawl string, j job.Job, limit int, key func(*url.URL) (string, bool), prefer, rank func(a, b *url.URL) int) ([]string, error) {
 	crawled, err := crawledGETs(crawl, j.URLs)
 	if err != nil {
 		return nil, err
 	}
-	slices.SortStableFunc(crawled, func(a, b *url.URL) int { return strings.Compare(a.String(), b.String()) })
-	seen := make(map[string]bool, len(crawled))
-	targets := make([]string, 0, min(len(crawled), limit))
+	best := make(map[string]*url.URL, len(crawled))
 	for _, u := range crawled {
 		if len(j.Headers) > 0 && logsOut(u) {
 			continue
 		}
 		k, ok := key(u)
-		if !ok || seen[k] {
+		if !ok {
 			continue
 		}
-		seen[k] = true
-		targets = append(targets, u.String())
-		if len(targets) == limit {
-			break
+		if kept, seen := best[k]; !seen || prefer(u, kept) < 0 {
+			best[k] = u
 		}
 	}
+	picked := slices.SortedFunc(maps.Values(best), rank)
+	targets := make([]string, 0, min(len(picked), limit))
+	for _, u := range picked[:min(len(picked), limit)] {
+		targets = append(targets, u.String())
+	}
 	return targets, nil
+}
+
+// compareText orders two URLs by their text.
+func compareText(a, b *url.URL) int {
+	return strings.Compare(a.String(), b.String())
+}
+
+// rankScript is 0 for a URL whose path names a script, .js or .mjs, and 1
+// for any other.
+func rankScript(u *url.URL) int {
+	path := strings.ToLower(u.Path)
+	if strings.HasSuffix(path, ".js") || strings.HasSuffix(path, ".mjs") {
+		return 0
+	}
+	return 1
+}
+
+// depth is how many segments u's path has, 0 for the root.
+func depth(u *url.URL) int {
+	path := strings.Trim(u.Path, "/")
+	if path == "" {
+		return 0
+	}
+	return strings.Count(path, "/") + 1
+}
+
+// emptyValues is how many of u's query values are empty.
+func emptyValues(u *url.URL) int {
+	n := 0
+	for _, values := range u.Query() {
+		for _, v := range values {
+			if v == "" {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 // logsOut reports whether job.LogoutPath matches u's path and query, each
