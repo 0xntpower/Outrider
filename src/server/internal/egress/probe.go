@@ -48,12 +48,23 @@ type ProbeRequest struct {
 
 // ProbeResult is one start URL's verdict. A URL that did not answer through
 // Tor after a retry is Blocked, with Reason "no answer through Tor", and in
-// direct mode with Reason "no answer". Status is the answer's, 0 for none.
+// direct mode with Reason "no answer".
+//
+// A probe follows the site's redirects while the scope admits their targets,
+// and Status, Blocked and Reason judge the last answer. Location is the first
+// answer's redirect target, resolved against URL, empty when that answer is
+// no redirect. When the scope does not admit the target, the redirect is the
+// answer judged, and Location is where the URL leads off the scope.
+//
+// A URL egress did not fetch, since it is no valid http or https URL or the
+// scope does not admit it, has Blocked false, Status 0 and the refusal as
+// Reason.
 type ProbeResult struct {
-	URL     string `json:"url"`
-	Blocked bool   `json:"blocked"`
-	Status  int    `json:"status,omitempty"`
-	Reason  string `json:"reason,omitempty"`
+	URL      string `json:"url"`
+	Blocked  bool   `json:"blocked"`
+	Status   int    `json:"status,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+	Location string `json:"location,omitempty"`
 }
 
 // ProbeFileName is the probe request's name, in the scope file's directory.
@@ -65,16 +76,22 @@ const (
 	// maxProbeFileSize caps a read of a probe request or its results. A site
 	// has at most 20 start URLs.
 	maxProbeFileSize = 1 << 20
-	// probeAttemptTimeout bounds one attempt at one URL, from the dial, which
-	// may wait for Tor to build a circuit, to the last byte read.
+	// probeAttemptTimeout bounds one attempt at one URL, every redirect it
+	// follows included, from the first dial, which may wait for Tor to build a
+	// circuit, to the last byte read.
 	probeAttemptTimeout = 45 * time.Second
 	// maxProbeBody is as much of an answer's body as a probe reads.
 	maxProbeBody = 256 << 10
+	// maxProbeRedirects is how many redirects one attempt follows at most.
+	maxProbeRedirects = 5
 	// probeParallel is how many URLs are probed at once.
 	probeParallel = 4
-	// probeUserAgent is a desktop Firefox ESR's, as Tor Browser sends, so the
-	// site answers the probe as it answers a visitor.
-	probeUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
+	// probeUserAgent is the user agent of Tor Browser 16 on Windows, based on
+	// Firefox ESR 153, so the site answers the probe as it answers a Tor
+	// visitor.
+	probeUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0"
+	// reasonNotProbeable is the Reason of a URL egress cannot fetch at all.
+	reasonNotProbeable = "not a valid http or https URL"
 )
 
 // probePasswords are the SOCKS passwords of a probe's attempt and its retry,
@@ -99,8 +116,13 @@ func ProbeResultName(scanID int64, round ProbeRound) string {
 // scope's Isolation as the user name and "probe", or "probe-retry" for the one
 // retry, as the password, and in direct mode to the host's vetted addresses.
 // A probe is a plain GET with a browser's User-Agent and Accept: text/html,
-// which follows no redirect and reads at most 256 KiB of the body, four URLs
-// at a time. A URL the scope does not admit is left out of the results.
+// which follows up to five redirects the scope admits with the same
+// credentials and reads at most 256 KiB of a body, four URLs at a time. A URL
+// the scope does not admit is never fetched, and its result says why.
+//
+// Before each request a probe reads the scope, and once the scope names
+// another scan or none the round stops and writes nothing, so a scan that
+// ended cannot hold the probes the next one needs.
 //
 // A poll that fails is logged and tried again at the next. RunProbes returns
 // nil once ctx ends, and an error matching safego.ErrPanic when a probe
@@ -128,14 +150,19 @@ func (p *Proxy) answerProbe(ctx context.Context) error {
 		return nil
 	}
 	p.Logger.InfoContext(ctx, "probing start URLs", "scan_id", req.ScanID, "round", req.Round, "urls", len(req.URLs))
-	results, err := p.probeURLs(ctx, s, req.URLs)
+	results, complete, err := p.probeURLs(ctx, s, req.URLs)
 	if err != nil {
 		return fmt.Errorf("probe the %s URLs of scan %d: %w", req.Round, req.ScanID, err)
 	}
-	// Shutdown may have cut the probes short, and their verdicts then say
-	// nothing of the site, so the request stays unanswered for the next start.
-	if ctx.Err() == nil {
+	switch {
+	case complete:
 		p.saveProbeResults(ctx, req, results)
+	case ctx.Err() == nil:
+		p.Logger.InfoContext(ctx, "the scope no longer names the scan, so its probes stopped", "scan_id", req.ScanID,
+			"round", req.Round)
+	default:
+		// Shutdown cut the round short, and the request stays unanswered for
+		// the next start.
 	}
 	return nil
 }
@@ -187,21 +214,33 @@ func (p *Proxy) dueProbe(ctx context.Context) (ProbeRequest, Scope, bool) {
 }
 
 // probeURLs probes each of urls the scope admits, probeParallel at a time,
-// and returns their verdicts in the order of urls. Its error is a probe's
-// panic.
-func (p *Proxy) probeURLs(ctx context.Context, s Scope, urls []string) ([]ProbeResult, error) {
-	admitted := p.admittedURLs(ctx, s, urls)
-	results := make([]ProbeResult, len(admitted))
-	next := make(chan int, len(admitted))
-	for i := range admitted {
+// and returns a result for every one of urls, in their order. complete is
+// false when the round stopped short, because ctx ended or the scope stopped
+// naming s's scan. Its error is a probe's panic.
+func (p *Proxy) probeURLs(ctx context.Context, s Scope, urls []string) ([]ProbeResult, bool, error) {
+	ctx, stopRound := context.WithCancel(ctx)
+	defer stopRound()
+	results := make([]ProbeResult, len(urls))
+	next := make(chan int, len(urls))
+	for i, raw := range urls {
+		if reason := p.probeRefusal(s, raw); reason != "" {
+			p.Logger.WarnContext(ctx, "not probing a start URL", "scan_id", s.ScanID, "url", raw, "reason", reason)
+			results[i] = ProbeResult{URL: raw, Reason: reason}
+			continue
+		}
 		next <- i
 	}
 	close(next)
 	workers := make([]<-chan error, 0, probeParallel)
-	for range min(probeParallel, len(admitted)) {
+	for range min(probeParallel, len(next)) {
 		workers = append(workers, safego.Go(func() error {
 			for i := range next {
-				results[i] = p.probe(ctx, s, admitted[i])
+				result, current := p.probe(ctx, s, urls[i])
+				if !current {
+					stopRound()
+					return nil
+				}
+				results[i] = result
 			}
 			return nil
 		}))
@@ -210,27 +249,20 @@ func (p *Proxy) probeURLs(ctx context.Context, s Scope, urls []string) ([]ProbeR
 	for _, w := range workers {
 		errs = append(errs, <-w)
 	}
-	return results, errors.Join(errs...)
+	return results, ctx.Err() == nil, errors.Join(errs...)
 }
 
-// admittedURLs returns the urls the scope admits in the proxy's mode, and logs
-// each one it leaves out.
-func (p *Proxy) admittedURLs(ctx context.Context, s Scope, urls []string) []string {
-	admitted := make([]string, 0, len(urls))
-	for _, raw := range urls {
-		d, err := probeDestination(raw)
-		if err != nil {
-			p.Logger.WarnContext(ctx, "not probing a start URL egress cannot fetch", "scan_id", s.ScanID, "url", raw, "error", err)
-			continue
-		}
-		if ok, reason := p.admits(s, d); !ok {
-			p.Logger.WarnContext(ctx, "not probing a start URL the scope does not admit", "scan_id", s.ScanID, "url", raw,
-				"reason", reason)
-			continue
-		}
-		admitted = append(admitted, raw)
+// probeRefusal is why a probe may not fetch raw under s, or "" when it may:
+// raw must be an http or https URL that the scope admits in the proxy's mode.
+func (p *Proxy) probeRefusal(s Scope, raw string) string {
+	d, err := probeDestination(raw)
+	if err != nil {
+		return reasonNotProbeable
 	}
-	return admitted
+	if ok, reason := p.admits(s, d); !ok {
+		return reason
+	}
+	return ""
 }
 
 // probeDestination is where a probe of raw connects. Only http and https URLs
@@ -256,56 +288,132 @@ func probeDestination(raw string) (destination, error) {
 }
 
 // probe fetches rawURL, a URL the scope admits, once more when the first
-// attempt gets no answer, and judges the answer.
-func (p *Proxy) probe(ctx context.Context, s Scope, rawURL string) ProbeResult {
+// attempt gets no answer, and judges the answer. It reports false, with no
+// result, once the round is over: the scope no longer names s's scan, or ctx
+// ended.
+func (p *Proxy) probe(ctx context.Context, s Scope, rawURL string) (ProbeResult, bool) {
 	for _, password := range probePasswords {
-		status, header, body, err := p.fetchProbe(ctx, s, password, rawURL)
+		result, err := p.fetchProbe(ctx, s, password, rawURL)
+		if errors.Is(err, errScopeMovedOn) || ctx.Err() != nil {
+			return ProbeResult{}, false
+		}
 		if err != nil {
 			p.Logger.WarnContext(ctx, "a probe got no answer", "scan_id", s.ScanID, "url", rawURL, "error", err)
 			continue
 		}
-		blocked, why := ClassifyBlock(status, header, body)
-		p.Logger.InfoContext(ctx, "probe answered", "scan_id", s.ScanID, "url", rawURL, "status", status,
-			"blocked", blocked, "reason", why)
-		return ProbeResult{URL: rawURL, Blocked: blocked, Status: status, Reason: why}
+		p.Logger.InfoContext(ctx, "probe answered", "scan_id", s.ScanID, "url", rawURL, "status", result.Status,
+			"blocked", result.Blocked, "reason", result.Reason, "location", result.Location)
+		return result, true
 	}
 	reason := "no answer"
 	if p.torMode() {
 		reason = "no answer through Tor"
 	}
-	return ProbeResult{URL: rawURL, Blocked: true, Reason: reason}
+	return ProbeResult{URL: rawURL, Blocked: true, Reason: reason}, true
 }
 
-// fetchProbe makes one attempt at rawURL under s, dialing as password's
-// attempt does, and returns the answer's status, header and the first
-// maxProbeBody bytes of its body.
-func (p *Proxy) fetchProbe(ctx context.Context, s Scope, password, rawURL string) (int, http.Header, []byte, error) {
+// probeAnswer is one answer a probe got.
+type probeAnswer struct {
+	status int
+	header http.Header
+	// body is the first maxProbeBody bytes of the answer's body.
+	body []byte
+	// location is a 3xx's Location, resolved against the request's URL, and
+	// nil for any other answer.
+	location *url.URL
+}
+
+// fetchProbe makes one attempt at rawURL under s, every request of it through
+// the dial of password's attempt. It follows a redirect while the scope admits
+// its target, up to maxProbeRedirects, and judges the last answer. Before each
+// request it reads the scope, and once the scope no longer names s's scan it
+// gives up with errScopeMovedOn.
+func (p *Proxy) fetchProbe(ctx context.Context, s Scope, password, rawURL string) (ProbeResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, probeAttemptTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, http.NoBody)
-	if err != nil {
-		return 0, nil, nil, fmt.Errorf("probe request for %s: %w", rawURL, err)
-	}
-	req.Header.Set("User-Agent", probeUserAgent)
-	req.Header.Set("Accept", "text/html")
 	transport := &http.Transport{
 		DialContext: p.probeDial(s, password),
 		// The probe asks whether the site answers, not how well it does TLS.
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS10}, //nolint:gosec,forbidigo // the verdict feeds no finding, and the certificate and protocol check is testssl.sh's
-		// A connection of its own, so the retry dials again.
+		// Every request dials again, with the attempt's credentials.
 		DisableKeepAlives: true,
 	}
-	// A Transport never follows a redirect, only a Client does.
+	result := ProbeResult{URL: rawURL}
+	target := rawURL
+	for hop := 0; ; hop++ {
+		if !p.scopeNames(ctx, s.ScanID) {
+			return ProbeResult{}, errScopeMovedOn
+		}
+		answer, err := fetchOnce(ctx, transport, target)
+		if err != nil {
+			return ProbeResult{}, err
+		}
+		if hop == 0 && answer.location != nil {
+			result.Location = answer.location.String()
+		}
+		if !p.followsRedirect(ctx, s, answer, hop) {
+			result.Status = answer.status
+			result.Blocked, result.Reason = ClassifyBlock(answer.status, answer.header, answer.body)
+			return result, nil
+		}
+		target = answer.location.String()
+	}
+}
+
+// followsRedirect reports whether a probe follows answer, the answer to its
+// hop-th redirect, 0 for the URL itself: a redirect whose target the scope
+// admits, while fewer than maxProbeRedirects have been followed.
+func (p *Proxy) followsRedirect(ctx context.Context, s Scope, answer probeAnswer, hop int) bool {
+	if answer.location == nil || hop == maxProbeRedirects {
+		return false
+	}
+	if reason := p.probeRefusal(s, answer.location.String()); reason != "" {
+		p.Logger.InfoContext(ctx, "a probe stops at a redirect the scope does not admit", "scan_id", s.ScanID,
+			"location", answer.location.String(), "reason", reason)
+		return false
+	}
+	return true
+}
+
+// fetchOnce GETs target through transport, as a probe does.
+func fetchOnce(ctx context.Context, transport http.RoundTripper, target string) (probeAnswer, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, http.NoBody)
+	if err != nil {
+		return probeAnswer{}, fmt.Errorf("probe request for %s: %w", target, err)
+	}
+	req.Header.Set("User-Agent", probeUserAgent)
+	req.Header.Set("Accept", "text/html")
+	// A Transport never follows a redirect, only a Client does, so each one
+	// the probe follows is checked against the scope first.
 	resp, err := transport.RoundTrip(req)
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("probe %s: %w", rawURL, err)
+		return probeAnswer{}, fmt.Errorf("probe %s: %w", target, err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxProbeBody))
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("read the answer of %s: %w", rawURL, err)
+		return probeAnswer{}, fmt.Errorf("read the answer of %s: %w", target, err)
 	}
-	return resp.StatusCode, resp.Header, body, nil
+	answer := probeAnswer{status: resp.StatusCode, header: resp.Header, body: body}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		// A 3xx without a Location, or with one that does not parse, leads
+		// nowhere, and is judged itself.
+		if location, err := resp.Location(); err == nil {
+			answer.location = location
+		}
+	}
+	return answer, nil
+}
+
+// scopeNames reports whether the scope file names scanID. A scope egress
+// cannot read names no scan, so a probe stops rather than go on without one.
+func (p *Proxy) scopeNames(ctx context.Context, scanID int64) bool {
+	s, found, err := ReadScope(p.ScopePath)
+	if err != nil {
+		p.Logger.WarnContext(ctx, "cannot read the scope during a probe, so it stops", "scan_id", scanID, "error", err)
+		return false
+	}
+	return found && s.ScanID == scanID
 }
 
 // probeDial is the dial of password's attempt under s. In Tor mode it goes

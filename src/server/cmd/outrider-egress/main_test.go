@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -375,4 +376,60 @@ func TestDirectModeServesProbes(t *testing.T) {
 	serveProbes(t, config{mode: modeDirect, testAllow: netip.MustParsePrefix("127.0.0.0/8")},
 		egress.Scope{ScanID: 7, Hosts: []string{"127.0.0.1"}, Ports: []int{int(port.Port())}},
 		"https://"+port.String()+"/", "no answer")
+}
+
+// panicOn is a log handler that panics on the record whose message is msg,
+// which is how a test makes a probe panic, and hands every other record to
+// next.
+type panicOn struct {
+	msg  string
+	next slog.Handler
+}
+
+func (panicOn) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h panicOn) Handle(ctx context.Context, r slog.Record) error {
+	if r.Message == h.msg {
+		panic("logging " + h.msg)
+	}
+	return h.next.Handle(ctx, r)
+}
+
+func (h panicOn) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return panicOn{msg: h.msg, next: h.next.WithAttrs(attrs)}
+}
+
+func (h panicOn) WithGroup(name string) slog.Handler {
+	return panicOn{msg: h.msg, next: h.next.WithGroup(name)}
+}
+
+// Probes that panic stop the server with them, and egress exits 1 for its
+// restart to bring them back.
+func TestServeExitsOneWhenTheProbesPanic(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config{mode: modeTor, torSOCKS: closedPort(t), scopeFile: filepath.Join(dir, "scope.json"), logDir: dir}
+	scope := egress.Scope{ScanID: 7, Hosts: []string{"site.example"}, Ports: []int{443}, Isolation: "6f1d0c3a9be24e57"}
+	if err := egress.WriteScope(cfg.scopeFile, scope); err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(egress.ProbeRequest{ScanID: 7, Round: egress.ProbeStart, URLs: []string{"https://site.example/"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, egress.ProbeFileName), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	proxy := newProxy(cfg, slog.New(panicOn{msg: "a probe got no answer", next: slog.DiscardHandler}))
+	ln := listen(t)
+	exit := make(chan int, 1)
+	go func() { exit <- serve(t.Context(), slog.New(slog.DiscardHandler), proxy, ln) }()
+
+	select {
+	case code := <-exit:
+		if code != 1 {
+			t.Fatalf("serve exit = %d after its probes panicked, want 1", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve went on after its probes panicked")
+	}
 }
