@@ -266,6 +266,25 @@ def test_job_volume_of_another_scanner_is_a_problem() -> None:
     assert naming(found, "job-nuclei", "outrider-zap")
 
 
+@pytest.mark.parametrize("mounted", [True, False], ids=["mounted-by-a-scanner", "declared-only"])
+def test_volume_outside_the_layout_is_a_problem(*, mounted: bool) -> None:
+    replace = {"outrider-zap": scanner("zap", volume("shared", "/shared"))} if mounted else {}
+    config = conforming(replace)
+    volumes = config["volumes"]
+    assert isinstance(volumes, dict)
+    volumes["shared"] = {"name": "outrider_shared"}
+    assert naming(composecheck.problems(config), "volume shared")
+
+
+def test_volumes_from_is_a_problem() -> None:
+    # compose keeps volumes_from as its own key, apart from the mounts.
+    zap = scanner("zap")
+    zap["volumes_from"] = ["service:outrider-egress-tor:ro"]
+    assert naming(
+        composecheck.problems(conforming({"outrider-zap": zap})), "outrider-zap", "volumes_from"
+    )
+
+
 @pytest.mark.parametrize(
     "name",
     [
@@ -315,7 +334,7 @@ def test_tor_variable_on_the_direct_egress_is_a_problem(name: str) -> None:
 
 def test_missing_tor_service_is_a_problem() -> None:
     config = conforming(drop=["outrider-tor"])
-    assert naming(composecheck.problems(config), "outrider-tor")
+    assert naming(composecheck.problems(config), "outrider-tor", "missing")
 
 
 def test_network_mode_in_place_of_networks_is_a_problem() -> None:

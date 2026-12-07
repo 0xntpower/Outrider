@@ -150,7 +150,7 @@ function ScanBody(props: { scan: ScanView }) {
         title={`${levelNames[props.scan.level]} scan`}
         status={
           <>
-            <ScanStatusBadge status={props.scan.status} />
+            <ScanStatusBadge status={props.scan.status} blocked={props.scan.blocked_warning} />
             <Show when={props.scan.blocked_warning}>
               <ScanBlockedBadge />
             </Show>

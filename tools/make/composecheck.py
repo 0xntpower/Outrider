@@ -16,8 +16,10 @@ only way out to Tor:
   outrider-egress-tor runs in Tor mode, and outrider-egress sets neither Tor
   variable.
 - Each named volume is mounted by the services listed for it, each read-only
-  or read-write as listed, and by no other: the mounts are the access control
-  between the server and the containers it shares no network with.
+  or read-write as listed, and by no other, and the file declares or mounts
+  no volume the layout does not list. No service takes another container's
+  volumes through volumes_from. The mounts are the access control between
+  the server and the containers it shares no network with.
 - No service but outrider sets a time zone, locale or proxy variable or mounts
   the host's time zone, so the scanners' browsers look the same on both
   routes and no tool goes around egress.
@@ -94,6 +96,9 @@ class _Service:
     # when it has none.
     networks: dict[str, str]
     mounts: tuple[_Mount, ...]
+    # Whether the service sets volumes_from, which compose keeps as its own
+    # key rather than as mounts.
+    volumes_from: bool
     # A variable passed through without a value is empty.
     environment: dict[str, str]
 
@@ -193,7 +198,13 @@ def _mode_problems(services: Mapping[str, _Service]) -> list[str]:
 
 def _volume_problems(services: Iterable[_Service], declared: set[str]) -> list[str]:
     mounted: dict[str, set[tuple[str, bool]]] = {}
+    found: list[str] = []
     for service in services:
+        if service.volumes_from:
+            found.append(
+                f"service {service.name} sets volumes_from, which mounts another "
+                "container's volumes past the layout"
+            )
         for mount in service.mounts:
             if mount.kind == "volume" and mount.source:
                 mounted.setdefault(mount.source, set()).add((service.name, mount.read_only))
@@ -201,7 +212,12 @@ def _volume_problems(services: Iterable[_Service], declared: set[str]) -> list[s
     for name in sorted(declared | set(mounted)):
         if name.startswith(_JOB_PREFIX):
             want[name] = {SERVER: _RW, f"outrider-{name.removeprefix(_JOB_PREFIX)}": _RW}
-    found = [
+        elif name not in want:
+            found.append(
+                f"volume {name}, mounted by {_mounters(mounted.get(name, set()))}, "
+                "is not one the layout lists"
+            )
+    found += [
         f"volume {name} is mounted by {_mounters(mounted.get(name, set()))}, "
         f"not {_mounters(set(mounters.items()))}"
         for name, mounters in want.items()
@@ -270,7 +286,14 @@ def _service(name: str, doc: object) -> _Service:
         key: value if isinstance(value, str) else ""
         for key, value in _field(fields, "environment", what).items()
     }
-    return _Service(name=name, networks=networks, mounts=mounts, environment=environment)
+    volumes_from = bool(_array(fields.get("volumes_from"), f"the volumes_from of {what}"))
+    return _Service(
+        name=name,
+        networks=networks,
+        mounts=mounts,
+        volumes_from=volumes_from,
+        environment=environment,
+    )
 
 
 def _mount(doc: object, owner: str) -> _Mount:

@@ -419,6 +419,27 @@ def test_scan_problems_name_a_blocked_warning() -> None:
 FAKE_EXIT = {"fingerprint": "A" * 40, "nickname": "fakeexit", "address": "192.0.2.1"}
 
 
+def test_direct_scan_problems_name_a_route_or_exits_of_tor() -> None:
+    # A direct scan that went through Tor would pass every other check of
+    # the direct branch, its route and exits alone tell.
+    counts: dict[str, int] = dict.fromkeys(SCANNERS, 1)
+    runs = [{"scanner": name, "state": "completed"} for name in SCANNERS]
+    doc = {**RUNNING, "status": "completed", "runs": runs}
+    assert smoke.direct_scan_problems(smoke.parse_scan(json.dumps(doc)), counts, SCANNERS, []) == []
+    tor = smoke.parse_scan(json.dumps({**doc, "route": "tor"}))
+    assert smoke.direct_scan_problems(tor, counts, SCANNERS, []) == [
+        "the scan ran on route tor, not direct"
+    ]
+    exits = smoke.parse_scan(json.dumps({**doc, "exits": [FAKE_EXIT]}))
+    assert smoke.direct_scan_problems(exits, counts, SCANNERS, []) == [
+        "the direct scan lists Tor exits: fakeexit"
+    ]
+    # What scan_problems finds counts too.
+    assert smoke.direct_scan_problems(smoke.parse_scan(json.dumps(doc)), {}, SCANNERS, []) == [
+        f"no finding from {name}" for name in SCANNERS
+    ]
+
+
 def test_parse_scan_reads_the_route_and_exits() -> None:
     doc = {**RUNNING, "route": "tor", "blocked_warning": True, "exits": [FAKE_EXIT]}
     scan = smoke.parse_scan(json.dumps(doc))
@@ -477,6 +498,9 @@ NONCE = "0f" * 16
 PROBE_PASSWORD = "probe"  # noqa: S105
 FAKE_ADDRESS = "10.236.14.2"
 SCANNER_ADDRESS = "10.236.11.5"
+# One address on the scan network for each of SCANNERS, each its own
+# circuit's password.
+SCANNER_ADDRESSES = (SCANNER_ADDRESS, "10.236.11.6", "10.236.11.7")
 # The Tor egress on tor-link, the fake's one client, and on no scan network.
 TOR_EGRESS_ADDRESS = "10.236.13.3"
 COUNTS: dict[str, int] = dict.fromkeys(SCANNERS, 1)
@@ -495,12 +519,20 @@ def socks_request(
     )
 
 
-# What a clean Tor scan leaves: the probe's request and a scanner's, both by
+def scanner_requests(*, user: str = NONCE) -> tuple[faketor.SocksRequest, ...]:
+    """A CONNECT from each scanner with user, each with its own address as
+    its password."""
+    return tuple(socks_request(user=user, password=address) for address in SCANNER_ADDRESSES)
+
+
+# What a clean Tor scan leaves: the probe's request and each scanner's, all by
 # name and with the scan's nonce, every request to the test target from the
-# fake, no decision of the direct egress, and no session or submission.
+# fake, each in an access line, no decision of the direct egress, and no
+# session or submission.
 CLEAN = smoke.TorEvidence(
-    socks=(socks_request(password=PROBE_PASSWORD), socks_request()),
+    socks=(socks_request(password=PROBE_PASSWORD), *scanner_requests()),
     target_clients=(FAKE_ADDRESS, FAKE_ADDRESS),
+    target_served=2,
     direct_decisions=0,
     fake_address=FAKE_ADDRESS,
     scanner_network=SUBNETS.scan,
@@ -544,13 +576,13 @@ def with_socks(*requests: faketor.SocksRequest) -> smoke.TorEvidence:
         ),
         pytest.param(
             {},
-            with_socks(socks_request(user="", password=PROBE_PASSWORD), socks_request(user="")),
+            with_socks(socks_request(user="", password=PROBE_PASSWORD), *scanner_requests(user="")),
             "a SOCKS request to the fake Tor carried no user",
             id="no-user",
         ),
         pytest.param(
             {},
-            with_socks(socks_request()),
+            with_socks(*scanner_requests()),
             "the fake Tor never saw the probe's password, probe",
             id="no-probe-password",
         ),
@@ -559,8 +591,18 @@ def with_socks(*requests: faketor.SocksRequest) -> smoke.TorEvidence:
             with_socks(
                 socks_request(password=PROBE_PASSWORD), socks_request(password=TOR_EGRESS_ADDRESS)
             ),
-            "the fake Tor saw no scanner's address on 10.236.11.0/24 as a password",
+            "the fake Tor saw 0 addresses on 10.236.11.0/24 as passwords, "
+            "fewer than the 3 scanners",
             id="no-scanner-address",
+        ),
+        pytest.param(
+            {},
+            # Two scanners' requests with one address, as when every scanner
+            # shares one circuit.
+            with_socks(socks_request(password=PROBE_PASSWORD), socks_request(), socks_request()),
+            "the fake Tor saw 1 addresses on 10.236.11.0/24 as passwords, "
+            "fewer than the 3 scanners",
+            id="one-scanner-address",
         ),
         pytest.param(
             {},
@@ -580,6 +622,15 @@ def with_socks(*requests: faketor.SocksRequest) -> smoke.TorEvidence:
             dataclasses.replace(CLEAN, target_clients=()),
             "the test target logged no request during the Tor scan",
             id="no-target-line",
+        ),
+        pytest.param(
+            {},
+            # Error lines alone name the fake, and no access line says who
+            # sent the request the request log holds.
+            dataclasses.replace(CLEAN, target_served=0),
+            "the test target's log holds fewer access lines than its request log holds "
+            "requests: 0 against 1",
+            id="error-lines-alone",
         ),
         pytest.param(
             {},
@@ -657,6 +708,21 @@ def test_target_clients_reads_the_access_log_and_the_error_log_clients() -> None
         " client: 10.236.12.4, server: 0.0.0.0:443\n"
     )
     assert smoke.target_clients(text) == ["10.236.14.2", "10.236.12.3", "10.236.12.4"]
+
+
+def test_count_served_counts_access_lines_alone() -> None:
+    # A line whose first token is no IP address is no access line, whatever
+    # follows it, as the second part of an error line a newline split can
+    # look like one.
+    text = (
+        '10.236.14.2 - - [07/Dec/2026:10:00:00 +0000] "GET / HTTP/1.1" 200 512 "-" "Mozilla/5.0"\n'
+        '2026/12/07 10:00:01 [error] 30#30: *9 open() "/srv/site/a\n'
+        'b - - [07/Dec/2026:10:00:01 +0000] " failed (2: No such file or directory),'
+        " client: 10.236.14.2, server: testtarget\n"
+    )
+    assert smoke.count_served(text) == 1
+    assert smoke.target_clients(text) == ["10.236.14.2", "10.236.14.2"]
+    assert smoke.count_served("") == 0
 
 
 def test_target_clients_reads_an_error_line_a_newline_split() -> None:

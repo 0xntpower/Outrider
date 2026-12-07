@@ -258,7 +258,7 @@ func (r *running) shareParts() []string {
 		if a.Total < minShareAnswers && (a.Blocked < a.Total || !r.walled) {
 			continue
 		}
-		parts = append(parts, t.run.Scanner+" met a challenge or a block in "+strconv.Itoa(a.Blocked*100/a.Total)+
+		parts = append(parts, t.run.Scanner+" met a challenge or a wall status in "+strconv.Itoa(a.Blocked*100/a.Total)+
 			"% of its "+strconv.Itoa(a.Total)+" answers.")
 	}
 	return parts

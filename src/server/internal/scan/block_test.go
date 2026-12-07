@@ -359,13 +359,13 @@ func TestBlockShareWarnsOnBothRoutes(t *testing.T) {
 		reason  string
 	}{
 		{"1000 answers, 700 blocked", map[string]job.Answers{zap.Name: {Total: 1000, Blocked: 700}},
-			"zap met a challenge or a block in 70% of its 1000 answers."},
+			"zap met a challenge or a wall status in 70% of its 1000 answers."},
 		{"50 answers, half blocked", map[string]job.Answers{zap.Name: {Total: 50, Blocked: 25}},
-			"zap met a challenge or a block in 50% of its 50 answers."},
+			"zap met a challenge or a wall status in 50% of its 50 answers."},
 		{"two scanners blocked, in the runs' order", map[string]job.Answers{
 			zap.Name: {Total: 1000, Blocked: 999}, nuclei.Name: {Total: 200, Blocked: 150},
-		}, "nuclei met a challenge or a block in 75% of its 200 answers. " +
-			"zap met a challenge or a block in 99% of its 1000 answers."},
+		}, "nuclei met a challenge or a wall status in 75% of its 200 answers. " +
+			"zap met a challenge or a wall status in 99% of its 1000 answers."},
 		{"49 answers, all blocked", map[string]job.Answers{zap.Name: {Total: 49, Blocked: 49}}, ""},
 		{"1000 answers, 400 blocked", map[string]job.Answers{zap.Name: {Total: 1000, Blocked: 400}}, ""},
 		{"no answers", map[string]job.Answers{zap.Name: {}}, ""},
@@ -416,11 +416,11 @@ func TestFullBlockShareOfFewAnswersWarnsBehindAWalledStartURL(t *testing.T) {
 		reason     string
 	}{
 		{"direct, a bare 403 at the start", scan.RouteDirect, bare(http.StatusForbidden), bare(0), job.Answers{Total: 5, Blocked: 5},
-			"zap met a challenge or a block in 100% of its 5 answers."},
+			"zap met a challenge or a wall status in 100% of its 5 answers."},
 		{"Tor, a bare 429 at the start", scan.RouteTor, bare(http.StatusTooManyRequests), bare(http.StatusOK),
-			job.Answers{Total: 5, Blocked: 5}, "zap met a challenge or a block in 100% of its 5 answers."},
+			job.Answers{Total: 5, Blocked: 5}, "zap met a challenge or a wall status in 100% of its 5 answers."},
 		{"Tor, a bare 503 at the end", scan.RouteTor, bare(http.StatusOK), bare(http.StatusServiceUnavailable),
-			job.Answers{Total: 3, Blocked: 3}, "zap met a challenge or a block in 100% of its 3 answers."},
+			job.Answers{Total: 3, Blocked: 3}, "zap met a challenge or a wall status in 100% of its 3 answers."},
 		{"a 403 at the start and one answer not blocked", scan.RouteTor, bare(http.StatusForbidden), bare(http.StatusOK),
 			job.Answers{Total: 5, Blocked: 4}, ""},
 		{"a 403 at the start and no answers", scan.RouteTor, bare(http.StatusForbidden), bare(http.StatusOK),

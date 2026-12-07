@@ -354,9 +354,11 @@ const minBlockRun = 50
 // answer of a wall (walls) is no finding, though Observe counts it as
 // blocked. A missing file is a run that found nothing. It reads the results
 // as readResults does, and returns the findings of every line it read, with
-// an error for each line it could not read or take.
+// an error for each line it could not read or take, an unfinished last line
+// of a run stopped as it wrote one among them, since a path the run found
+// may be lost with it.
 func (Adapter) Findings(_ context.Context, _ job.Job, work string) ([]finding.Finding, error) {
-	out, err := readResults(work)
+	out, err := readResults(work, false)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -409,9 +411,12 @@ func (Adapter) Findings(_ context.Context, _ job.Job, work string) ([]finding.Fi
 // directory ends shows little here.
 //
 // A missing results file, or a line it cannot read, is an error, never a run
-// that got no answers.
+// that got no answers. The one exception is a last line no line break ends,
+// which a run stopped in the middle of writing it leaves: Observe leaves it
+// out, as it does the line its limit cuts, and counts the lines before it,
+// since one answer less moves no share while an error drops every count.
 func (Adapter) Observe(_ context.Context, _ job.Job, work string) (job.Observations, error) {
-	out, err := readResults(work)
+	out, err := readResults(work, true)
 	if err != nil {
 		return job.Observations{}, err
 	}
@@ -438,10 +443,13 @@ func (Adapter) Observe(_ context.Context, _ job.Job, work string) (job.Observati
 // answer of the site's, and its statistics. Of a file larger than
 // maxResultsSize it reads the lines in the first maxResultsSize bytes, and
 // leaves out the line the limit cuts, since the step says the run ended short
-// (shortResults). Its error joins one for each line that is not JSON or holds
-// statistics it cannot read, and one for a line over maxResultLine, which ends
-// the read. A missing file is an error that wraps fs.ErrNotExist.
-func readResults(work string) (output, error) {
+// (shortResults). With dropUnfinished it leaves out a last line no line break
+// ends in any file, which feroxbuster, ending each line with one, leaves only
+// when it was stopped as it wrote that line. Its error joins one for each
+// line that is not JSON or holds statistics it cannot read, and one for a
+// line over maxResultLine, which ends the read. A missing file is an error
+// that wraps fs.ErrNotExist.
+func readResults(work string, dropUnfinished bool) (output, error) {
 	f, err := os.Open(filepath.Join(work, resultsFile))
 	if err != nil {
 		return output{}, fmt.Errorf("open the results: %w", err)
@@ -457,7 +465,7 @@ func readResults(work string) (output, error) {
 	)
 	lines := bufio.NewScanner(io.LimitReader(f, maxResultsSize))
 	lines.Buffer(nil, maxResultLine)
-	if stat.Size() > maxResultsSize {
+	if dropUnfinished || stat.Size() > maxResultsSize {
 		lines.Split(dropCutLine)
 	}
 	for n := 1; lines.Scan(); n++ {
@@ -487,7 +495,8 @@ func readResults(work string) (output, error) {
 
 // dropCutLine splits lines as bufio.ScanLines does, but drops the last line
 // when no line break ends it: the end of what readResults reads of a file
-// larger than maxResultsSize, where the limit cuts that line.
+// larger than maxResultsSize, where the limit cuts that line, or the line a
+// run stopped in the middle of writing.
 func dropCutLine(data []byte, atEOF bool) (int, []byte, error) {
 	if atEOF && len(data) > 0 && bytes.IndexByte(data, '\n') < 0 {
 		return len(data), nil, nil

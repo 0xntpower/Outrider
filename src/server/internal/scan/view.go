@@ -71,13 +71,16 @@ type MarkedFinding struct {
 // in finding.Store.ForScan's order. Fixed holds the baseline's findings that
 // the scan no longer has, from scanners that completed in both scans, in the
 // same order. BaselineScanID names the baseline, and is left out of the JSON
-// when HasBaseline is false.
+// when HasBaseline is false. BlockedWarning is the scan's, so a client that
+// reads this view alone never takes a blocked scan's empty findings for a
+// clean site, or what it did not find again for fixes.
 type FindingsView struct {
 	HasBaseline    bool             `json:"has_baseline"`
 	BaselineScanID int64            `json:"baseline_scan_id,omitzero"`
 	Findings       []MarkedFinding  `json:"findings"`
 	Fixed          []finding.Stored `json:"fixed"`
 	DismissedCount int              `json:"dismissed_count"`
+	BlockedWarning bool             `json:"blocked_warning"`
 }
 
 // View returns the scan with id as its page shows it. A scan that has ended
@@ -204,7 +207,7 @@ func (s *Service) FindingsView(ctx context.Context, id int64) (FindingsView, err
 	if err != nil {
 		return FindingsView{}, fmt.Errorf("findings of scan %d: %w", id, err)
 	}
-	v := FindingsView{Fixed: []finding.Stored{}}
+	v := FindingsView{Fixed: []finding.Stored{}, BlockedWarning: sc.BlockedWarning}
 	var compared finding.Comparison
 	if ok {
 		v.HasBaseline, v.BaselineScanID = true, base.ID

@@ -210,14 +210,16 @@ func TestRenderShowsTheBlockedWarning(t *testing.T) {
 	r.Route = "tor"
 	r.BlockedWarning = true
 	r.BlockedReason = "Blocked through Tor at the start: https://shop.example/account. " +
-		"zap met a challenge or a block in 70% of its 1000 answers."
+		"zap met a challenge or a wall status in 70% of its 1000 answers."
 	r.Refusals = []report.Refusal{{Host: "www.shop.example", Port: 443, Reason: "host out of scope"}}
 	head := top(t, render(t, r))
+	// The notice names no culprit, as the scan's page does: a Tor scan that
+	// no start URL answered, or whose Tor stopped, reads as blocked too.
 	for _, want := range []string{
 		heading,
-		`<p class="notice">The site may have blocked or challenged this scan, so its findings may not be all the site has.</p>`,
+		`<p class="notice">This scan was blocked or could not reach the site, so its findings may not be all the site has.</p>`,
 		`<p class="text">Blocked through Tor at the start: https://shop.example/account. ` +
-			`zap met a challenge or a block in 70% of its 1000 answers.</p>`,
+			`zap met a challenge or a wall status in 70% of its 1000 answers.</p>`,
 	} {
 		if !strings.Contains(head, want) {
 			t.Errorf("the top of the report lacks %s:\n%s", want, head)
@@ -229,6 +231,31 @@ func TestRenderShowsTheBlockedWarning(t *testing.T) {
 	r.BlockedReason = `<script>alert("x")</script>`
 	if out := render(t, r); strings.Contains(out, "<script>") {
 		t.Errorf("the blocked reason is not escaped:\n%s", out)
+	}
+}
+
+// A blocked scan with no findings never reads clean: its empty findings
+// carry the caveat, and point at the Blocked section. One that was not
+// blocked says plainly it has none.
+func TestRenderNeverReadsABlockedScanWithoutFindingsClean(t *testing.T) {
+	const (
+		plain  = "<p>No findings.</p>"
+		caveat = "<p>No findings, but this scan was blocked or could not reach the site (see Blocked).</p>"
+	)
+	r := sample()
+	r.Findings = nil
+	if out := render(t, r); !strings.Contains(out, plain) || strings.Contains(out, caveat) {
+		t.Errorf("a scan without findings that was not blocked does not say %s alone:\n%s", plain, out)
+	}
+	r.BlockedWarning, r.BlockedReason = true, "zap met a challenge or a wall status in 70% of its 1000 answers."
+	out := render(t, r)
+	if !strings.Contains(out, caveat) || strings.Contains(out, plain) {
+		t.Errorf("a blocked scan without findings does not say %s in place of %s:\n%s", caveat, plain, out)
+	}
+	// With findings, the count stands as it is, under the Blocked section.
+	r.Findings = sample().Findings
+	if out := render(t, r); !strings.Contains(out, "<p>2 findings.</p>") {
+		t.Errorf("a blocked scan with findings does not count them:\n%s", out)
 	}
 }
 
@@ -327,6 +354,26 @@ func TestRenderPrintsLevelAndSession(t *testing.T) {
 				t.Errorf("a %s scan with session %v does not say %s:\n%s", tc.level, tc.hasSession, want, head)
 			}
 		}
+	}
+}
+
+// Through Tor feroxbuster takes Safe's wordlist at both levels (R21), so a
+// Tor Attack scan's level line does not promise the larger one. Safe's line
+// is the same on both routes.
+func TestRenderPrintsTheAttackLevelOfATorScan(t *testing.T) {
+	r := sample()
+	r.Level, r.Route = "attack", "tor"
+	head := top(t, render(t, r))
+	const want = "<dt>Level</dt><dd>Attack: everything in Safe, plus active attack payloads such as injection and " +
+		"XSS. Through Tor, feroxbuster uses Safe's wordlist and searches each directory it finds.</dd>"
+	if !strings.Contains(head, want) || strings.Contains(head, "larger wordlist") {
+		t.Errorf("a Tor Attack scan's report does not say %s:\n%s", want, head)
+	}
+	r.Level = "safe"
+	const safe = "<dt>Level</dt><dd>Safe: crawling, passive checks, the nuclei templates not tagged intrusive, " +
+		"the TLS setup, and common paths guessed from a wordlist.</dd>"
+	if head := top(t, render(t, r)); !strings.Contains(head, safe) {
+		t.Errorf("a Tor Safe scan's report does not say %s:\n%s", safe, head)
 	}
 }
 
