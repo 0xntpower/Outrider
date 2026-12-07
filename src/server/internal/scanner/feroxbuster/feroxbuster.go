@@ -405,6 +405,13 @@ func (Adapter) Findings(_ context.Context, _ job.Job, work string) ([]finding.Fi
 // stopped with no answer kept has no statistics, and its counts are zero,
 // which show nothing either way.
 //
+// A finished run's statistics also give its requests, every one it made, and
+// as unanswered those that got no answer at all, a timeout or a refused
+// connection, as a site that stopped answering or an egress that died
+// leaves, whether it kept answers or not. Its kept answers are a few of its
+// requests on most sites, so only the statistics say how many went
+// unanswered. A run the runner stopped counts neither.
+//
 // A block that starts after a directory's probes counts each answer the rest
 // of that directory gets, but a directory whose probes ran during the block
 // learns its page and leaves its answers out, so a block that starts as a
@@ -421,15 +428,16 @@ func (Adapter) Observe(_ context.Context, _ job.Job, work string) (job.Observati
 		return job.Observations{}, err
 	}
 	rs := out.responses
-	if len(rs) == 0 && out.stats != nil {
-		s := out.stats
-		return job.Observations{Answers: &job.Answers{
-			Total:   s.Requests - s.Errors,
-			Blocked: s.Status403s + s.Status429s + s.Status503s,
-		}}, nil
+	var a job.Answers
+	if s := out.stats; s != nil {
+		a.Requests, a.Unanswered = s.Requests, s.Errors
+		if len(rs) == 0 {
+			a.Total, a.Blocked = s.Requests-s.Errors, s.Status403s+s.Status429s+s.Status503s
+			return job.Observations{Answers: &a}, nil
+		}
 	}
 	walled := walls(rs)
-	a := job.Answers{Total: len(rs)}
+	a.Total = len(rs)
 	for i := range rs {
 		if walled[i] || blocked(rs[i].Status) {
 			a.Blocked++

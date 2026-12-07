@@ -399,6 +399,39 @@ func TestStatusObservationsRoundTrip(t *testing.T) {
 	}
 }
 
+// A scanner that counts its requests, as feroxbuster does from its
+// statistics, carries every request and those that got no answer beside its
+// answers. A status that counts neither, ZAP's or an older runner's, writes
+// neither and reads back as counting none, so its JSON and its counts are as
+// they were before the two counts existed.
+func TestAnswersCarryTheRequestCountsWhenCounted(t *testing.T) {
+	counted := job.Answers{Total: 1, Requests: 1200, Unanswered: 1164}
+	b, err := json.Marshal(counted)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if want := `{"total":1,"blocked":0,"requests":1200,"unanswered":1164}`; string(b) != want {
+		t.Fatalf("answers JSON = %s, want %s", b, want)
+	}
+	var back job.Answers
+	if err := json.Unmarshal(b, &back); err != nil || back != counted {
+		t.Fatalf("Unmarshal = %+v, %v, want %+v", back, err, counted)
+	}
+
+	const older = `{"job_id":"7-zap","state":"completed","observed":{"answers":{"total":120,"blocked":3}},` +
+		`"updated_at":"2026-12-07T12:00:00Z"}`
+	var s job.Status
+	if err := json.Unmarshal([]byte(older), &s); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if s.Observed == nil || s.Observed.Answers == nil || *s.Observed.Answers != (job.Answers{Total: 120, Blocked: 3}) {
+		t.Fatalf("an older status reads as %+v, want 120 answers, 3 blocked and no request counts", s.Observed)
+	}
+	if b, err := json.Marshal(s); err != nil || string(b) != older {
+		t.Fatalf("an older status writes back as %s, %v, want %s", b, err, older)
+	}
+}
+
 // Proxy is the egress address every scanner sends through, which each passes
 // to its tool in a shape of its own, so it must be http://host:port and
 // nothing more. A comma in the host would split it into a list for nuclei.

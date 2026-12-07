@@ -3,6 +3,7 @@ package scan_test
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -386,6 +387,64 @@ func TestBlockShareWarnsOnBothRoutes(t *testing.T) {
 						}
 						f.dir(n).end(t, job.Completed, "")
 					}
+					f.advance(poll)
+
+					got := f.get(sc.ID)
+					wantStatus(t, got, scan.Completed)
+					if c.reason == "" {
+						wantNotBlocked(t, got)
+						return
+					}
+					wantBlocked(t, got, c.reason)
+				})
+			})
+		}
+	}
+}
+
+// A site that stops answering, or an egress that dies, leaves a run that
+// completed with most of its requests unanswered, which its answers alone
+// never show: feroxbuster then counts the start URL's one answer, or none. A
+// run that got no answer to half or more of at least 50 requests warns, on
+// either route, beside the walls' share and with it. Fewer requests, a lower
+// share, or a status that does not count its requests, as ZAP's and an older
+// runner's do not, give no warning of their own. The share is of every
+// request, never of the few answers feroxbuster keeps, so a run that kept 9
+// answers of 4,760 and lost 47 requests reads clean. Counts that cannot be
+// right are no evidence of either kind.
+func TestUnansweredShareWarnsOnBothRoutes(t *testing.T) {
+	cases := []struct {
+		name    string
+		answers job.Answers
+		reason  string
+	}{
+		{"the route died after the start URL's answer", job.Answers{Total: 1, Requests: 1200, Unanswered: 1164},
+			"zap got no answer to 97% of its 1200 requests."},
+		{"counted from the statistics alone", job.Answers{Total: 36, Requests: 1200, Unanswered: 1164},
+			"zap got no answer to 97% of its 1200 requests."},
+		{"half of 1200", job.Answers{Total: 9, Requests: 1200, Unanswered: 600},
+			"zap got no answer to 50% of its 1200 requests."},
+		{"half of 50", job.Answers{Requests: 50, Unanswered: 25}, "zap got no answer to 50% of its 50 requests."},
+		{"walls and no answers both", job.Answers{Total: 100, Blocked: 60, Requests: 1200, Unanswered: 1000},
+			"zap met a challenge or a wall status in 60% of its 100 answers. zap got no answer to 83% of its 1200 requests."},
+		{"just under half", job.Answers{Total: 9, Requests: 1200, Unanswered: 599}, ""},
+		{"49 requests, none answered", job.Answers{Requests: 49, Unanswered: 49}, ""},
+		{"9 kept of 4760, 47 unanswered", job.Answers{Total: 9, Requests: 4760, Unanswered: 47}, ""},
+		{"no request counts", job.Answers{Total: 9}, ""},
+		{"more unanswered than requests", job.Answers{Total: 1000, Blocked: 700, Requests: 10, Unanswered: 20}, ""},
+		{"negative unanswered", job.Answers{Total: 1000, Blocked: 700, Requests: 1200, Unanswered: -1}, ""},
+		{"too many requests to take a share of", job.Answers{Requests: math.MaxInt, Unanswered: math.MaxInt}, ""},
+	}
+	for _, route := range []scan.Route{scan.RouteDirect, scan.RouteTor} {
+		for _, c := range cases {
+			t.Run(route.String()+" "+c.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					f := newFixture(t)
+					f.runWorker()
+					sc := f.startOn(route, f.site("Shop", shopURL).ID, job.Safe, false, nil)
+					f.dir(zap.Name).endObserved(t, job.Completed, c.answers)
+					f.dir(nuclei.Name).end(t, job.Completed, "")
+					f.dir(testssl.Name).end(t, job.Completed, "")
 					f.advance(poll)
 
 					got := f.get(sc.ID)

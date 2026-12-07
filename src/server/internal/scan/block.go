@@ -25,7 +25,8 @@ import (
 // crawler or a wordlist meets: about 19 percent of ZAP's and feroxbuster's
 // answers on the test target. Fewer answers are too few to judge by their
 // share, unless every one was a wall and a probe found a start URL answering
-// with a wall's status (shareParts).
+// with a wall's status (shareParts). A run's requests read as blocked too when
+// blockShare percent or more of at least minShareAnswers of them got no answer.
 const (
 	blockShare      = 50
 	minShareAnswers = 50
@@ -227,39 +228,56 @@ func (r *running) noteWalls(results []egress.ProbeResult) {
 
 // answersOf is what st, a run's final status, counts of the run's answers, and
 // nil when it counts none. Counts that cannot be, below zero, with more walls
-// than answers, or too many to take a share of, are logged and count as none:
-// no evidence either way.
+// than answers or more unanswered requests than requests, or too many to take
+// a share of, are logged and count as none: no evidence either way.
 func answersOf(ctx context.Context, id int64, scanner string, st job.Status) *job.Answers {
 	if st.Observed == nil || st.Observed.Answers == nil {
 		return nil
 	}
 	a := *st.Observed.Answers
-	if a.Blocked < 0 || a.Blocked > a.Total || a.Total > math.MaxInt/100 {
+	if a.Blocked < 0 || a.Blocked > a.Total || a.Total > math.MaxInt/100 ||
+		a.Unanswered < 0 || a.Unanswered > a.Requests || a.Requests > math.MaxInt/100 {
 		slog.WarnContext(ctx, "the scanner's counts of its answers cannot be right, so they are no evidence",
-			"scan_id", id, "scanner", scanner, "total", a.Total, "blocked", a.Blocked)
+			"scan_id", id, "scanner", scanner, "total", a.Total, "blocked", a.Blocked, "requests", a.Requests,
+			"unanswered", a.Unanswered)
 		return nil
 	}
 	return &a
 }
 
 // shareParts are the parts of the blocked reason for the runs whose answers
-// were walls at blockShare percent or more, in the runs' order: of at least
-// minShareAnswers answers, or of any number when every one was a wall and a
-// probe found a start URL answering with a wall's status. A run that counted
-// no answers, or too few, is no evidence either way, never a clean verdict:
-// the probes judge what its counts cannot.
+// were walls at blockShare percent or more (mostlyWalls), and for the runs
+// that got no answer to blockShare percent or more of at least
+// minShareAnswers requests, as a site that stopped answering or an egress
+// that died leaves, in the runs' order, a run's walls before its unanswered
+// requests. A run that counted no answers, or too few, is no evidence either
+// way, never a clean verdict: the probes judge what its counts cannot.
 func (r *running) shareParts() []string {
 	var parts []string
 	for _, t := range r.tasks {
 		a := t.answers
-		if a == nil || a.Total == 0 || a.Blocked*100 < blockShare*a.Total {
+		if a == nil {
 			continue
 		}
-		if a.Total < minShareAnswers && (a.Blocked < a.Total || !r.walled) {
-			continue
+		if r.mostlyWalls(a) {
+			parts = append(parts, t.run.Scanner+" met a challenge or a wall status in "+strconv.Itoa(a.Blocked*100/a.Total)+
+				"% of its "+strconv.Itoa(a.Total)+" answers.")
 		}
-		parts = append(parts, t.run.Scanner+" met a challenge or a wall status in "+strconv.Itoa(a.Blocked*100/a.Total)+
-			"% of its "+strconv.Itoa(a.Total)+" answers.")
+		if a.Requests >= minShareAnswers && a.Unanswered*100 >= blockShare*a.Requests {
+			parts = append(parts, t.run.Scanner+" got no answer to "+strconv.Itoa(a.Unanswered*100/a.Requests)+
+				"% of its "+strconv.Itoa(a.Requests)+" requests.")
+		}
 	}
 	return parts
+}
+
+// mostlyWalls reports whether walls made blockShare percent or more of a's
+// answers: of at least minShareAnswers answers, or of any number when every
+// one was a wall and a probe found a start URL answering with a wall's
+// status.
+func (r *running) mostlyWalls(a *job.Answers) bool {
+	if a.Total == 0 || a.Blocked*100 < blockShare*a.Total {
+		return false
+	}
+	return a.Total >= minShareAnswers || (a.Blocked >= a.Total && r.walled)
 }

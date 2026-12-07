@@ -812,8 +812,8 @@ func statistics(t *testing.T, results string) map[string]any {
 func TestObserveCountsFeroxbusterAnswers(t *testing.T) {
 	wildcard := response(t, "https://testtarget/app/anything", 403, map[string]any{"original_url": "https://testtarget/", "wildcard": true})
 	for name, want := range map[string]job.Answers{
-		"testtarget_safe.jsonl":   {Total: 9},
-		"testtarget_attack.jsonl": {Total: 11, Blocked: 2},
+		"testtarget_safe.jsonl":   {Total: 9, Requests: 4760},
+		"testtarget_attack.jsonl": {Total: 11, Blocked: 2, Requests: 175621},
 	} {
 		if got := observe(t, workWithResults(t, fixture(t, name)+wildcard)); got != want {
 			t.Errorf("%s: Observe = %+v, want %+v", name, got, want)
@@ -871,7 +871,7 @@ func TestObserveFeroxbusterLeavesOutWildcardAnswers(t *testing.T) {
 	if stats := statistics(t, results); stats["status_403s"] != 4753.0 || stats["wildcards_filtered"] != 4747.0 {
 		t.Fatalf("the fixture's statistics %v, want the 4,753 403s it got, 4,747 of them filtered", stats)
 	}
-	if got, want := observe(t, workWithResults(t, results)), (job.Answers{Total: 5}); got != want {
+	if got, want := observe(t, workWithResults(t, results)), (job.Answers{Total: 5, Requests: 4760}); got != want {
 		t.Errorf("Observe = %+v, want %+v, no blocked answer", got, want)
 	}
 }
@@ -891,7 +891,7 @@ func TestObserveOfASiteThatChallengesEveryPath(t *testing.T) {
 	if stats := statistics(t, results); stats["status_403s"] != 4760.0 || stats["requests"] != 4760.0 || stats["resources_discovered"] != 0.0 {
 		t.Fatalf("the fixture's statistics %v, want every one of 4,760 answers a 403 and none kept", stats)
 	}
-	if got, want := observe(t, workWithResults(t, results)), (job.Answers{Total: 4760, Blocked: 4760}); got != want {
+	if got, want := observe(t, workWithResults(t, results)), (job.Answers{Total: 4760, Blocked: 4760, Requests: 4760}); got != want {
 		t.Errorf("Observe = %+v, want %+v", got, want)
 	}
 	configuration, _, _ := strings.Cut(results, "\n")
@@ -901,16 +901,40 @@ func TestObserveOfASiteThatChallengesEveryPath(t *testing.T) {
 }
 
 // Counted from the statistics, a request that got no answer, a timeout or a
-// refused connection, is none, and a 429 or a 503 is blocked as a 403 is.
+// refused connection, is no answer but an unanswered request, and a 429 or a
+// 503 is blocked as a 403 is.
 func TestObserveCountsFromTheStatisticsWhenNothingWasKept(t *testing.T) {
 	results := `{"type":"configuration","headers":{}}` + "\n" +
 		`{"type":"statistics","requests":100,"errors":10,"timeouts":4,"status_200s":20,"status_403s":50,"status_429s":5,"status_503s":5,"wildcards_filtered":90}` + "\n"
-	if got, want := observe(t, workWithResults(t, results)), (job.Answers{Total: 90, Blocked: 60}); got != want {
+	if got, want := observe(t, workWithResults(t, results)), (job.Answers{Total: 90, Blocked: 60, Requests: 100, Unanswered: 10}); got != want {
 		t.Errorf("Observe = %+v, want %+v", got, want)
 	}
 	bad := `{"type":"statistics","requests":"many"}` + "\n"
 	if seen, err := feroxbuster.New().Observe(t.Context(), testJob(job.Safe, "https://site.example/"), workWithResults(t, bad)); err == nil {
 		t.Errorf("Observe = %+v, nil for statistics it cannot read", seen)
+	}
+}
+
+// A finished run's statistics count every request it made, and as unanswered
+// those that got no answer at all, a timeout or a refused connection, as a
+// site that stopped answering or an egress that died leaves. Here the run got
+// the start URL's answer, then 1,164 of its 1,200 requests were refused. Both
+// counts come from the statistics whether the run kept answers or not, and
+// a run the runner stopped, which writes no statistics, counts neither.
+func TestObserveCountsTheRequestsThatGotNoAnswer(t *testing.T) {
+	start := response(t, "https://site.example/", 200, nil)
+	stats := `{"type":"statistics","requests":1200,"errors":1164,"connection_errors":1164,"status_200s":1,"status_404s":35}` + "\n"
+	for name, c := range map[string]struct {
+		results string
+		want    job.Answers
+	}{
+		"the start URL kept":     {start + stats, job.Answers{Total: 1, Requests: 1200, Unanswered: 1164}},
+		"nothing kept":           {stats, job.Answers{Total: 36, Requests: 1200, Unanswered: 1164}},
+		"stopped, no statistics": {start, job.Answers{Total: 1}},
+	} {
+		if got := observe(t, workWithResults(t, c.results)); got != c.want {
+			t.Errorf("%s: Observe = %+v, want %+v", name, got, c.want)
+		}
 	}
 }
 
@@ -920,7 +944,7 @@ func TestObserveCountsFromTheStatisticsWhenNothingWasKept(t *testing.T) {
 // scan does. feroxbuster learned the 404 when the directory started, so it
 // kept each of the 160 challenges after it.
 func TestObserveCountsABlockedTail(t *testing.T) {
-	if got, want := observe(t, workWithResults(t, fixture(t, "site_blocked_mid_scan.jsonl"))), (job.Answers{Total: 165, Blocked: 160}); got != want {
+	if got, want := observe(t, workWithResults(t, fixture(t, "site_blocked_mid_scan.jsonl"))), (job.Answers{Total: 165, Blocked: 160, Requests: 4760}); got != want {
 		t.Errorf("Observe = %+v, want %+v", got, want)
 	}
 }

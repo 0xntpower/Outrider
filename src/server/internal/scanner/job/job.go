@@ -445,10 +445,15 @@ type Observations struct {
 }
 
 // Answers counts the answers a tool got and how many of them were a
-// challenge, a 403 or a 429.
+// challenge, a 403 or a 429. Requests counts every request the tool made,
+// answered or not, and Unanswered those that got no answer at all, a timeout
+// or a refused connection, for a tool that counts them, as feroxbuster's
+// statistics do. Both are zero, and out of the JSON, when it does not.
 type Answers struct {
-	Total   int `json:"total"`
-	Blocked int `json:"blocked"`
+	Total      int `json:"total"`
+	Blocked    int `json:"blocked"`
+	Requests   int `json:"requests,omitempty"`
+	Unanswered int `json:"unanswered,omitempty"`
 }
 
 // Certificate is one certificate a site served on a host and port of a job,
