@@ -62,17 +62,22 @@ rules = [
 ]
 paths = ["/api/js-only"]
 fingerprint = true
-# Attack keeps a low rate, which proves what the test rate cannot: that ZAP's
-# rate limit holds the Client Spider's browser. The bundle fires its ten
-# requests to /api/js-only at once, so with the page and its script the
-# browser sends at least 12 within a second. At 5 a second with rate_burst
-# 1.5 the check allows 8. That leaves room for a response or two that nginx
-# logs late, as it logs each one when it ends, past the rate + 1 edge the
-# measured run's busiest second reached (6), and stays under the browser's
-# burst, so a ZAP whose rate limit missed the browser's requests fails. At
-# the test rate of 500 the allowance of 501 would hide them. The Attack job's
-# 2,452 requests take at least 8 minutes at 5, and the whole zap contract run,
-# both levels, took 12 min 44 s when last measured (2026-12-07).
-rate = 5
+# Attack runs at 50 a second, under the test rate, which proves what the test
+# rate cannot: that ZAP's rate limit holds the Client Spider's browser. A
+# browser's first run of the home page's bundle fires 200 requests to
+# /api/js-only at once, and the Client Spider's Firefox is the first browser
+# to run it in a job. At 50 a second with rate_burst 1.5 the check allows 75
+# in a second, room for responses nginx logs late, as it logs each one when
+# it ends. Limited, the busiest second held 51. With ZAP's rate limit turned
+# off for the Client Spider alone, in a scratch copy of the plan, its browser
+# sent all 200 within one second, and the check failed that run. At the test
+# rate of 500 the allowance of 750 would hide the browser. 50 divides 1000,
+# so ZAP's whole-millisecond limiter keeps to it exactly. The Attack job's
+# 2,682 requests took 2 min 17 s, and the whole zap contract run, both
+# levels, 3 min 6 s, beside the other scanners' runs, when last measured
+# (2026-12-07). Safe runs at the test rate of 500 with no rate check, since
+# this one proves ZAP's limit for both levels: zap.go passes the job's rate
+# as the same -config network.ratelimit.rules.rule(0).reqsPerSec at either.
+rate = 50
 rate_check = true
 rate_burst = 1.5
