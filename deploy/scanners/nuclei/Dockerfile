@@ -71,7 +71,7 @@ RUN mkdir /config \
 
 # katana, from its release's source archive, which the build checks against
 # KATANA_SOURCE_SHA256 before it unpacks anything, with katana.patch applied,
-# which bounds three waits the release leaves without a deadline (the patch's
+# which bounds four waits the release leaves without a deadline (the patch's
 # header names them). git apply fails the build when the patch does not
 # apply. Static and stripped, as upstream's release builds it.
 FROM ${GO_IMAGE} AS katana

@@ -50,6 +50,14 @@ const (
 	// by itself, so it closes Chromium and finishes its output before the
 	// runner stops it.
 	crawlStop = 30 * time.Second
+	// deadlineFile, in the work directory, is where the image's patched
+	// katana appends a line for each of its added deadlines that fires
+	// (deploy/scanners/nuclei/katana.patch), which it is told through
+	// deadlineEnv.
+	deadlineFile = "katana-deadlines.txt"
+	deadlineEnv  = "OUTRIDER_DEADLINE_LOG"
+	// deadlineMark starts each such line: "[outrider] deadline <what> <url>".
+	deadlineMark = "[outrider] deadline "
 
 	// keysList, in the work directory, lists the crawled URLs the key check
 	// fetches, one per line, as nuclei's -l reads them.
@@ -114,7 +122,7 @@ var backgroundHosts = []string{
 // katana's own crawl duration, crawlStop before the step's deadline, ends a
 // crawl that has more to crawl. A crawl the runner stops at its share times
 // the job out, since the steps after it find nothing on a page it never
-// reached.
+// reached, and so does one that gave up on a page (crawlCut).
 func crawlStep(j job.Job) runner.Step {
 	return runner.Step{
 		Name:  crawler,
@@ -127,7 +135,68 @@ func crawlStep(j job.Job) runner.Step {
 		// katana exits 0 when its crawl ends, when its crawl duration runs
 		// out and when it is stopped, and 1 on an error that stops it.
 		ExitOK: func(code int) bool { return code == 0 },
+		Short:  crawlCut,
 	}
+}
+
+// deadlineWaits names, for a job's error, what each of the patched katana's
+// added page deadlines bounds.
+var deadlineWaits = map[string]string{
+	"page-load":    "the load of",
+	"page-state":   "the state of",
+	"history-back": "a step back in history to",
+}
+
+// bodyDeadline is the patched katana's deadline on a paused response's body,
+// which crawlCut leaves out: the response is then continued, and its page
+// goes on. It fired in 1 of 3 contract runs for an XHR whose document a run
+// of history steps had already replaced, so the crawl missed nothing, and a
+// body that holds its page back holds the page's state too, whose deadline
+// counts.
+const bodyDeadline = "body"
+
+// crawlCut reports a crawl that gave up waiting on a page, as the image's
+// patched katana writes each of its added deadlines that fires to
+// deadlineFile in work: a page whose navigation never committed or that
+// never finished loading, or a step back in history that never came back.
+// The crawl went on without that page, so it may have missed the pages
+// beyond it, unlike a crawl duration that ran out, which leaves the crawl
+// whole. A crawl that wrote none, or only body deadlines, is whole.
+func crawlCut(work string) error {
+	b, err := os.ReadFile(filepath.Join(work, deadlineFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read the crawl's deadlines: %w", err)
+	}
+	var first, target string
+	count := 0
+	for line := range strings.Lines(string(b)) {
+		what, url, _ := strings.Cut(strings.TrimPrefix(strings.TrimSpace(line), deadlineMark), " ")
+		if what == "" || what == bodyDeadline {
+			continue
+		}
+		if count == 0 {
+			first, target = what, url
+		}
+		count++
+	}
+	if count == 0 {
+		return nil
+	}
+	if wait, ok := deadlineWaits[first]; ok {
+		first = wait
+	}
+	// katana writes unknown for a page whose URL it could not read either.
+	if target == "unknown" {
+		target = "a page"
+	}
+	more := ""
+	if count > 1 {
+		more = " and " + strconv.Itoa(count-1) + " more"
+	}
+	return fmt.Errorf("the crawl stopped waiting, at a deadline, for %s %s%s", first, target, more)
 }
 
 // crawlCommand writes the job's URLs to work and returns the katana run that
@@ -204,7 +273,7 @@ func crawlCommand(j job.Job, work string, left time.Duration) (*exec.Cmd, error)
 	// checked above, each an argument of its own with no shell between.
 	cmd := exec.Command(crawler, args...) //nolint:gosec,noctx // gosec G204: see above. noctx: the runner owns the process and stops it itself
 	cmd.Dir = work
-	cmd.Env = append(os.Environ(), "HOME="+home, "TMPDIR="+home)
+	cmd.Env = append(os.Environ(), "HOME="+home, "TMPDIR="+home, deadlineEnv+"="+filepath.Join(work, deadlineFile))
 	return cmd, nil
 }
 
@@ -328,7 +397,7 @@ func phased(phase string) func(line string) string {
 }
 
 // keysTargets returns the URLs the key check of j fetches: the crawled GETs
-// on a start URL's origin, the first on each path, at most maxKeyURLs.
+// on a start URL's origin, one on each path, at most maxKeyURLs.
 func keysTargets(crawl string, j job.Job) ([]string, error) {
 	return firstCrawled(crawl, j, maxKeyURLs, func(u *url.URL) (string, bool) {
 		return origin(u) + u.EscapedPath(), true
@@ -336,8 +405,8 @@ func keysTargets(crawl string, j job.Job) ([]string, error) {
 }
 
 // dastTargets returns the URLs the fuzzing of j fuzzes: the crawled GETs on
-// a start URL's origin that carry a query, the first for each path and set
-// of parameter names, at most maxDASTURLs.
+// a start URL's origin that carry a query, one for each path and set of
+// parameter names, at most maxDASTURLs.
 func dastTargets(crawl string, j job.Job) ([]string, error) {
 	return firstCrawled(crawl, j, maxDASTURLs, func(u *url.URL) (string, bool) {
 		if u.RawQuery == "" {
@@ -349,16 +418,19 @@ func dastTargets(crawl string, j job.Job) ([]string, error) {
 }
 
 // firstCrawled returns the crawled GETs in crawl on the origin of one of j's
-// start URLs that key gives a key, the first for each key, no more than
-// limit of them, in the order katana wrote them. katana writes each link it
-// finds, whether its crawl may follow it or not, so a job with a session
-// leaves out every URL on a logout path (job.LogoutPath), which would end
-// the session.
+// start URLs that key gives a key, in sorted order, the first of each key's,
+// no more than limit of them. Sorted, the same set of crawled URLs gives the
+// same ones, whatever order the crawl wrote them in, so two scans of an
+// unchanged site that crawls more than limit check the same ones. katana
+// writes each link it finds, whether its crawl may follow it or not, so a
+// job with a session leaves out every URL on a logout path
+// (job.LogoutPath), which would end the session.
 func firstCrawled(crawl string, j job.Job, limit int, key func(*url.URL) (string, bool)) ([]string, error) {
 	crawled, err := crawledGETs(crawl, j.URLs)
 	if err != nil {
 		return nil, err
 	}
+	slices.SortStableFunc(crawled, func(a, b *url.URL) int { return strings.Compare(a.String(), b.String()) })
 	seen := make(map[string]bool, len(crawled))
 	targets := make([]string, 0, min(len(crawled), limit))
 	for _, u := range crawled {
