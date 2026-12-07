@@ -1,11 +1,13 @@
 import ipaddress
 import random
+from collections.abc import Sequence
+from pathlib import Path
 
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from tools.make import teststack
+from tools.make import runner, teststack
 from tools.make.tests.overridedoc import entry
 
 # Each network is a /24.
@@ -289,3 +291,36 @@ def test_submissions_finds_the_account_form_too() -> None:
         request("GET", "/account/delete?message=x"),
     ]
     assert teststack.submissions(requests) == [posted, in_query]
+
+
+def test_run_stack_gives_work_the_subnets_the_stack_came_up_on(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The first up meets a network the daemon has, so the stack comes up on
+    # the subnets of the retry, which smoke needs to find the fake Tor's
+    # address.
+    overrides: list[str] = []
+
+    def compose(cmd: Sequence[str], **_kwargs: object) -> runner.RunResult:
+        args = list(cmd)
+        if "config" in args:
+            return runner.RunResult(ok=True, stdout="outrider\n" if "--services" in args else "")
+        if "up" in args:
+            last_file = len(args) - 1 - args[::-1].index("-f")
+            overrides.append(Path(args[last_file + 1]).read_text(encoding="utf-8"))
+            if len(overrides) == 1:
+                return runner.RunResult(ok=False, stderr="Pool overlaps with other one")
+        return runner.RunResult(ok=True)
+
+    seen: list[teststack.Subnets] = []
+
+    def work(stack: teststack.Stack) -> bool:
+        seen.append(stack.subnets)
+        return True
+
+    monkeypatch.setattr(runner, "run", compose)
+    assert teststack.run_stack(tmp_path, "outrider-test-", {}, work)
+    [subnets] = seen
+    first, retry = overrides
+    assert f'- subnet: "{subnets.tor_out}"' in retry
+    assert f'- subnet: "{subnets.tor_out}"' not in first
