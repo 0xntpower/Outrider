@@ -120,9 +120,10 @@ func TestLoadConfigRefusesRoutesThatShare(t *testing.T) {
 	}
 }
 
-// Each lane pairs a route's scope file and refusal log with that route's
-// proxy. A Tor scope with the direct proxy would send a Tor scan's jobs to
-// the direct egress.
+// Each lane pairs a route's scope file, refusal log and probes with that
+// route's proxy. A Tor scope with the direct proxy would send a Tor scan's
+// jobs to the direct egress, and a Tor probe written beside the direct scope
+// would leave from the host's own address.
 func TestLanesPairEachScopeWithItsProxy(t *testing.T) {
 	cfg, err := loadConfig(env(nil))
 	if err != nil {
@@ -131,11 +132,18 @@ func TestLanesPairEachScopeWithItsProxy(t *testing.T) {
 	got := lanes(cfg)
 	want := map[scan.Route]struct {
 		scope egress.ScopeFile
+		probe egress.ProbeFile
 		proxy string
 	}{
-		scan.RouteDirect: {egress.ScopeFile{Path: "/scope/scope.json", LogDir: "/egress-log"}, "http://outrider-egress:3128"},
+		scan.RouteDirect: {
+			egress.ScopeFile{Path: "/scope/scope.json", LogDir: "/egress-log"},
+			egress.ProbeFile{Dir: "/scope", LogDir: "/egress-log", Poll: time.Second},
+			"http://outrider-egress:3128",
+		},
 		scan.RouteTor: {
-			egress.ScopeFile{Path: "/scope-tor/scope.json", LogDir: "/egress-tor-log"}, "http://outrider-egress-tor:3128",
+			egress.ScopeFile{Path: "/scope-tor/scope.json", LogDir: "/egress-tor-log"},
+			egress.ProbeFile{Dir: "/scope-tor", LogDir: "/egress-tor-log", Poll: time.Second},
+			"http://outrider-egress-tor:3128",
 		},
 	}
 	if len(got) != len(want) {
@@ -146,8 +154,10 @@ func TestLanesPairEachScopeWithItsProxy(t *testing.T) {
 		if !ok {
 			t.Fatalf("no lane for %v", route)
 		}
-		if scope, ok := lane.Scope.(egress.ScopeFile); !ok || scope != w.scope || lane.Proxy != w.proxy {
-			t.Errorf("the %v lane = %+v, want %+v through %s", route, lane, w.scope, w.proxy)
+		scope, scopeOK := lane.Scope.(egress.ScopeFile)
+		probe, probeOK := lane.Probe.(egress.ProbeFile)
+		if !scopeOK || !probeOK || scope != w.scope || probe != w.probe || lane.Proxy != w.proxy {
+			t.Errorf("the %v lane = %+v, want %+v and %+v through %s", route, lane, w.scope, w.probe, w.proxy)
 		}
 	}
 }
@@ -355,7 +365,17 @@ func TestRunServerRunsScansAndStopsItsWorker(t *testing.T) {
 		t.Fatalf("GET /api/v1/status = %d %s, want 200 with %s", code, body, want)
 	}
 
-	// The worker runs: it publishes the scope and hands each scanner its job.
+	// The worker runs: it publishes the scope, probes the start URL through
+	// the direct egress, which this test plays by answering the probe request
+	// the worker wrote beside the scope, and hands each scanner its job.
+	waitFor(t, "the start probe's request", func() bool {
+		_, err := os.Stat(filepath.Join(filepath.Dir(vars["OUTRIDER_SCOPE_FILE"]), egress.ProbeFileName))
+		return err == nil
+	})
+	answer := filepath.Join(vars["OUTRIDER_EGRESS_LOG_DIR"], egress.ProbeResultName(started.ID, egress.ProbeStart))
+	if err := os.WriteFile(answer, []byte(`[{"url":"https://shop.example/","status":200}]`), 0o600); err != nil {
+		t.Fatalf("answer the start probe: %v", err)
+	}
 	jobs := vars["OUTRIDER_JOBS_DIR"]
 	for _, name := range []string{"feroxbuster", "nuclei", "testssl", "zap"} {
 		waitFor(t, name+"'s job", func() bool {

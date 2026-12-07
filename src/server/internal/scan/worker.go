@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"outrider/internal/egress"
@@ -30,6 +31,12 @@ const (
 	reasonOtherScope    = "Outrider could not clear the scope of the other route's egress"
 	reasonTorNotReady   = "Tor was not ready when the scan was to start"
 	reasonNoneCompleted = "no scanner completed its run"
+	// reasonProbe fails a Tor scan whose start probe egress could not answer
+	// within the probe wait.
+	reasonProbe = "Outrider could not probe the site through Tor"
+	// reasonBlockedAtStart fails a Tor scan whose every start URL its start
+	// probe found blocked, and is its blocked reason too.
+	reasonBlockedAtStart = "Blocked through Tor: the site challenged or refused Tor"
 )
 
 var (
@@ -43,6 +50,9 @@ var (
 	// not finished bootstrapping, or could not be asked, when it was to
 	// start.
 	errTorNotReady = errors.New("tor was not ready")
+	// errBlockedAtStart is the cause of a Tor scan whose every start URL was
+	// blocked at its start probe.
+	errBlockedAtStart = errors.New("the start probe found every start URL blocked through Tor")
 )
 
 // failure ends the scan at once, failed with reason, the owner's account of
@@ -82,6 +92,15 @@ type running struct {
 	// exitErr is the text of the last failed read or store of a Tor scan's
 	// exits, empty once one works.
 	exitErr string
+	// blocked are the parts of the scan's blocked reason found so far, in
+	// the order found.
+	blocked []string
+	// redirects are the start URLs' redirects to other sites the start
+	// probe found, as the refusals that cut the scan's coverage.
+	redirects []Refused
+	// walled is set once a probe found a start URL answering with a wall's
+	// status, blocked or not.
+	walled bool
 }
 
 // task is one scanner's job in the running scan, as the worker follows it.
@@ -101,6 +120,9 @@ type task struct {
 	// readErr is the text of the last failed read of the job's status, empty
 	// once a read works.
 	readErr string
+	// answers counts the answers the scanner got, as its final status gave
+	// them, and is nil when it gave none or gave counts that cannot be.
+	answers *job.Answers
 }
 
 // open reports whether the task's run has yet to end.
@@ -225,18 +247,22 @@ func (s *Service) run(ctx context.Context, sc Scan, headers job.Headers) bool {
 }
 
 // begin clears every other route's scope, then publishes the scan's on its
-// route's lane, then hands each scanner its job, which names that lane's
-// proxy. So the egress of the other route holds no scope and refuses
-// everything the scan sends it. A Tor scan first asks Tor again whether it
-// has finished bootstrapping, since Tor can stop after Start asked, and
-// fails before it clears, publishes or writes anything when it has not. A
-// Tor scope carries a fresh isolation nonce, which r keeps for the scan. A
-// run whose job cannot be handed over fails at once, and the scan goes on
-// with the others.
+// route's lane, then probes the start URLs through that lane (startProbe),
+// then hands each scanner its job, which names that lane's proxy. So the
+// egress of the other route holds no scope and refuses everything the scan
+// sends it. A Tor scan first asks Tor again whether it has finished
+// bootstrapping, since Tor can stop after Start asked, and fails before it
+// clears, publishes or writes anything when it has not. A worker that stopped
+// before that ask is errStopping, not Tor not ready. A Tor scope carries a
+// fresh isolation nonce, which r keeps for the scan. A run whose job cannot
+// be handed over fails at once, and the scan goes on with the others.
 func (s *Service) begin(ctx context.Context, r *running, headers job.Headers) error {
 	lane := s.lanes[r.scan.Route]
 	scope := scopeOf(r.scan)
 	if r.scan.Route == RouteTor {
+		if ctx.Err() != nil {
+			return errStopping
+		}
 		if !s.torReady(ctx, "scan_id", r.scan.ID) {
 			return &failure{reason: reasonTorNotReady, err: errTorNotReady}
 		}
@@ -252,6 +278,9 @@ func (s *Service) begin(ctx context.Context, r *running, headers job.Headers) er
 	slog.InfoContext(ctx, "scan started", "scan_id", r.scan.ID, "level", r.scan.Level.String(),
 		"route", r.scan.Route.String(), "hosts", scope.Hosts, "ports", scope.Ports, "https_only", scope.HTTPSOnly,
 		"allow_oob", scope.AllowOOB)
+	if err := s.startProbe(ctx, r); err != nil {
+		return err
+	}
 	r.tasks = make([]*task, 0, len(r.scan.Runs))
 	for i := range r.scan.Runs {
 		t := s.submit(ctx, r.scan, r.scan.Runs[i].Scanner, lane.Proxy, headers)
@@ -386,6 +415,11 @@ func (s *Service) supervise(ctx context.Context, r *running) error {
 		case <-ctx.Done():
 			return errStopping
 		case <-sample:
+			// A stop and a tick that land together are a stop: a sample
+			// under the stopped context would only log its failure.
+			if ctx.Err() != nil {
+				return errStopping
+			}
 			s.sampleExits(ctx, r)
 			continue
 		case <-s.wake:
@@ -512,12 +546,14 @@ func (s *Service) progress(ctx context.Context, id int64, t *task, st job.Status
 
 // settle ends the run the scanner ended, as the scanner reported it, and
 // stores the run's findings on hosts, the scan's, in one Save (R38), the
-// partial findings of a run that did not complete too. A completed run whose
+// partial findings of a run that did not complete too. It keeps the answers
+// the final status counts, for the scan's end to judge. A completed run whose
 // findings cannot be read fails. A Save that fails ends the scan, and the
 // scan's end tells a failure from a scan that vanished.
 func (s *Service) settle(ctx context.Context, id int64, hosts []string, t *task, st job.Status) error {
 	t.run.State = runStates[st.State]
 	t.run.Phase, t.run.Version, t.run.Error = st.Phase, cmp.Or(st.Version, t.run.Version), st.Error
+	t.answers = answersOf(ctx, id, t.run.Scanner, st)
 	found, err := t.scanner.Findings()
 	switch {
 	case err == nil:
@@ -587,18 +623,24 @@ func (s *Service) record(ctx context.Context, id int64, t *task) error {
 }
 
 // end ends the scan, whatever stopped it, cause being nil when every run
-// ended. In order: the refusals the scan's egress logged are saved while its
-// scope still names the scan (R11), every lane's scope is cleared, so both
-// egresses refuse everything, every job directory is cleared, which also
-// stops a job still open, a Tor scan ends its use of Tor (endTor), and the
-// scan's end is recorded. A scan that vanished (R36) gets the cleanup and no
-// record. When ctx has ended, the cleanup is all, and the store keeps the
-// scan running for Recover.
+// ended. In order: a Tor scan whose runs all ended on their own, not
+// cancelled, has its start URLs probed again (endProbe), the refusals the
+// scan's egress logged are saved while its scope still names the scan (R11),
+// every lane's scope is cleared, so both egresses refuse everything, every
+// job directory is cleared, which also stops a job still open, a Tor scan
+// ends its use of Tor (endTor), and the scan's end is recorded. A scan that
+// vanished (R36) gets the cleanup and no record. When ctx has ended, before
+// or during the end probe, the cleanup is all, and the store keeps the scan
+// running for Recover.
 func (s *Service) end(ctx context.Context, r *running, cause error) {
 	id := r.scan.ID
 	vanished, stopping := errors.Is(cause, errVanished), errors.Is(cause, errStopping)
+	if cause == nil && !r.cancelled && r.scan.Route == RouteTor {
+		s.endProbe(ctx, r)
+		stopping = ctx.Err() != nil
+	}
 	if !vanished && !stopping {
-		vanished = s.saveRefusals(ctx, r.scan)
+		vanished = s.saveRefusals(ctx, r)
 	}
 	if err := s.clearLanes(0); err != nil {
 		slog.ErrorContext(ctx, "cannot clear the scopes", "scan_id", id, "error", err)
@@ -638,17 +680,20 @@ func (s *Service) endTor(ctx context.Context, r *running, vanished bool) {
 	}
 }
 
-// saveRefusals stores what the egress of sc's route refused during sc, and
-// reports whether sc has vanished. A failure to read or store them is logged,
-// and the scan ends without them.
-func (s *Service) saveRefusals(ctx context.Context, sc Scan) (vanished bool) {
-	id := sc.ID
-	logged, err := s.lanes[sc.Route].Scope.Refusals(id)
+// saveRefusals stores what the egress of the scan's route refused during it,
+// with the start URLs' redirects to other sites, which the start stored too
+// unless the store failed then, and reports whether the scan has vanished. A
+// failure to read or store them is logged, and the scan ends without what
+// failed.
+func (s *Service) saveRefusals(ctx context.Context, r *running) (vanished bool) {
+	id := r.scan.ID
+	refused := slices.Clone(r.redirects)
+	logged, err := s.lanes[r.scan.Route].Scope.Refusals(id)
 	if err != nil {
 		slog.ErrorContext(ctx, "cannot read the scan's refusals", "scan_id", id, "error", err)
-		return false
 	}
-	err = s.store.SaveRefusals(ctx, id, refusedOf(logged))
+	refused = append(refused, refusedOf(logged)...)
+	err = s.store.SaveRefusals(ctx, id, refused)
 	switch {
 	case errors.Is(err, ErrNotFound):
 		return true
@@ -658,23 +703,27 @@ func (s *Service) saveRefusals(ctx context.Context, sc Scan) (vanished bool) {
 	return false
 }
 
-// finish records the scan's end as outcome gives it. A store that fails is
-// tried again every Poll, since the next scan must not start while this one
-// still reads as running. Once ctx ends, Recover fails the scan at the next
-// start.
+// finish records the scan's end as outcome gives it, after its blocked
+// reason when it has one: what the probes found, then each run whose answers
+// were mostly walls (shareParts). A store that fails is tried again every
+// Poll, the blocked reason with the end, since the next scan must not start
+// while this one still reads as running, and a scan must never end without
+// the reason that says it was blocked. Once ctx ends, Recover fails the scan
+// at the next start, the reason it holds by then kept.
 func (s *Service) finish(ctx context.Context, r *running, cause error) {
 	id := r.scan.ID
 	st, errText := r.outcome(cause)
+	blocked := strings.Join(slices.Concat(r.blocked, r.shareParts()), " ")
 	tick := time.NewTicker(s.cfg.Poll)
 	defer tick.Stop()
 	for {
-		err := s.store.Finish(ctx, id, st, errText)
+		err := s.recordEnd(ctx, id, blocked, st, errText)
 		switch {
 		case err == nil && cause != nil:
-			slog.ErrorContext(ctx, "scan failed", "scan_id", id, "reason", errText, "error", cause)
+			slog.ErrorContext(ctx, "scan failed", "scan_id", id, "reason", errText, "blocked", blocked, "error", cause)
 			return
 		case err == nil:
-			slog.InfoContext(ctx, "scan ended", "scan_id", id, "status", st.String(), "error", errText)
+			slog.InfoContext(ctx, "scan ended", "scan_id", id, "status", st.String(), "error", errText, "blocked", blocked)
 			return
 		case errors.Is(err, ErrNotFound):
 			slog.WarnContext(ctx, "the scan was deleted while it ran", "scan_id", id)
@@ -691,6 +740,17 @@ func (s *Service) finish(ctx context.Context, r *running, cause error) {
 		case <-tick.C:
 		}
 	}
+}
+
+// recordEnd records blocked as why the scan reads as blocked, unless it is
+// empty, then the scan's end in st with errText.
+func (s *Service) recordEnd(ctx context.Context, id int64, blocked string, st Status, errText string) error {
+	if blocked != "" {
+		if err := s.store.SetBlocked(ctx, id, blocked); err != nil {
+			return err
+		}
+	}
+	return s.store.Finish(ctx, id, st, errText)
 }
 
 // outcome is how the scan ends: failed with the reason of a failure that

@@ -1,0 +1,247 @@
+package scan
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode"
+
+	"outrider/internal/egress"
+	"outrider/internal/finding"
+	"outrider/internal/scanner/job"
+)
+
+// A run's answers read as blocked when walls make blockShare percent or more
+// of at least minShareAnswers of them. A WAF that trips blocks every request
+// after it, while a site's own forbidden paths rarely make half of what a
+// crawler or a wordlist meets: about 19 percent of ZAP's and feroxbuster's
+// answers on the test target. Fewer answers are too few to judge by their
+// share, unless every one was a wall and a probe found a start URL answering
+// with a wall's status (shareParts).
+const (
+	blockShare      = 50
+	minShareAnswers = 50
+)
+
+// reasonEndProbe is the part of a Tor scan's blocked reason when egress could
+// not answer its end probe, which is no evidence that nothing was blocked.
+const reasonEndProbe = "Outrider could not probe the site through Tor as the scan ended, so a block may have gone unseen."
+
+// wallStatuses are the statuses a wall answers with. A start URL whose probe
+// got one is behind a wall, though a bare 403 is no block to the probe.
+var wallStatuses = []int{http.StatusForbidden, http.StatusTooManyRequests, http.StatusServiceUnavailable}
+
+// startProbe probes the scan's start URLs through its lane's egress, once its
+// scope is published and before any job. On both routes it keeps each start
+// URL that redirects to another site as a cut of the scan's coverage
+// (saveRedirects, Plan A R28). A direct scan judges nothing else, and a probe
+// that fails leaves it to run. A Tor scan whose probe fails is a failure with
+// reasonProbe. Every start URL blocked is a failure with reasonBlockedAtStart,
+// which is its blocked reason too, and some blocked is a blocked reason
+// recorded at once, so the scan's page shows it while the scan runs. A worker
+// that stopped is errStopping, and a scan that vanished errVanished.
+func (s *Service) startProbe(ctx context.Context, r *running) error {
+	results, err := s.probe(ctx, r, egress.ProbeStart)
+	tor := r.scan.Route == RouteTor
+	switch {
+	case ctx.Err() != nil:
+		return errStopping
+	case err != nil && tor:
+		return &failure{reason: reasonProbe, err: err}
+	case err != nil:
+		slog.WarnContext(ctx, "cannot probe the start URLs for redirects to other sites, so the scan runs without that check",
+			"scan_id", r.scan.ID, "error", err)
+		return nil
+	}
+	r.noteWalls(results)
+	if err := s.saveRedirects(ctx, r, results); err != nil {
+		return err
+	}
+	if !tor {
+		return nil
+	}
+	blocked := blockedURLs(r.scan.URLs, results)
+	switch len(blocked) {
+	case 0:
+		return nil
+	case len(r.scan.URLs):
+		r.blocked = append(r.blocked, reasonBlockedAtStart)
+		return &failure{reason: reasonBlockedAtStart, err: errBlockedAtStart}
+	}
+	r.blocked = append(r.blocked, "Blocked through Tor at the start: "+strings.Join(blocked, ", ")+".")
+	return s.recordBlocked(ctx, r)
+}
+
+// endProbe probes a Tor scan's start URLs again as it ends, while its scope
+// still names it, since a site can start blocking Tor mid-scan, a block the
+// scan itself set off may show on no run's answers, and Tor can stop. Each
+// blocked URL adds to the scan's blocked reason, and so does a probe that
+// failed. A stop of the worker meanwhile adds nothing.
+func (s *Service) endProbe(ctx context.Context, r *running) {
+	results, err := s.probe(ctx, r, egress.ProbeEnd)
+	switch {
+	case ctx.Err() != nil:
+		return
+	case err != nil:
+		slog.WarnContext(ctx, "cannot probe the start URLs as the scan ends", "scan_id", r.scan.ID, "error", err)
+		r.blocked = append(r.blocked, reasonEndProbe)
+		return
+	}
+	r.noteWalls(results)
+	if blocked := blockedURLs(r.scan.URLs, results); len(blocked) > 0 {
+		r.blocked = append(r.blocked, "Blocked through Tor at the end: "+strings.Join(blocked, ", ")+".")
+	}
+}
+
+// probe probes the scan's start URLs in round through its lane's egress, and
+// waits at most ProbeWait for the results.
+func (s *Service) probe(ctx context.Context, r *running, round egress.ProbeRound) ([]egress.ProbeResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.cfg.ProbeWait)
+	defer cancel()
+	slog.InfoContext(ctx, "probing the start URLs", "scan_id", r.scan.ID, "round", string(round), "urls", len(r.scan.URLs))
+	results, err := s.lanes[r.scan.Route].Probe.Probe(ctx, r.scan.ID, round, r.scan.URLs)
+	if err != nil {
+		return nil, fmt.Errorf("probe the %s URLs of scan %d: %w", round, r.scan.ID, err)
+	}
+	return results, nil
+}
+
+// recordBlocked records the blocked reason found so far, so the scan's page
+// shows it while the scan runs. A scan that vanished is errVanished. Any other
+// failure is logged and passed over, since the scan's end records the whole
+// reason again.
+func (s *Service) recordBlocked(ctx context.Context, r *running) error {
+	err := s.store.SetBlocked(ctx, r.scan.ID, strings.Join(r.blocked, " "))
+	switch {
+	case errors.Is(err, ErrNotFound):
+		return errVanished
+	case err != nil:
+		slog.WarnContext(ctx, "cannot record why the scan reads as blocked, its end tries again", "scan_id", r.scan.ID,
+			"error", err)
+	}
+	return nil
+}
+
+// saveRedirects keeps the start URLs' redirects to other sites among results
+// for the scan's end, and stores them at once, so the scan's page lists them
+// while it runs. A scan that vanished is errVanished. Any other failure is
+// logged and passed over, since the end stores them again.
+func (s *Service) saveRedirects(ctx context.Context, r *running, results []egress.ProbeResult) error {
+	r.redirects = offSiteRedirects(r.scan, results)
+	if len(r.redirects) == 0 {
+		return nil
+	}
+	slog.InfoContext(ctx, "start URLs redirect to other sites", "scan_id", r.scan.ID, "redirects", len(r.redirects))
+	err := s.store.SaveRefusals(ctx, r.scan.ID, r.redirects)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		return errVanished
+	case err != nil:
+		slog.WarnContext(ctx, "cannot store the start URLs' redirects to other sites, the scan's end tries again",
+			"scan_id", r.scan.ID, "error", err)
+	}
+	return nil
+}
+
+// offSiteRedirects are the redirects among results that lead one of sc's start
+// URLs off its site, as refusals that cut its coverage: a start URL whose
+// Location has a host on none of the registrable domains of sc's hosts
+// (domainOf), or a host that is not ASCII, which no stored host is and which
+// may spell a look-alike of one. Each names the host, the port the Location
+// names or its scheme implies, 0 for another scheme, and the start URL. A
+// Location without a host leads to no site.
+func offSiteRedirects(sc Scan, results []egress.ProbeResult) []Refused {
+	var out []Refused
+	for _, res := range results {
+		if res.Location == "" || !slices.Contains(sc.URLs, res.URL) {
+			continue
+		}
+		u, err := url.Parse(res.Location)
+		if err != nil || u.Hostname() == "" {
+			continue
+		}
+		host := finding.NormalizeHost(u.Hostname())
+		ascii := !strings.ContainsFunc(host, func(c rune) bool { return c > unicode.MaxASCII })
+		if ascii && slices.ContainsFunc(sc.Hosts, func(h string) bool { return domainOf(h) == domainOf(host) }) {
+			continue
+		}
+		// A port url.Parse accepted is digits. A Location that names no port,
+		// on a scheme schemePorts has no port for, leaves none, and the
+		// refusal names 0.
+		port := 0
+		if p, err := strconv.Atoi(cmp.Or(u.Port(), schemePorts[u.Scheme])); err == nil {
+			port = p
+		}
+		out = append(out, Refused{Host: host, Port: port, Reason: "the start URL " + res.URL + " redirects to this host"})
+	}
+	return out
+}
+
+// blockedURLs are the start URLs, urls, that results judge blocked, in the
+// order of urls.
+func blockedURLs(urls []string, results []egress.ProbeResult) []string {
+	var blocked []string
+	for _, u := range urls {
+		if slices.ContainsFunc(results, func(res egress.ProbeResult) bool { return res.URL == u && res.Blocked }) {
+			blocked = append(blocked, u)
+		}
+	}
+	return blocked
+}
+
+// noteWalls sets r.walled when results hold a start URL's answer with a
+// wall's status.
+func (r *running) noteWalls(results []egress.ProbeResult) {
+	for _, res := range results {
+		if slices.Contains(r.scan.URLs, res.URL) && slices.Contains(wallStatuses, res.Status) {
+			r.walled = true
+		}
+	}
+}
+
+// answersOf is what st, a run's final status, counts of the run's answers, and
+// nil when it counts none. Counts that cannot be, below zero, with more walls
+// than answers, or too many to take a share of, are logged and count as none:
+// no evidence either way.
+func answersOf(ctx context.Context, id int64, scanner string, st job.Status) *job.Answers {
+	if st.Observed == nil || st.Observed.Answers == nil {
+		return nil
+	}
+	a := *st.Observed.Answers
+	if a.Blocked < 0 || a.Blocked > a.Total || a.Total > math.MaxInt/100 {
+		slog.WarnContext(ctx, "the scanner's counts of its answers cannot be right, so they are no evidence",
+			"scan_id", id, "scanner", scanner, "total", a.Total, "blocked", a.Blocked)
+		return nil
+	}
+	return &a
+}
+
+// shareParts are the parts of the blocked reason for the runs whose answers
+// were walls at blockShare percent or more, in the runs' order: of at least
+// minShareAnswers answers, or of any number when every one was a wall and a
+// probe found a start URL answering with a wall's status. A run that counted
+// no answers, or too few, is no evidence either way, never a clean verdict:
+// the probes judge what its counts cannot.
+func (r *running) shareParts() []string {
+	var parts []string
+	for _, t := range r.tasks {
+		a := t.answers
+		if a == nil || a.Total == 0 || a.Blocked*100 < blockShare*a.Total {
+			continue
+		}
+		if a.Total < minShareAnswers && (a.Blocked < a.Total || !r.walled) {
+			continue
+		}
+		parts = append(parts, t.run.Scanner+" met a challenge, 403 or 429 in "+strconv.Itoa(a.Blocked*100/a.Total)+
+			"% of its "+strconv.Itoa(a.Total)+" answers.")
+	}
+	return parts
+}
