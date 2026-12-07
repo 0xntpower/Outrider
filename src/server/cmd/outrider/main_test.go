@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"outrider/internal/egress"
 	"outrider/internal/platform/buildinfo"
 	"outrider/internal/platform/db"
@@ -627,6 +629,104 @@ func TestMCPAnswersAHostTheGuardAdmits(t *testing.T) {
 		if resp.StatusCode != want {
 			t.Errorf("POST /mcp with Host %s = %d, want %d", host, resp.StatusCode, want)
 		}
+	}
+}
+
+// mcpSession connects an MCP client to /mcp on handler, served on loopback,
+// as an agent's client connects.
+func mcpSession(t *testing.T, handler http.Handler) *mcp.ClientSession {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	client := mcp.NewClient(&mcp.Implementation{Name: "outrider-test", Version: "1.0.0"}, nil)
+	transport := &mcp.StreamableClientTransport{Endpoint: srv.URL + "/mcp", DisableStandaloneSSE: true, MaxRetries: -1}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	session, err := client.Connect(ctx, transport, nil)
+	if err != nil {
+		t.Fatalf("connect to /mcp: %v", err)
+	}
+	t.Cleanup(func() {
+		// A stateless server holds no session, so the close says nothing
+		// about it.
+		_ = session.Close()
+	})
+	return session
+}
+
+// callTool calls the tool name with args, none when nil, and answers the one
+// text block of its result. A refusal fails the test.
+func callTool(t *testing.T, session *mcp.ClientSession, name string, args any) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+	if err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	if len(res.Content) != 1 {
+		t.Fatalf("%s answered %d content blocks, want 1", name, len(res.Content))
+	}
+	text, ok := res.Content[0].(*mcp.TextContent)
+	if !ok {
+		t.Fatalf("%s answered %T, want text", name, res.Content[0])
+	}
+	if res.IsError {
+		t.Fatalf("%s refused: %s", name, text.Text)
+	}
+	return text.Text
+}
+
+// status_view reads GET /api/v1/status through the server's own mux, so an
+// agent gets the version and Tor's readiness as the dashboard does.
+func TestStatusViewReadsTheStatusRoute(t *testing.T) {
+	session := mcpSession(t, testServer(t, slog.New(slog.DiscardHandler)).Handler)
+	// Tor's control socket is not there, so Tor is not ready.
+	want := `{"version":"` + buildinfo.Version + `","tor_ready":false}`
+	if got := callTool(t, session, "status_view", nil); got != want {
+		t.Fatalf("status_view = %s, want %s", got, want)
+	}
+}
+
+// queuedScan is the part of a scan's JSON that says how it will run.
+type queuedScan struct {
+	ID     int64  `json:"id"`
+	Level  string `json:"level"`
+	Route  string `json:"route"`
+	Status string `json:"status"`
+}
+
+// A safe scan_start sends the start route the route it always names, which
+// the route takes, and the scan is queued to go direct.
+func TestScanStartQueuesADirectScan(t *testing.T) {
+	handler := testServer(t, slog.New(slog.DiscardHandler)).Handler
+	session := mcpSession(t, handler)
+	saved := callTool(t, session, "site_change",
+		map[string]any{"action": "create", "name": "Shop", "urls": []string{"https://shop.example/"}})
+	var site struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(saved), &site); err != nil || site.ID == 0 {
+		t.Fatalf("site_change create = %s (%v), want the site", saved, err)
+	}
+
+	started := callTool(t, session, "scan_start", map[string]any{"site": site.ID})
+	var answer struct {
+		Scan queuedScan `json:"scan"`
+	}
+	want := queuedScan{Level: "safe", Route: "direct", Status: "queued"}
+	if err := json.Unmarshal([]byte(started), &answer); err != nil || answer.Scan.ID == 0 {
+		t.Fatalf("scan_start = %s (%v), want the scan", started, err)
+	}
+	want.ID = answer.Scan.ID
+	if answer.Scan != want {
+		t.Fatalf("scan_start started %+v, want %+v", answer.Scan, want)
+	}
+	// The scan is stored that way, as the API reads it back.
+	rec := serveLoopback(handler, http.MethodGet, "/api/v1/scans/"+strconv.FormatInt(want.ID, 10))
+	var stored queuedScan
+	if err := json.Unmarshal(rec.Body.Bytes(), &stored); rec.Code != http.StatusOK || err != nil || stored != want {
+		t.Fatalf("GET the scan = %d %s, want 200 with %+v", rec.Code, rec.Body, want)
 	}
 }
 
