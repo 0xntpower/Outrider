@@ -187,7 +187,7 @@ func (s *server) call(t tool) mcp.ToolHandler {
 }
 
 // answer is a tool's value as a result: its JSON as the text a model reads
-// and as the structured content a client parses.
+// and, when it is an object, as the structured content a client parses.
 func answer(name string, v any) (*mcp.CallToolResult, error) {
 	return answerWithin(name, v, "Narrow it with its own arguments.")
 }
@@ -207,18 +207,23 @@ func answerWithin(name string, v any, advice string) (*mcp.CallToolResult, error
 	if len(encoded) > resultBudget {
 		return overBudget(name, len(encoded), advice), nil
 	}
-	return &mcp.CallToolResult{
-		Content:           []mcp.Content{&mcp.TextContent{Text: string(encoded)}},
-		StructuredContent: json.RawMessage(encoded),
-	}, nil
+	res := &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(encoded)}}}
+	// MCP types structured content as an object, and a client that validates
+	// results refuses anything else, so an array, such as the site list, goes
+	// as text alone. The encoder writes no space before a value.
+	if bytes.HasPrefix(encoded, []byte("{")) {
+		res.StructuredContent = json.RawMessage(encoded)
+	}
+	return res, nil
 }
 
 // overBudget refuses an answer of size bytes, over resultBudget, with advice
 // on how to get it another way. Refused, never cut: a cut document is
-// well-formed and wrong.
+// well-formed and wrong. The size is rounded up, so a size over the budget
+// never reads as the budget.
 func overBudget(name string, size int, advice string) *mcp.CallToolResult {
 	return failure(fmt.Sprintf("%s answered %d KiB, over the %d KiB one call may return. %s",
-		name, size>>10, resultBudget>>10, advice))
+		name, (size+1023)>>10, resultBudget>>10, advice))
 }
 
 // failure is a refusal or an error the model reads. It is a result with

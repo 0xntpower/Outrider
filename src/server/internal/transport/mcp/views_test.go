@@ -26,8 +26,8 @@ var shop = site.Site{
 	CreatedAt: time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC),
 }
 
-// encoded is v's JSON as the API writes it.
-func encoded(t *testing.T, v any) string {
+// apiJSON is v's JSON as the API writes it.
+func apiJSON(t *testing.T, v any) string {
 	t.Helper()
 	b, err := json.Marshal(v)
 	if err != nil {
@@ -55,8 +55,8 @@ func scansOf(n int) []scan.Scan {
 func shopAPI(t *testing.T, n int) *fakeAPI {
 	t.Helper()
 	api := newFakeAPI(t)
-	api.answer("GET /api/v1/sites/3", http.StatusOK, encoded(t, shop))
-	api.answer("GET /api/v1/sites/3/scans", http.StatusOK, encoded(t, scansOf(n)))
+	api.answer("GET /api/v1/sites/3", http.StatusOK, apiJSON(t, shop))
+	api.answer("GET /api/v1/sites/3/scans", http.StatusOK, apiJSON(t, scansOf(n)))
 	return api
 }
 
@@ -67,8 +67,8 @@ type listedScans struct {
 	Offset int         `json:"offset"`
 }
 
-// viewed is the text of res, which must be an answer and not a refusal.
-func viewed(t *testing.T, res *mcp.CallToolResult) string {
+// viewAnswer is the text of res, which must be an answer and not a refusal.
+func viewAnswer(t *testing.T, res *mcp.CallToolResult) string {
 	t.Helper()
 	got := text(t, res)
 	if res.IsError {
@@ -77,8 +77,8 @@ func viewed(t *testing.T, res *mcp.CallToolResult) string {
 	return got
 }
 
-// refused is the text of res, which must be a refusal.
-func refused(t *testing.T, res *mcp.CallToolResult) string {
+// viewRefusal is the text of res, which must be a refusal.
+func viewRefusal(t *testing.T, res *mcp.CallToolResult) string {
 	t.Helper()
 	got := text(t, res)
 	if !res.IsError {
@@ -134,9 +134,9 @@ func TestSitesViewListsTheSites(t *testing.T) {
 		ID: 4, Name: "blog", URLs: []string{"https://blog.example/"}, Hosts: []string{"blog.example"},
 		CreatedAt: time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC),
 	}
-	sites := encoded(t, []site.Site{blog, shop})
+	sites := apiJSON(t, []site.Site{blog, shop})
 	api.answer("GET /api/v1/sites", http.StatusOK, sites)
-	if got := viewed(t, callTool(t, connect(t, api), "sites_view", nil)); got != sites {
+	if got := viewAnswer(t, callTool(t, connect(t, api), "sites_view", nil)); got != sites {
 		t.Fatalf("sites_view = %s, want the list route's %s", got, sites)
 	}
 	want := []apiRequest{{method: http.MethodGet, path: "/api/v1/sites"}}
@@ -147,8 +147,8 @@ func TestSitesViewListsTheSites(t *testing.T) {
 
 func TestSitesViewReadsOneSiteWithItsScans(t *testing.T) {
 	api := shopAPI(t, 25)
-	got := viewed(t, callTool(t, connect(t, api), "sites_view", map[string]any{"site": 3}))
-	want := encoded(t, struct {
+	got := viewAnswer(t, callTool(t, connect(t, api), "sites_view", map[string]any{"site": 3}))
+	want := apiJSON(t, struct {
 		Site site.Site `json:"site"`
 		listedScans
 	}{shop, listedScans{Scans: scansOf(25)[:20], Total: 25, Offset: 0}})
@@ -165,7 +165,7 @@ func TestScansViewNeedsASiteOrAScan(t *testing.T) {
 	api := newFakeAPI(t)
 	session := connect(t, api)
 	for _, args := range []map[string]any{{}, {"site": 3, "scan": 7}} {
-		if got := refused(t, callTool(t, session, "scans_view", args)); !strings.Contains(got, "one of the two") {
+		if got := viewRefusal(t, callTool(t, session, "scans_view", args)); !strings.Contains(got, "one of the two") {
 			t.Errorf("scans_view(%v) says %q, want it to name one of the two", args, got)
 		}
 	}
@@ -176,7 +176,7 @@ func TestScansViewRefusesAnOffsetItCannotUse(t *testing.T) {
 	api := newFakeAPI(t)
 	session := connect(t, api)
 	for _, args := range []map[string]any{{"site": 3, "offset": -1}, {"scan": 7, "offset": 20}} {
-		if got := refused(t, callTool(t, session, "scans_view", args)); !strings.Contains(got, "offset") {
+		if got := viewRefusal(t, callTool(t, session, "scans_view", args)); !strings.Contains(got, "offset") {
 			t.Errorf("scans_view(%v) says %q, want it to name offset", args, got)
 		}
 	}
@@ -194,15 +194,15 @@ func TestScansViewPagesASitesScans(t *testing.T) {
 		{20, all[20:]},
 		{40, []scan.Scan{}},
 	} {
-		got := viewed(t, callTool(t, session, "scans_view", map[string]any{"site": 3, "offset": c.offset}))
-		if want := encoded(t, listedScans{Scans: c.scans, Total: 25, Offset: c.offset}); got != want {
+		got := viewAnswer(t, callTool(t, session, "scans_view", map[string]any{"site": 3, "offset": c.offset}))
+		if want := apiJSON(t, listedScans{Scans: c.scans, Total: 25, Offset: c.offset}); got != want {
 			t.Errorf("scans_view of site 3 from %d =\n%s\nwant\n%s", c.offset, got, want)
 		}
 	}
 }
 
-// exit is a Tor exit as Plan B's scan view lists it.
-type exit struct {
+// torExit is a Tor exit as Plan B's scan view lists it.
+type torExit struct {
 	Fingerprint string `json:"fingerprint"`
 	Nickname    string `json:"nickname"`
 	Address     string `json:"address"`
@@ -213,15 +213,15 @@ type exit struct {
 // unread, so they reach the agent all the same.
 type torView struct {
 	scan.View
-	Route              string `json:"route"`
-	BlockedWarning     bool   `json:"blocked_warning"`
-	BlockedReason      string `json:"blocked_reason"`
-	CertificateChanged bool   `json:"certificate_changed"`
-	Exits              []exit `json:"exits"`
+	Route              string    `json:"route"`
+	BlockedWarning     bool      `json:"blocked_warning"`
+	BlockedReason      string    `json:"blocked_reason"`
+	CertificateChanged bool      `json:"certificate_changed"`
+	Exits              []torExit `json:"exits"`
 }
 
 func TestScansViewPassesTheScanThrough(t *testing.T) {
-	view := encoded(t, torView{
+	view := apiJSON(t, torView{
 		Scan:               scansOf(7)[0],
 		Refusals:           []scan.Refused{{Host: "shop.example", Port: 8443, Reason: egress.ReasonPort}},
 		ThirdParty:         []scan.Refused{{Host: "fonts.example.net", Port: 443, Reason: egress.ReasonOutOfScope}},
@@ -230,13 +230,13 @@ func TestScansViewPassesTheScanThrough(t *testing.T) {
 		BlockedWarning:     true,
 		BlockedReason:      "the site challenged Tor",
 		CertificateChanged: true,
-		Exits:              []exit{{Fingerprint: "9695DFC35FFEB861329B9F1AB04C46397020CE31", Nickname: "relay7", Address: "192.0.2.7"}},
+		Exits:              []torExit{{Fingerprint: "9695DFC35FFEB861329B9F1AB04C46397020CE31", Nickname: "relay7", Address: "192.0.2.7"}},
 	})
 	api := newFakeAPI(t)
 	api.answer("GET /api/v1/scans/7", http.StatusOK, view)
 	res := callTool(t, connect(t, api), "scans_view", map[string]any{"scan": 7})
 	// The text is the structured content's own bytes on the wire.
-	if got := viewed(t, res); got != view {
+	if got := viewAnswer(t, res); got != view {
 		t.Fatalf("scans_view of scan 7 =\n%s\nwant the API's view\n%s", got, view)
 	}
 	// The client decodes the structured content into a map, so it is
@@ -260,9 +260,9 @@ func TestScansViewPassesTheScanThrough(t *testing.T) {
 	}
 }
 
-// stored is a finding of rule on shop.example at severity, seen at n
+// storedFinding is a finding of rule on shop.example at severity, seen at n
 // places, two of which it lists.
-func stored(id int64, rule string, severity finding.Severity, n int) finding.Stored {
+func storedFinding(id int64, rule string, severity finding.Severity, n int) finding.Stored {
 	f := finding.Finding{
 		Scanner: "zap", RuleID: rule, Host: "shop.example", Title: "Rule " + rule, Severity: severity,
 		Description: "What rule " + rule + " found.", Solution: "How to fix it.",
@@ -276,20 +276,20 @@ func stored(id int64, rule string, severity finding.Severity, n int) finding.Sto
 	return finding.Stored{ID: id, Finding: f, Fingerprint: f.Fingerprint()}
 }
 
-// marked is scan 7's findings in these tests: a plain one, a new one, a
-// dismissed one and an unknown one, against the baseline, scan 6, and one
-// the scan fixed. Each counts more locations than it lists.
-func marked() scan.FindingsView {
+// scan7Findings is scan 7's findings in these tests: a plain one, a new
+// one, a dismissed one and an unknown one, against the baseline, scan 6, and
+// one the scan fixed. Each counts more locations than it lists.
+func scan7Findings() scan.FindingsView {
 	return scan.FindingsView{
 		HasBaseline:    true,
 		BaselineScanID: 6,
 		Findings: []scan.MarkedFinding{
-			{Stored: stored(1, "plain", finding.Critical, 3)},
-			{Stored: stored(2, "fresh", finding.High, 5), New: true},
-			{Stored: stored(3, "accepted", finding.Medium, 2), Dismissed: true, DismissalReason: "behind a VPN"},
-			{Stored: stored(4, "unsure", finding.Low, 7), Unknown: true},
+			{Stored: storedFinding(1, "plain", finding.Critical, 3)},
+			{Stored: storedFinding(2, "fresh", finding.High, 5), New: true},
+			{Stored: storedFinding(3, "accepted", finding.Medium, 2), Dismissed: true, DismissalReason: "behind a VPN"},
+			{Stored: storedFinding(4, "unsure", finding.Low, 7), Unknown: true},
 		},
-		Fixed:          []finding.Stored{stored(5, "gone", finding.Info, 4)},
+		Fixed:          []finding.Stored{storedFinding(5, "gone", finding.Info, 4)},
 		DismissedCount: 1,
 	}
 }
@@ -298,12 +298,12 @@ func marked() scan.FindingsView {
 func findingsAPI(t *testing.T, v scan.FindingsView) *fakeAPI {
 	t.Helper()
 	api := newFakeAPI(t)
-	api.answer("GET /api/v1/scans/7/findings", http.StatusOK, encoded(t, v))
+	api.answer("GET /api/v1/scans/7/findings", http.StatusOK, apiJSON(t, v))
 	return api
 }
 
-// row is one row of findings_view's list as an agent reads it.
-type row struct {
+// listedRow is one row of findings_view's list as an agent reads it.
+type listedRow struct {
 	Fingerprint     string `json:"fingerprint"`
 	Scanner         string `json:"scanner"`
 	RuleID          string `json:"rule_id"`
@@ -318,32 +318,32 @@ type row struct {
 	DismissalReason string `json:"dismissal_reason"`
 }
 
-// rowOf is st's row, unmarked.
-func rowOf(st finding.Stored) row {
-	return row{
+// listedRowOf is st's row, unmarked.
+func listedRowOf(st finding.Stored) listedRow {
+	return listedRow{
 		Fingerprint: st.Fingerprint, Scanner: st.Scanner, RuleID: st.RuleID, Host: st.Host, Title: st.Title,
 		Severity: st.Severity.String(), LocationCount: st.LocationCount, Partial: st.Partial,
 	}
 }
 
-// listed is findings_view's list as an agent reads it.
-type listed struct {
-	HasBaseline    bool   `json:"has_baseline"`
-	BaselineScanID int64  `json:"baseline_scan_id"`
-	DismissedCount int    `json:"dismissed_count"`
-	Filter         string `json:"filter"`
-	Findings       []row  `json:"findings"`
+// listedFindings is findings_view's list as an agent reads it.
+type listedFindings struct {
+	HasBaseline    bool        `json:"has_baseline"`
+	BaselineScanID int64       `json:"baseline_scan_id"`
+	DismissedCount int         `json:"dismissed_count"`
+	Filter         string      `json:"filter"`
+	Findings       []listedRow `json:"findings"`
 }
 
 // listFindings calls findings_view with args and reads its list, which must
 // hold no location.
-func listFindings(t *testing.T, session *mcp.ClientSession, args map[string]any) listed {
+func listFindings(t *testing.T, session *mcp.ClientSession, args map[string]any) listedFindings {
 	t.Helper()
-	raw := viewed(t, callTool(t, session, "findings_view", args))
+	raw := viewAnswer(t, callTool(t, session, "findings_view", args))
 	if strings.Contains(raw, `"locations"`) || strings.Contains(raw, "https://shop.example/a") {
 		t.Fatalf("findings_view(%v) lists locations: %s", args, raw)
 	}
-	var got listed
+	var got listedFindings
 	if err := json.Unmarshal([]byte(raw), &got); err != nil {
 		t.Fatalf("decode findings_view(%v): %v", args, err)
 	}
@@ -351,23 +351,23 @@ func listFindings(t *testing.T, session *mcp.ClientSession, args map[string]any)
 }
 
 func TestFindingsViewFilters(t *testing.T) {
-	v := marked()
+	v := scan7Findings()
 	session := connect(t, findingsAPI(t, v))
-	plain, fresh, accepted, unsure := rowOf(v.Findings[0].Stored), rowOf(v.Findings[1].Stored),
-		rowOf(v.Findings[2].Stored), rowOf(v.Findings[3].Stored)
+	plain, fresh, accepted, unsure := listedRowOf(v.Findings[0].Stored), listedRowOf(v.Findings[1].Stored),
+		listedRowOf(v.Findings[2].Stored), listedRowOf(v.Findings[3].Stored)
 	fresh.New = true
 	accepted.Dismissed, accepted.DismissalReason = true, "behind a VPN"
 	unsure.Unknown = true
-	open := []row{plain, fresh, unsure}
+	open := []listedRow{plain, fresh, unsure}
 	for _, c := range []struct {
 		filter, want string
-		rows         []row
+		rows         []listedRow
 	}{
 		{"", "open", open},
 		{"open", "open", open},
-		{"new", "new", []row{fresh}},
-		{"dismissed", "dismissed", []row{accepted}},
-		{"fixed", "fixed", []row{rowOf(v.Fixed[0])}},
+		{"new", "new", []listedRow{fresh}},
+		{"dismissed", "dismissed", []listedRow{accepted}},
+		{"fixed", "fixed", []listedRow{listedRowOf(v.Fixed[0])}},
 	} {
 		args := map[string]any{"scan": 7}
 		if c.filter != "" {
@@ -384,12 +384,12 @@ func TestFindingsViewFilters(t *testing.T) {
 }
 
 func TestFindingsViewMinSeverity(t *testing.T) {
-	v := marked()
+	v := scan7Findings()
 	session := connect(t, findingsAPI(t, v))
-	plain, fresh := rowOf(v.Findings[0].Stored), rowOf(v.Findings[1].Stored)
+	plain, fresh := listedRowOf(v.Findings[0].Stored), listedRowOf(v.Findings[1].Stored)
 	fresh.New = true
 	got := listFindings(t, session, map[string]any{"scan": 7, "min_severity": "high"})
-	if want := []row{plain, fresh}; !slices.Equal(got.Findings, want) {
+	if want := []listedRow{plain, fresh}; !slices.Equal(got.Findings, want) {
 		t.Errorf("findings_view at high and above lists\n%+v\nwant\n%+v", got.Findings, want)
 	}
 	// The scan fixed an info finding, which low leaves out too.
@@ -400,28 +400,28 @@ func TestFindingsViewMinSeverity(t *testing.T) {
 }
 
 func TestFindingsViewReadsOneFindingWhole(t *testing.T) {
-	v := marked()
+	v := scan7Findings()
 	session := connect(t, findingsAPI(t, v))
-	one := viewed(t, callTool(t, session, "findings_view", map[string]any{"scan": 7, "fingerprint": v.Findings[2].Fingerprint}))
-	if want := encoded(t, v.Findings[2]); one != want {
+	one := viewAnswer(t, callTool(t, session, "findings_view", map[string]any{"scan": 7, "fingerprint": v.Findings[2].Fingerprint}))
+	if want := apiJSON(t, v.Findings[2]); one != want {
 		t.Errorf("findings_view of one finding =\n%s\nwant it whole\n%s", one, want)
 	}
-	gone := viewed(t, callTool(t, session, "findings_view", map[string]any{"scan": 7, "fingerprint": v.Fixed[0].Fingerprint}))
+	gone := viewAnswer(t, callTool(t, session, "findings_view", map[string]any{"scan": 7, "fingerprint": v.Fixed[0].Fingerprint}))
 	fixed := struct {
 		finding.Stored
 		Fixed bool `json:"fixed"`
 	}{v.Fixed[0], true}
-	if want := encoded(t, fixed); gone != want {
+	if want := apiJSON(t, fixed); gone != want {
 		t.Errorf("findings_view of a fixed finding =\n%s\nwant it whole, marked fixed\n%s", gone, want)
 	}
 
 	missing := strings.Repeat("0", 64)
-	says := refused(t, callTool(t, session, "findings_view", map[string]any{"scan": 7, "fingerprint": missing}))
+	says := viewRefusal(t, callTool(t, session, "findings_view", map[string]any{"scan": 7, "fingerprint": missing}))
 	if !strings.Contains(says, missing) || !strings.Contains(says, "scan 7") {
 		t.Errorf("findings_view of an unknown fingerprint says %q, want it to name the fingerprint and scan 7", says)
 	}
 	// One finding is read whole, so a filter would narrow nothing.
-	says = refused(t, callTool(t, session, "findings_view",
+	says = viewRefusal(t, callTool(t, session, "findings_view",
 		map[string]any{"scan": 7, "fingerprint": v.Findings[0].Fingerprint, "filter": "new"}))
 	if !strings.Contains(says, "filter") {
 		t.Errorf("findings_view of a fingerprint with a filter says %q, want it to name filter", says)
@@ -438,7 +438,7 @@ func TestFindingsViewRefusesUnknownValues(t *testing.T) {
 		{map[string]any{"scan": 7, "filter": "all"}, []string{`"all"`, "open, new, dismissed or fixed"}},
 		{map[string]any{"scan": 7, "min_severity": "severe"}, []string{`"severe"`, "info, low, medium, high or critical"}},
 	} {
-		got := refused(t, callTool(t, session, "findings_view", c.args))
+		got := viewRefusal(t, callTool(t, session, "findings_view", c.args))
 		for _, w := range c.want {
 			if !strings.Contains(got, w) {
 				t.Errorf("findings_view(%v) says %q, want %q in it", c.args, got, w)
@@ -451,12 +451,12 @@ func TestFindingsViewRefusesUnknownValues(t *testing.T) {
 func TestFindingsViewOverBudgetSaysHowToNarrow(t *testing.T) {
 	v := scan.FindingsView{Findings: make([]scan.MarkedFinding, 0, 600), Fixed: []finding.Stored{}}
 	for i := range 600 {
-		st := stored(int64(i+1), "rule-"+strconv.Itoa(i), finding.Medium, 1)
+		st := storedFinding(int64(i+1), "rule-"+strconv.Itoa(i), finding.Medium, 1)
 		st.Title = strings.Repeat("t", 200)
 		v.Findings = append(v.Findings, scan.MarkedFinding{Stored: st})
 	}
 	res := callTool(t, connect(t, findingsAPI(t, v)), "findings_view", map[string]any{"scan": 7})
-	got := refused(t, res)
+	got := viewRefusal(t, res)
 	for _, w := range []string{"64 KiB", "min_severity", "filter"} {
 		if !strings.Contains(got, w) {
 			t.Errorf("findings_view over the budget says %q, want %q in it", got, w)
@@ -483,7 +483,7 @@ func exportAPI(t *testing.T, page string) *fakeAPI {
 func TestScanExportAnswersTheReport(t *testing.T) {
 	const report = "<!doctype html><html><head><title>shop, scan 7</title></head><body><h1>shop</h1></body></html>"
 	res := callTool(t, connect(t, exportAPI(t, report)), "scan_export", map[string]any{"scan": 7})
-	if got := viewed(t, res); got != report {
+	if got := viewAnswer(t, res); got != report {
 		t.Fatalf("scan_export = %q, want the export route's %q", got, report)
 	}
 	if res.StructuredContent != nil {
@@ -493,7 +493,7 @@ func TestScanExportAnswersTheReport(t *testing.T) {
 
 func TestScanExportOverBudgetSaysWhereToDownload(t *testing.T) {
 	res := callTool(t, connect(t, exportAPI(t, strings.Repeat("a", 70<<10))), "scan_export", map[string]any{"scan": 7})
-	got := refused(t, res)
+	got := viewRefusal(t, res)
 	for _, w := range []string{"70 KiB", "/api/v1/scans/7/export", "Export report"} {
 		if !strings.Contains(got, w) {
 			t.Errorf("scan_export over the budget says %q, want %q in it", got, w)
@@ -501,5 +501,40 @@ func TestScanExportOverBudgetSaysWhereToDownload(t *testing.T) {
 	}
 	if strings.Contains(got, strings.Repeat("a", 16)) {
 		t.Errorf("the refusal carries the report: %.100q", got)
+	}
+}
+
+// MCP types structured content as an object, and a client that validates
+// results, as the TypeScript SDK's does, refuses an array. So an answer that
+// is an array, the site list, carries its text alone, and every other view's
+// answer carries its object.
+func TestStructuredContentIsAnObjectOrAbsent(t *testing.T) {
+	v := scan7Findings()
+	api := shopAPI(t, 25)
+	api.answer("GET /api/v1/status", http.StatusOK, statusJSON)
+	api.answer("GET /api/v1/sites", http.StatusOK, apiJSON(t, []site.Site{shop}))
+	api.answer("GET /api/v1/scans/7", http.StatusOK,
+		apiJSON(t, scan.View{Scan: scansOf(7)[0], Refusals: []scan.Refused{}, ThirdParty: []scan.Refused{}}))
+	api.answer("GET /api/v1/scans/7/findings", http.StatusOK, apiJSON(t, v))
+	session := connect(t, api)
+	for _, c := range []struct {
+		tool   string
+		args   map[string]any
+		object bool
+	}{
+		{"sites_view", map[string]any{}, false},
+		{"status_view", map[string]any{}, true},
+		{"sites_view", map[string]any{"site": 3}, true},
+		{"scans_view", map[string]any{"site": 3}, true},
+		{"scans_view", map[string]any{"scan": 7}, true},
+		{"findings_view", map[string]any{"scan": 7}, true},
+		{"findings_view", map[string]any{"scan": 7, "fingerprint": v.Findings[0].Fingerprint}, true},
+	} {
+		res := callTool(t, session, c.tool, c.args)
+		viewAnswer(t, res)
+		_, isObject := res.StructuredContent.(map[string]any)
+		if isObject != c.object || (!c.object && res.StructuredContent != nil) {
+			t.Errorf("%s(%v) carries structured content %T, want an object: %v", c.tool, c.args, res.StructuredContent, c.object)
+		}
 	}
 }
