@@ -47,8 +47,8 @@ type socksConn struct {
 // fakeSOCKS is a SOCKS5 server on loopback that stands in for Tor. It demands
 // user name and password authentication, records every CONNECT, and either
 // refuses it with reply 5 or connects it to its upstream and pipes bytes both
-// ways. It refuses until forwardTo names an upstream. Its methods are safe for
-// concurrent use.
+// ways. It refuses until forwardTo names an upstream, and the CONNECTs
+// refuseFirst counts after that. Its methods are safe for concurrent use.
 type fakeSOCKS struct {
 	t    *testing.T
 	ln   net.Listener
@@ -57,6 +57,8 @@ type fakeSOCKS struct {
 
 	mu       sync.Mutex
 	upstream string
+	// refusing is how many more CONNECTs to refuse before forwarding.
+	refusing int
 	accepted int
 	conns    []*socksConn
 	live     map[net.Conn]struct{}
@@ -87,6 +89,13 @@ func (s *fakeSOCKS) forwardTo(upstream string) {
 }
 
 func (s *fakeSOCKS) refuse() { s.forwardTo("") }
+
+// refuseFirst refuses the next n CONNECTs, then forwards again.
+func (s *fakeSOCKS) refuseFirst(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refusing = n
+}
 
 // seen returns how many connections the fake accepted and the CONNECT each
 // carried.
@@ -168,6 +177,10 @@ func (s *fakeSOCKS) serve(conn net.Conn) {
 	s.mu.Lock()
 	s.conns = append(s.conns, c)
 	upstream := s.upstream
+	if s.refusing > 0 {
+		s.refusing--
+		upstream = ""
+	}
 	s.mu.Unlock()
 	if upstream == "" {
 		conn.Write(socksReply(socksRefused))

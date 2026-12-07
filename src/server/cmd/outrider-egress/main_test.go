@@ -10,6 +10,9 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -305,4 +308,71 @@ func TestHealthcheckExitsOneOnABadListenAddress(t *testing.T) {
 	if got := healthcheck(t.Context(), getenv, &out); got != 1 {
 		t.Fatalf("exit = %d, want 1", got)
 	}
+}
+
+// closedPort is an address on loopback where nothing listens.
+func closedPort(t *testing.T) netip.AddrPort {
+	t.Helper()
+	ln := listen(t)
+	addr := ln.Addr().(*net.TCPAddr).AddrPort()
+	ln.Close()
+	return addr
+}
+
+// serveProbes serves the proxy cfg describes under scope, asks for the start
+// probe of url as the server does, and wants it blocked with reason, since
+// nothing answers. Then it wants serve, probes and all, to stop once its
+// context ends.
+func serveProbes(t *testing.T, cfg config, scope egress.Scope, url, reason string) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg.scopeFile = filepath.Join(dir, "scope", "scope.json")
+	cfg.logDir = filepath.Join(dir, "log")
+	for _, d := range []string{filepath.Dir(cfg.scopeFile), cfg.logDir} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := egress.WriteScope(cfg.scopeFile, scope); err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.DiscardHandler)
+	proxy, ln := newProxy(cfg, logger), listen(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	exit := make(chan int, 1)
+	go func() { exit <- serve(ctx, logger, proxy, ln) }()
+
+	probeCtx, probeCancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer probeCancel()
+	files := egress.ProbeFile{Dir: filepath.Dir(cfg.scopeFile), LogDir: cfg.logDir, Poll: 10 * time.Millisecond}
+	results, err := files.Probe(probeCtx, scope.ScanID, egress.ProbeStart, []string{url})
+	want := []egress.ProbeResult{{URL: url, Blocked: true, Reason: reason}}
+	if err != nil || !reflect.DeepEqual(results, want) {
+		t.Fatalf("Probe = %+v, %v, want %+v", results, err, want)
+	}
+
+	cancel()
+	select {
+	case code := <-exit:
+		if code != 0 {
+			t.Fatalf("serve exit = %d, want 0", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not return, with its probes, after its context ended")
+	}
+}
+
+func TestTorModeServesProbes(t *testing.T) {
+	serveProbes(t, config{mode: modeTor, torSOCKS: closedPort(t)},
+		egress.Scope{ScanID: 7, Hosts: []string{"site.example"}, Ports: []int{443}, Isolation: "6f1d0c3a9be24e57"},
+		"https://site.example/", "no answer through Tor")
+}
+
+// Plan A R28: the direct egress serves probes too.
+func TestDirectModeServesProbes(t *testing.T) {
+	port := closedPort(t)
+	serveProbes(t, config{mode: modeDirect, testAllow: netip.MustParsePrefix("127.0.0.0/8")},
+		egress.Scope{ScanID: 7, Hosts: []string{"127.0.0.1"}, Ports: []int{int(port.Port())}},
+		"https://"+port.String()+"/", "no answer")
 }

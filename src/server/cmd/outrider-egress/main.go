@@ -7,8 +7,10 @@
 // (default /log). OUTRIDER_EGRESS_MODE is direct (the default), where it
 // resolves each host and connects to it, or tor, where it resolves nothing
 // and connects only to Tor's SOCKS port at OUTRIDER_EGRESS_TOR_SOCKS, an IP
-// address and port that Tor mode requires and direct mode refuses.
-// OUTRIDER_EGRESS_TEST_ALLOW_CIDR, which only a test sets,
+// address and port that Tor mode requires and direct mode refuses. In both
+// modes it answers the server's probe requests, probe.json beside the scope
+// file, by fetching the scan's start URLs and writing the verdicts to the log
+// directory. OUTRIDER_EGRESS_TEST_ALLOW_CIDR, which only a test sets,
 // admits one CIDR of addresses that are not public. OUTRIDER_LOG_LEVEL
 // (debug, info, warn or error, default info) sets the level of its JSON log
 // on stderr. `outrider-egress healthcheck` probes that proxy and exits 0 when
@@ -33,6 +35,7 @@ import (
 	"outrider/internal/platform/buildinfo"
 	"outrider/internal/platform/httpserve"
 	"outrider/internal/platform/logging"
+	"outrider/internal/platform/safego"
 )
 
 const (
@@ -55,6 +58,8 @@ const (
 	// shutdownTimeout bounds the drain after a signal. A request still
 	// running then is cut off.
 	shutdownTimeout = 15 * time.Second
+	// probePoll is how often egress looks for the server's probe request.
+	probePoll = time.Second
 )
 
 func main() {
@@ -198,7 +203,30 @@ func runServer(ctx context.Context, getenv func(string) string) int {
 		started = append(started, "tor_socks", cfg.torSOCKS.String())
 	}
 	logger.InfoContext(ctx, "outrider-egress starting", started...)
-	return httpserve.Serve(ctx, logger, newServer(logger, newProxy(cfg, logger)), ln, shutdownTimeout)
+	return serve(ctx, logger, newProxy(cfg, logger), ln)
+}
+
+// serve runs proxy on ln, with its probes beside it, until ctx is cancelled,
+// or until either stops on its own, which stops the other. It returns once
+// the server has drained and the probes have stopped: 0 when both stopped
+// cleanly, and 1 otherwise.
+func serve(ctx context.Context, logger *slog.Logger, proxy *egress.Proxy, ln net.Listener) int {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	probes := safego.Go(func() error {
+		// RunProbes returns only once ctx ends, so probes that stop sooner have
+		// panicked. Egress stops with them, and its restart brings them back,
+		// rather than leave the server waiting on probes nothing answers.
+		defer stop()
+		return proxy.RunProbes(ctx, probePoll)
+	})
+	code := httpserve.Serve(ctx, logger, newServer(logger, proxy), ln, shutdownTimeout)
+	stop()
+	if err := <-probes; err != nil {
+		logger.ErrorContext(ctx, "the start URL probes failed", "error", err)
+		return 1
+	}
+	return code
 }
 
 // newProxy builds the proxy cfg describes. In Tor mode it has no Resolver and
