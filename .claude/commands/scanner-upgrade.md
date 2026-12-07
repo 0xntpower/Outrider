@@ -294,9 +294,10 @@ For each scanner that moves:
      new release's source. When upstream bounds a call the patch bounds,
      with a deadline of its own or the same one, drop that hunk's deadline,
      but keep its `browser.OutriderDeadline` report where upstream's
-     deadline fires: the katana step's `Short` reads those reports from the
-     job's work directory, and a crawl that gives up on a page without one
-     reads as whole. Delete the patch, its `COPY` and its `git apply` only
+     deadline fires, behind the same `browser.OwnDeadline` check, so the
+     crawl's own duration ending reports nothing: the katana step's `Short`
+     reads those reports from the job's work directory, and a crawl that
+     gives up on a page without one reads as whole. Delete the patch, its `COPY` and its `git apply` only
      once upstream reports each of them in a way the adapter reads. The
      contract test below must then still pass five times in a row at Attack,
      since the stall the patch fixed showed in about one run of three.
