@@ -347,9 +347,10 @@ func checkLogout(urls []string) error {
 	if len(out) == 0 {
 		return nil
 	}
-	return invalid("A scan with a session never requests a URL with logout, logoff, signout or signoff in a path " +
-		"segment or query value, and the site has start URLs with one: " + strings.Join(out, ", ") +
-		". Change them, or start the scan without a session.")
+	return invalid("A scan with a session never requests a URL with logout, logoff, signout or signoff, or a " +
+		"variant such as log-out or sign_out, in a path segment or query value, percent-escaped or not, and the " +
+		"site has start URLs with one: " + strings.Join(out, ", ") + ". Change them, or start the scan without a " +
+		"session.")
 }
 
 // enqueue queues the scan, and holds a session scan's session for the
@@ -453,8 +454,9 @@ func (s *Service) Recover(ctx context.Context) error {
 	return nil
 }
 
-// checkLanes names every route lanes holds no lane for, and every lane
-// without a scope or a proxy.
+// checkLanes names every route lanes holds no lane for, every lane without a
+// scope or a proxy, and the two lanes when they name one proxy, which would
+// send one route's jobs to the other's egress.
 func checkLanes(lanes map[Route]Lane) error {
 	var errs []error
 	for r := RouteDirect; r <= RouteTor; r++ {
@@ -467,6 +469,9 @@ func checkLanes(lanes map[Route]Lane) error {
 		case l.Proxy == "":
 			errs = append(errs, fmt.Errorf("the scan service's %v lane has no proxy", r))
 		}
+	}
+	if direct, tor := lanes[RouteDirect].Proxy, lanes[RouteTor].Proxy; direct != "" && direct == tor {
+		errs = append(errs, fmt.Errorf("the scan service's direct and tor lanes share the proxy %s", direct))
 	}
 	return errors.Join(errs...)
 }

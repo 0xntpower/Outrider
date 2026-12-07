@@ -96,8 +96,8 @@ var limits = map[limitKey]Limits{
 	// fuzzing that use their whole shares leave, so a site at 8 a second
 	// still finishes it. When the crawl found nothing to fuzz, nuclei's run
 	// gets the fuzzing's time too. A step after the crawl that runs out of
-	// its share times the job out with its findings partial. feroxbuster's
-	// Attack job runs up to four hours, so this one makes no scan longer.
+	// its share times the job out with its findings partial. ZAP's Attack job
+	// has 2 hours a start URL, so this one makes no scan longer.
 	{scanner: "nuclei", level: job.Attack, route: RouteDirect}: {Deadline: 90 * time.Minute, Rate: gentle, PerStartURL: true},
 	// testssl.sh runs the same checks at both levels, about 105 s for one
 	// host on the test target, and tests a job's hosts and ports one after

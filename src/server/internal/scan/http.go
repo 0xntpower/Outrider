@@ -2,6 +2,7 @@ package scan
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"mime"
@@ -19,14 +20,17 @@ import (
 // Outrider's.
 const exportPolicy = report.ContentSecurityPolicy + "; sandbox"
 
-// startBody is the body of a scan's start. Level and Route are text, so a
-// level or route that does not parse reaches Start unset, and the owner gets
-// Start's message. Route is nil when the body has none, which means direct.
+// startBody is the body of a scan's start. Level is text, so a level that
+// does not parse reaches Start unset, and the owner gets Start's message.
+// Route is the route's JSON as it came, nil when the body has none, which
+// means direct. Anything else but "direct" or "tor", null and a number
+// included, reaches Start unset, so a client's bug never sends a scan meant
+// for Tor from the host's own address.
 type startBody struct {
-	Level         string      `json:"level"`
-	Route         *string     `json:"route"`
-	ConfirmAttack bool        `json:"confirm_attack"`
-	Headers       job.Headers `json:"headers"`
+	Level         string          `json:"level"`
+	Route         json.RawMessage `json:"route"`
+	ConfirmAttack bool            `json:"confirm_attack"`
+	Headers       job.Headers     `json:"headers"`
 }
 
 // handler serves the scan API from the service. version is Outrider's, which
@@ -97,8 +101,11 @@ func (h handler) start(w http.ResponseWriter, r *http.Request) {
 	route := RouteDirect
 	if body.Route != nil {
 		route = 0
-		if rt, err := ParseRoute(*body.Route); err == nil {
-			route = rt
+		var text string
+		if json.Unmarshal(body.Route, &text) == nil {
+			if rt, err := ParseRoute(text); err == nil {
+				route = rt
+			}
 		}
 	}
 	started, err := h.svc.Start(r.Context(), siteID, level, route, body.ConfirmAttack, body.Headers)

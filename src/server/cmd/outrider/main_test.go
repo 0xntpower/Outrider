@@ -82,6 +82,35 @@ func TestLoadConfigReadsTheEnvironment(t *testing.T) {
 	}
 }
 
+// The two routes share no scope directory, log directory or proxy, so
+// neither egress can be handed the other route's scope, refusals or requests.
+// Two spellings of one proxy are one proxy.
+func TestLoadConfigRefusesRoutesThatShare(t *testing.T) {
+	cases := []struct {
+		name string
+		vars map[string]string
+		want []string
+	}{
+		{"one scope directory", map[string]string{
+			"OUTRIDER_SCOPE_FILE": "/scope/scope.json", "OUTRIDER_TOR_SCOPE_FILE": "/scope/tor.json",
+		}, []string{"OUTRIDER_SCOPE_FILE", "OUTRIDER_TOR_SCOPE_FILE", "/scope"}},
+		{"one scope file", map[string]string{"OUTRIDER_TOR_SCOPE_FILE": "/scope//scope.json"},
+			[]string{"OUTRIDER_SCOPE_FILE", "OUTRIDER_TOR_SCOPE_FILE"}},
+		{"one log directory", map[string]string{"OUTRIDER_EGRESS_TOR_LOG_DIR": "/egress-log/"},
+			[]string{"OUTRIDER_EGRESS_LOG_DIR", "OUTRIDER_EGRESS_TOR_LOG_DIR", "/egress-log"}},
+		{"one proxy", map[string]string{"OUTRIDER_EGRESS_TOR_PROXY": "http://Outrider-Egress:3128/"},
+			[]string{"OUTRIDER_EGRESS_PROXY", "OUTRIDER_EGRESS_TOR_PROXY", "outrider-egress:3128"}},
+	}
+	for _, c := range cases {
+		_, err := loadConfig(env(c.vars))
+		for _, want := range c.want {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: loadConfig = %v, want an error naming %s", c.name, err, want)
+			}
+		}
+	}
+}
+
 // Each lane pairs a route's scope file and refusal log with that route's
 // proxy. A Tor scope with the direct proxy would send a Tor scan's jobs to
 // the direct egress.

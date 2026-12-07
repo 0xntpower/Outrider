@@ -18,12 +18,14 @@
 // (default /jobs). A direct scan's scope goes to OUTRIDER_SCOPE_FILE (default
 // /scope/scope.json), what egress refused comes from OUTRIDER_EGRESS_LOG_DIR
 // (default /egress-log), and the scanners send their requests through
-// OUTRIDER_EGRESS_PROXY (default http://outrider-egress:3128). A Tor scan's go
-// to OUTRIDER_TOR_SCOPE_FILE (default /scope-tor/scope.json), come from
-// OUTRIDER_EGRESS_TOR_LOG_DIR (default /egress-tor-log) and go through
-// OUTRIDER_EGRESS_TOR_PROXY (default http://outrider-egress-tor:3128). A job
-// directory, a scope file's directory or an egress log directory that is
-// missing, or is not a directory, fails the start.
+// OUTRIDER_EGRESS_PROXY (default http://outrider-egress:3128). A Tor scan
+// takes the same three from the Tor egress's settings:
+// OUTRIDER_TOR_SCOPE_FILE (default /scope-tor/scope.json),
+// OUTRIDER_EGRESS_TOR_LOG_DIR (default /egress-tor-log) and
+// OUTRIDER_EGRESS_TOR_PROXY (default http://outrider-egress-tor:3128). The
+// two routes may share no directory and no proxy. A job directory, a scope
+// file's directory or an egress log directory that is missing, or is not a
+// directory, fails the start.
 package main
 
 import (
@@ -39,6 +41,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -191,6 +194,9 @@ func loadConfig(getenv func(string) string) (config, error) {
 	if _, _, err := (job.Job{Proxy: cfg.egressTorProxy}).ProxyAddress(); err != nil {
 		errs = append(errs, fmt.Errorf("%s: %w", egressTorProxyEnv, err))
 	}
+	if err := lanesApart(cfg); err != nil {
+		errs = append(errs, err)
+	}
 	if s := getenv(testRateEnv); s != "" {
 		n, err := strconv.Atoi(s)
 		// ZAP reads a rate above 1000 a second as no limit at all.
@@ -200,6 +206,40 @@ func loadConfig(getenv func(string) string) (config, error) {
 		cfg.testRate = n
 	}
 	return cfg, errors.Join(errs...)
+}
+
+// lanesApart names each thing the two routes' settings share: a scope file
+// directory, an egress log directory or a proxy. Each route's egress has a
+// volume of its own for each directory, and a shared one would hand one
+// route's scope or refusals to the other's egress, as a shared proxy would
+// its requests.
+func lanesApart(cfg config) error {
+	var errs []error
+	if dir := filepath.Clean(filepath.Dir(cfg.scopeFile)); dir == filepath.Clean(filepath.Dir(cfg.torScopeFile)) {
+		errs = append(errs, fmt.Errorf("%s and %s are both in %s, and each route's scope needs a directory of its own",
+			scopeFileEnv, torScopeFileEnv, dir))
+	}
+	if dir := filepath.Clean(cfg.egressLogDir); dir == filepath.Clean(cfg.egressTorLogDir) {
+		errs = append(errs, fmt.Errorf("%s and %s are both %s, and each route's egress needs a log directory of its own",
+			egressLogDirEnv, egressTorLogDirEnv, dir))
+	}
+	direct, directErr := proxyOf(cfg.egressProxy)
+	tor, torErr := proxyOf(cfg.egressTorProxy)
+	if directErr == nil && torErr == nil && direct == tor {
+		errs = append(errs, fmt.Errorf("%s and %s both name %s, and each route needs an egress of its own",
+			egressProxyEnv, egressTorProxyEnv, direct))
+	}
+	return errors.Join(errs...)
+}
+
+// proxyOf is the proxy address's host, in lowercase, and port, which two
+// spellings of one proxy share.
+func proxyOf(proxy string) (string, error) {
+	host, port, err := (job.Job{Proxy: proxy}).ProxyAddress()
+	if err != nil {
+		return "", err
+	}
+	return net.JoinHostPort(strings.ToLower(host), port), nil
 }
 
 // listenAddr is OUTRIDER_LISTEN, or defaultListen when it is unset or empty.

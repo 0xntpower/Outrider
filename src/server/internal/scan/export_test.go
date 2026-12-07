@@ -17,5 +17,13 @@ func (s *Service) RunPicked(ctx context.Context, sc Scan) {
 	s.run(ctx, sc, headers)
 }
 
+// Begin begins sc as the worker does once it has marked sc running, and
+// returns the isolation nonce the running scan keeps.
+func (s *Service) Begin(ctx context.Context, sc Scan) (isolation string, err error) {
+	r := &running{scan: sc}
+	err = s.begin(ctx, r, nil)
+	return r.isolation, err
+}
+
 // Span is span, which writes a run's deadline grace and stall timeout.
 var Span = span

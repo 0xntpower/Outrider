@@ -69,6 +69,10 @@ type running struct {
 	tasks []*task
 	// cancelled is set once the owner asked to stop the scan.
 	cancelled bool
+	// isolation is a Tor scan's isolation nonce, the one its scope carries,
+	// and empty for a direct scan. It lives here and in the scope alone:
+	// never logged, stored or shown.
+	isolation string
 }
 
 // task is one scanner's job in the running scan, as the worker follows it.
@@ -215,13 +219,14 @@ func (s *Service) run(ctx context.Context, sc Scan, headers job.Headers) bool {
 // route's lane, then hands each scanner its job, which names that lane's
 // proxy. So the egress of the other route holds no scope and refuses
 // everything the scan sends it. A Tor scope carries a fresh isolation nonce,
-// which lives in it alone. A run whose job cannot be handed over fails at
+// which r keeps for the scan. A run whose job cannot be handed over fails at
 // once, and the scan goes on with the others.
 func (s *Service) begin(ctx context.Context, r *running, headers job.Headers) error {
 	lane := s.lanes[r.scan.Route]
 	scope := scopeOf(r.scan)
 	if r.scan.Route == RouteTor {
-		scope.Isolation = newIsolation()
+		r.isolation = newIsolation()
+		scope.Isolation = r.isolation
 	}
 	if err := s.clearLanes(r.scan.Route); err != nil {
 		return &failure{reason: reasonOtherScope, err: err}
@@ -541,9 +546,9 @@ func (s *Service) record(ctx context.Context, id int64, t *task) error {
 // ended. In order: the refusals the scan's egress logged are saved while its
 // scope still names the scan (R11), every lane's scope is cleared, so both
 // egresses refuse everything, every job directory is cleared, which also
-// stops a job still open, and the scan's end is recorded. A scan that vanished (R36) gets the cleanup and no
-// record. When ctx has ended, the cleanup is all, and the store keeps the scan
-// running for Recover.
+// stops a job still open, and the scan's end is recorded. A scan that
+// vanished (R36) gets the cleanup and no record. When ctx has ended, the
+// cleanup is all, and the store keeps the scan running for Recover.
 func (s *Service) end(ctx context.Context, r *running, cause error) {
 	id := r.scan.ID
 	vanished, stopping := errors.Is(cause, errVanished), errors.Is(cause, errStopping)

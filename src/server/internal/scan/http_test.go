@@ -108,9 +108,9 @@ const (
 // msgLogout is the refusal of a session for a site whose start URLs urls are
 // on a logout path.
 func msgLogout(urls string) string {
-	return "A scan with a session never requests a URL with logout, logoff, signout or signoff in a path segment " +
-		"or query value, and the site has start URLs with one: " + urls + ". Change them, or start the scan " +
-		"without a session."
+	return "A scan with a session never requests a URL with logout, logoff, signout or signoff, or a variant such " +
+		"as log-out or sign_out, in a path segment or query value, percent-escaped or not, and the site has start " +
+		"URLs with one: " + urls + ". Change them, or start the scan without a session."
 }
 
 func sitePath(siteID int64) string {
@@ -481,7 +481,8 @@ func TestScanResponsesNeverContainSessionValue(t *testing.T) {
 }
 
 // The start body's route is optional: absent is direct, and anything but
-// direct or tor is refused with the message that names the two.
+// direct or tor, null among them, is refused with the message that names the
+// two.
 func TestCreateScanRoute(t *testing.T) {
 	f := newFixture(t)
 	a := f.api()
@@ -496,13 +497,14 @@ func TestCreateScanRoute(t *testing.T) {
 			t.Errorf("POST %s answered %+v, want a %v scan stored", body, sc, want)
 		}
 	}
+	// A route the client sent wrong, null included, is no route at all, so a
+	// scan meant for Tor never leaves from the host's own address.
 	for _, body := range []string{
 		`{"level":"safe","route":"onion"}`, `{"level":"safe","route":""}`, `{"level":"safe","route":"Tor"}`,
+		`{"level":"safe","route":null}`, `{"level":"safe","route":5}`, `{"level":"safe","route":["tor"]}`,
 	} {
 		wantError(t, a.do(http.MethodPost, sitePath(shop.ID), body), http.StatusBadRequest, msgNoRoute)
 	}
-	wantError(t, a.do(http.MethodPost, sitePath(shop.ID), `{"level":"safe","route":5}`), http.StatusBadRequest,
-		"the request body's route field has the wrong type")
 	if scans, err := f.store.ListForSite(t.Context(), shop.ID); err != nil || len(scans) != 3 {
 		t.Fatalf("site has %d scans, %v, want the three started", len(scans), err)
 	}
