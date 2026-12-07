@@ -702,11 +702,17 @@ def test_ctrl_c_stops_every_scanner_within_a_poll_and_takes_its_stack_down(
     write_expectations(tmp_path, names)
     docker = FakeDocker(running_until=time.monotonic() + 12)
     monkeypatch.setattr(runner, "run", docker.run)
-    # Sent to the process, as docker run hands it on, so the main thread gets it.
-    threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGINT)).start()
+    # Sent to the process, as docker run hands it on, so the main thread gets
+    # it. Cancelled however the run ends, so a run that ends before the
+    # signal cannot interrupt a later test.
+    interrupt = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGINT))
     started = time.monotonic()
-    with pytest.raises(KeyboardInterrupt):
-        contract.run_contract(tmp_path, "test", names)
+    interrupt.start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            contract.run_contract(tmp_path, "test", names)
+    finally:
+        interrupt.cancel()
     assert time.monotonic() - started < WITHIN_A_POLL_S
     assert sorted(project.split("-")[2] for project in docker.downs) == sorted(names)
     assert sorted(docker.submitted) == sorted(f"1-{name}" for name in names)
