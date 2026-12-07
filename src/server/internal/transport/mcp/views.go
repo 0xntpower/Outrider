@@ -56,13 +56,15 @@ type findingRow struct {
 }
 
 // findingList is findings_view's list: what the scan was compared with, the
-// filter that chose the rows, and the rows.
+// filter that chose the rows, the rows, and the scan's blocked warning, so an
+// agent never relays a blocked scan's fixed findings as fixes.
 type findingList struct {
 	HasBaseline    bool         `json:"has_baseline"`
 	BaselineScanID int64        `json:"baseline_scan_id,omitzero"`
 	DismissedCount int          `json:"dismissed_count"`
 	Filter         string       `json:"filter"`
 	Findings       []findingRow `json:"findings"`
+	BlockedWarning bool         `json:"blocked_warning"`
 }
 
 // fixedFinding is a finding the baseline had and the scan no longer has,
@@ -98,7 +100,8 @@ func (s *server) views() []tool {
 		readTool("findings_view",
 			"A scan's findings compared with the site's earlier scan, one row each without locations. "+
 				"filter is open (not dismissed, the default), new, dismissed or fixed, and min_severity narrows by severity. "+
-				"With fingerprint, one finding whole with its description, solution, references and locations.",
+				"With fingerprint, one finding whole with its description, solution, references and locations. "+
+				"With blocked_warning, the fixed ones may just not have been reached.",
 			s.findingsView),
 		readTool("scan_export", "The scan's self-contained HTML report, as the dashboard's Export report downloads it.", s.scanExport),
 	}
@@ -203,6 +206,7 @@ func (s *server) findingsView(ctx context.Context, a findingsArgs) (*mcp.CallToo
 		DismissedCount: v.DismissedCount,
 		Filter:         filter,
 		Findings:       rowsOf(&v, filter, floor),
+		BlockedWarning: v.BlockedWarning,
 	}, "Narrow it: raise min_severity, or choose a filter that lists fewer, such as new.")
 }
 
