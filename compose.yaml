@@ -19,9 +19,11 @@ services:
     restart: unless-stopped
     ports:
       - "${OUTRIDER_BIND:-127.0.0.1}:${OUTRIDER_PORT:-8730}:8730"
-    # The server reaches the scanners and egress through these volumes alone,
-    # and shares no network with them. It writes each scanner's jobs and the
-    # running scan's scope, and reads what egress refused.
+    # The server reaches the scanners, both egresses and Tor through these
+    # volumes alone, and shares no network with them. It writes each
+    # scanner's jobs and the running scan's scope for the egress of its route,
+    # reads what each egress refused, and asks Tor through its control socket
+    # whether it is ready and which exits a Tor scan used.
     volumes:
       - "${OUTRIDER_DATA:-./data}:/data"
       - "job-feroxbuster:/jobs/feroxbuster"
@@ -29,7 +31,10 @@ services:
       - "job-testssl:/jobs/testssl"
       - "job-zap:/jobs/zap"
       - "scope:/scope"
+      - "scope-tor:/scope-tor"
       - "egress-log:/egress-log:ro"
+      - "egress-tor-log:/egress-tor-log:ro"
+      - "tor-control:/run/tor-control"
     environment:
       # The host names the dashboard answers to besides loopback.
       OUTRIDER_HOSTS: ${OUTRIDER_HOSTS:-}
@@ -54,9 +59,9 @@ services:
     labels:
       net.unraid.docker.icon: https://raw.githubusercontent.com/0xntpower/Outrider/main/assets/outrider-512.png
 
-  # The forward proxy that is the scanners' only way out. It admits only the
-  # current scan's hosts, and in an Attack scan nuclei's out-of-band servers,
-  # and refuses every address that is not public.
+  # The forward proxy that is the scanners' only way out in a direct scan. It
+  # admits only the current scan's hosts, and in an Attack scan nuclei's
+  # out-of-band servers, and refuses every address that is not public.
   outrider-egress:
     image: ghcr.io/0xntpower/outrider-egress:${OUTRIDER_VERSION:-latest}
     container_name: outrider-egress
@@ -78,6 +83,87 @@ services:
     stop_grace_period: 20s
     healthcheck:
       test: ["CMD", "/outrider-egress", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *logging
+    labels:
+      net.unraid.docker.icon: https://raw.githubusercontent.com/0xntpower/Outrider/main/assets/outrider-512.png
+
+  # The egress of Tor scans: the egress image in Tor mode, with the same scope
+  # rules, read from the Tor scope. It resolves no name, and hands each
+  # connection it admits to Tor's SOCKS port on tor-link, its only way out,
+  # with the host name for the exit to resolve.
+  outrider-egress-tor:
+    image: ghcr.io/0xntpower/outrider-egress:${OUTRIDER_VERSION:-latest}
+    container_name: outrider-egress-tor
+    restart: unless-stopped
+    networks:
+      scan: {}
+      # Fixed, since Tor admits only this address to its SOCKS port.
+      tor-link:
+        ipv4_address: 10.234.0.3
+    volumes:
+      - "scope-tor:/scope:ro"
+      - "egress-tor-log:/log"
+    environment:
+      OUTRIDER_EGRESS_MODE: tor
+      # outrider-tor's address on tor-link and its SOCKS port. An address,
+      # since Tor mode resolves no name.
+      OUTRIDER_EGRESS_TOR_SOCKS: "10.234.0.2:9050"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    mem_limit: 128m
+    memswap_limit: -1
+    # Above egress's 15 s drain, so a stop never cuts a request short.
+    stop_grace_period: 20s
+    healthcheck:
+      test: ["CMD", "/outrider-egress", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *logging
+    labels:
+      net.unraid.docker.icon: https://raw.githubusercontent.com/0xntpower/Outrider/main/assets/outrider-512.png
+
+  # The Tor client, the only container on a Tor scan's path with a way out.
+  # Its SOCKS port, on its tor-link address, admits outrider-egress-tor alone,
+  # and its control socket is on tor-control, which only the server mounts
+  # besides it.
+  outrider-tor:
+    image: ghcr.io/0xntpower/outrider-tor:${OUTRIDER_VERSION:-latest}
+    container_name: outrider-tor
+    restart: unless-stopped
+    networks:
+      tor-link:
+        ipv4_address: 10.234.0.2
+      tor-out: {}
+    volumes:
+      - "tor-data:/var/lib/tor"
+      - "tor-control:/run/tor-control"
+    environment:
+      # Where Tor's SOCKS port listens, and the one client Tor admits to it,
+      # outrider-egress-tor. Addresses, since Tor would resolve a name.
+      OUTRIDER_TOR_SOCKS_ADDRESS: 10.234.0.2
+      OUTRIDER_TOR_CLIENT_ADDRESS: 10.234.0.3
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    # Tor held 22.5 MiB idle once it had bootstrapped, with no streams. A Tor
+    # scan's streams were not measured, so this leaves it ten times that.
+    mem_limit: 256m
+    memswap_limit: -1
+    # It reads the kernel's socket table for its SOCKS listener and opens no
+    # connection, which Tor would log as one its SOCKS policy denied.
+    healthcheck:
+      test: ["CMD", "/entrypoint.sh", "healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -260,19 +346,43 @@ services:
       net.unraid.docker.icon: https://raw.githubusercontent.com/0xntpower/Outrider/main/assets/outrider-512.png
 
 networks:
-  # The scanners and egress. No route out: a scanner reaches a site only
-  # through egress.
+  # The scanners and both egresses. No route out: a scanner reaches a site
+  # only through an egress.
   scan:
     internal: true
   # Egress's route out, which no other service joins.
   outbound: {}
+  # The Tor egress and Tor, and nothing else. No route out: the Tor egress
+  # reaches nothing but Tor's SOCKS port. Its subnet is pinned, outside
+  # Docker's default pools, because both name each other by address.
+  tor-link:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.234.0.0/29
+  # Tor's route out to the Tor network, which no other service joins.
+  tor-out: {}
 
 volumes:
-  # The current scan's scope, which the server writes and egress reads.
+  # The current direct scan's scope, which the server writes and egress
+  # reads.
   scope: {}
+  # The current Tor scan's scope, which the server writes and the Tor egress
+  # reads. Only one of the two scopes holds a scan at a time.
+  scope-tor: {}
   # The destinations egress refused, one file per scan, which the server
   # reads.
   egress-log: {}
+  # The destinations the Tor egress refused, and its probes' verdicts, which
+  # the server reads.
+  egress-tor-log: {}
+  # Tor's control socket and its cookie, which the server uses and no other
+  # container may, since Tor answers there with its guess at the host's
+  # public address.
+  tor-control: {}
+  # Tor's state, kept across restarts so Tor keeps its guards and shows the
+  # host's address to as few relays as it can.
+  tor-data: {}
   # nuclei's job directory, which the server writes jobs into.
   job-nuclei: {}
   # testssl.sh's job directory, which the server writes jobs into.
