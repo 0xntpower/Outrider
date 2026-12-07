@@ -15,9 +15,10 @@ SCANNER_VERSION, RELEASE_FILE and RELEASE_FILE_SHA256. nuclei's takes its
 templates release as ARG TEMPLATES_VERSION and TEMPLATES_SHA256, and
 feroxbuster's its wordlists as ARG WORDLISTS_VERSION, WORDLIST_SAFE_SHA256 and
 WORDLIST_ATTACK_SHA256. A tool baked into a scanner's image, a [[scanner.tool]]
-of its entry, comes in as ARG <NAME>_IMAGE, as nuclei's katana comes in as
-KATANA_IMAGE. check_versions holds each to the scanner's entry, and every entry
-to having a Dockerfile.
+of its entry, is built from its release's source archive, which comes in as
+ARG <NAME>_SOURCE_TAG and <NAME>_SOURCE_SHA256, as nuclei's katana comes in as
+KATANA_SOURCE_TAG and KATANA_SOURCE_SHA256. check_versions holds each to the
+scanner's entry, and every entry to having a Dockerfile.
 
 Imported on the host through cli.py, so it stays on the standard library and
 Python 3.11.
@@ -50,6 +51,9 @@ _GO_RE = re.compile(r"^go\s+(\S+)\s*$", re.MULTILINE)
 _TOOLCHAIN_RE = re.compile(r"^toolchain\s+(\S+)\s*$", re.MULTILINE)
 _SCHEMA_RE = re.compile(r'"\$schema"\s*:\s*"([^"]+)"')
 _IMAGE_SUFFIX = "_IMAGE"
+# The ARGs a scanner's Dockerfile takes a tool's source as, with the tool's
+# name in capitals.
+_TOOL_SOURCE_ARG_RE = re.compile(r"([A-Z][A-Z0-9]*)_SOURCE_(?:TAG|SHA256)")
 _FROM_ALIAS_WORDS = 3
 
 # (image key, version key, image repository): the image whose tag must start
@@ -280,16 +284,15 @@ def _check_scanner_dockerfile(
     manifest: Mapping[str, str],
 ) -> list[str]:
     """A scanner's Dockerfile: its base images as every Dockerfile's, except
-    ARG SCANNER_IMAGE and each tool's ARG <NAME>_IMAGE, which with the
-    release file, templates and wordlist ARGs must equal the scanner's entry
-    in scanners.toml. An ARG for a field the entry leaves out must not be
-    there. SCANNER_VERSION is held only for a release file, which the version
+    ARG SCANNER_IMAGE, which with the release file, templates and wordlist
+    ARGs and each tool's source ARGs must equal the scanner's entry in
+    scanners.toml. An ARG for a field the entry leaves out must not be
+    there, nor a source ARG of a tool it has none of. SCANNER_VERSION is held
+    only for a release file, which the version
     names. Only an ARG with a default pins anything: a bare `ARG KEY` in a
     stage brings the global into scope."""
     pin = pins.get(name) if pins is not None else None
-    tools = pin.tools if pin is not None else ()
-    exempt = (_SCANNER_IMAGE_ARG, *(tool.arg() for tool in tools))
-    problems = _check_dockerfile(rel, text, manifest, exempt=exempt)
+    problems = _check_dockerfile(rel, text, manifest, exempt=(_SCANNER_IMAGE_ARG,))
     if pins is None:
         return problems
     if pin is None:
@@ -309,7 +312,11 @@ def _check_scanner_dockerfile(
     ]
     if pin.release_file:
         pinned.append(("SCANNER_VERSION", "version", pin.version))
-    pinned.extend((tool.arg(), f"tool {tool.name}", tool.ref()) for tool in tools)
+    pinned.extend(
+        (arg, f"tool {tool.name}'s {field}", value)
+        for tool in pin.tools
+        for arg, field, value in tool.args()
+    )
     defaults = _arg_defaults(text)
     for key, field, want in pinned:
         entry_says = (
@@ -325,6 +332,14 @@ def _check_scanner_dockerfile(
             for number, value in found
             if value != want
         )
+    # A source ARG no tool of the entry pins is left from a tool that went.
+    keys = {key for key, _, _ in pinned}
+    problems.extend(
+        f"{rel}:{number}: ARG {arg}={value}, but {name} has no tool "
+        f"{match.group(1).lower()} in {scanners.MANIFEST}"
+        for number, arg, value in defaults
+        if arg not in keys and (match := _TOOL_SOURCE_ARG_RE.fullmatch(arg))
+    )
     return problems
 
 

@@ -54,6 +54,18 @@ const (
 	reportFile = "report.json"
 	// homeDir, in the work directory, is ZAP's home for the job.
 	homeDir = "home"
+	// passiveLeftFile, in the work directory, is where the plan's script
+	// writes how many records the passive scan had left once its wait ended.
+	passiveLeftFile = "passive-left.txt" //nolint:gosec // G101: a file's name, whose "pass" in passive the rule reads as a password, and no credential
+	// scriptEngine is the script engine of the image's Graal.js add-on.
+	scriptEngine = "ECMAScript : Graal.js"
+	// zapLog, in ZAP's home, is the log ZAP writes whatever the plan's
+	// progress setting, and rolls to zapLog.1 up to zapLog.3 at 4 MB each,
+	// as the log4j2.properties it writes into its home says.
+	zapLog      = "zap.log"
+	zapLogRolls = 3
+	// maxLogLine bounds one line of ZAP's log, which Short reads.
+	maxLogLine = 1 << 20
 	// versionWait bounds the wait for a command's output once its context
 	// has killed it.
 	versionWait = time.Second
@@ -92,6 +104,17 @@ var (
 	// Progress reads.
 	jobStarted = regexp.MustCompile(`^Job (\S+) started$`)
 	urlsFound  = regexp.MustCompile(`^Job spider found (\d+) URLs$`)
+	// The lines of ZAP's log that Short reads of the active scan, which its
+	// core's Scanner and HostProcess write at INFO: the scan's end, a stop of
+	// the whole scan, which the plan's job makes 5 s after its
+	// maxScanDurationInMins when the scan has not ended by then, and each
+	// host's end with the seconds it took. A host whose scan runs past
+	// maxScanDurationInMins stops itself, which its time shows, and the rule
+	// it was running then logs that it stopped rather than completed.
+	scanEnded   = regexp.MustCompile(`scanner with ID \d+ completed in `)
+	scanStopped = regexp.MustCompile(`scanner with ID \d+ stopped`)
+	hostEnded   = regexp.MustCompile(`completed host \S+ in ([0-9]+(?:[.,][0-9]+)?)s with `)
+	ruleStopped = regexp.MustCompile(`stopped host/plugin \S+ \| `)
 	// versionLine is the line of zap.sh -version's output that is ZAP's
 	// version.
 	versionLine = regexp.MustCompile(`(?m)^(\d+\.\d+\.\d+)\s*$`)
@@ -110,7 +133,9 @@ func New() Adapter {
 }
 
 // Steps returns j's one step: the ZAP run of the plan Command prepares, to
-// the job's deadline.
+// the job's deadline. It ends short (short) when the plan's passive scan wait
+// or its active scan ran out of its time. A spider or the Client Spider that
+// does is a crawl its time bounds, and the run is whole.
 func (a Adapter) Steps(j job.Job) ([]runner.Step, error) {
 	return []runner.Step{{
 		Name:  Name,
@@ -120,6 +145,7 @@ func (a Adapter) Steps(j job.Job) ([]runner.Step, error) {
 		},
 		Progress: a.Progress,
 		ExitOK:   a.ExitOK,
+		Short:    short,
 	}}, nil
 }
 

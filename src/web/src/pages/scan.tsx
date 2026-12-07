@@ -538,7 +538,7 @@ function OtherSites(props: { refused: Refusal[] }) {
         <For each={hosts()}>{(host) => <li class="wrap-anywhere">{host}</li>}</For>
       </ul>
       <p>
-        Not counted as cut coverage. If a start URL redirects to one of these sites, that site's
+        Not counted as cutting coverage. If a start URL redirects to one of these sites, that site's
         pages were not scanned.
       </p>
     </div>
