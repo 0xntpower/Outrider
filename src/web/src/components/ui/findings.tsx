@@ -678,12 +678,14 @@ function Dismissal(props: {
  *  no trace in it, so a list would read as complete when it may not be.
  *  A blocked scan's scanner may have met the block where the finding was, so
  *  for one the section claims no fixes: its heading says the findings were
- *  not found this time, and the caveat stands in the foreground under it. */
+ *  not found this time, and when it lists any the caveat stands in the
+ *  foreground under it. Its empty list claims no more than the server
+ *  compares, those scanners alone. */
 function Fixed(props: { findings: Finding[]; blocked: boolean }) {
   return (
     <Section title={props.blocked ? "Not found this time" : "Fixed since the earlier scan"}>
       <div class="flex flex-col gap-1">
-        <Show when={props.blocked}>
+        <Show when={props.blocked && props.findings.length > 0}>
           <p class="font-medium text-foreground">
             This scan was blocked or could not reach the site, so these may still be there.
           </p>
@@ -695,7 +697,7 @@ function Fixed(props: { findings: Finding[]; blocked: boolean }) {
         fallback={
           <EmptyState>
             {props.blocked
-              ? "Everything the earlier scan found, this one found too."
+              ? "Those scanners found again everything they found in the earlier scan."
               : "Nothing fixed since the earlier scan."}
           </EmptyState>
         }

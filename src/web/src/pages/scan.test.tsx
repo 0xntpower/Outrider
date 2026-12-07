@@ -651,7 +651,7 @@ test("shows the route of a scan through Tor", async () => {
 
 test("shows the blocked warning with its reason", async () => {
   const reason =
-    "Blocked through Tor at the end: https://example.com/. zap met a challenge or a block in 74% of its 1200 answers."
+    "Blocked through Tor at the end: https://example.com/. zap met a challenge or a wall status in 74% of its 1200 answers."
   openScan({
     "GET /api/v1/scans/9": json({
       ...completed,
@@ -672,12 +672,13 @@ test("shows the blocked warning with its reason", async () => {
   if (header === null) throw new Error("the title has no parent")
   expect(within(header).getByText("Completed")).toBeInTheDocument()
   expect(within(header).getByText("Blocked")).toHaveAttribute("data-slot", "badge")
+  expect(within(header).getByText("Blocked")).toHaveAttribute("data-variant", "warn")
 })
 
 // A scanner opens its share reason, and the page keeps its name as the
 // server wrote it, as every other line of the page does.
 test("keeps a scanner's name in the blocked reason as the server wrote it", async () => {
-  const reason = "zap met a challenge or a block in 74% of its 1200 answers."
+  const reason = "zap met a challenge or a wall status in 74% of its 1200 answers."
   openScan({
     "GET /api/v1/scans/9": json({ ...completed, blocked_warning: true, blocked_reason: reason }),
   })

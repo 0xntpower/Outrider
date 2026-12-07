@@ -569,7 +569,7 @@ test("a scan still running without findings says when they come", async () => {
   ).toBeInTheDocument()
 })
 
-const blockedReason = "zap met a challenge or a block in 74% of its 1200 answers."
+const blockedReason = "zap met a challenge or a wall status in 74% of its 1200 answers."
 
 // The server sets the warning on a scan of any status, while it still runs too.
 test.each<[string, Scan]>([
@@ -604,6 +604,9 @@ test("a blocked scan heads what it no longer finds Not found this time, with the
   expect(screen.queryByText(/[Ff]ixed/)).not.toBeInTheDocument()
 })
 
+// The server compares only scanners that completed in both scans, so the
+// empty list claims no more than that, and the caveat about what the list
+// holds has nothing to stand over.
 test("a blocked scan that misses nothing the earlier scan found says so without a fix", async () => {
   renderFindings(
     { [findingsPath]: json({ ...view, fixed: [] }) },
@@ -611,8 +614,15 @@ test("a blocked scan that misses nothing the earlier scan found says so without 
   )
   const section = await screen.findByRole("region", { name: "Not found this time" })
   expect(
-    within(section).getByText("Everything the earlier scan found, this one found too."),
+    within(section).getByText("Covers scanners that completed in both scans."),
   ).toBeInTheDocument()
+  expect(
+    within(section).getByText(
+      "Those scanners found again everything they found in the earlier scan.",
+    ),
+  ).toBeInTheDocument()
+  expect(within(section).queryByText(/so these may still be there/)).not.toBeInTheDocument()
+  expect(within(section).queryByText(/Everything the earlier scan found/)).not.toBeInTheDocument()
 })
 
 test("Fixed since says nothing of blocks for a scan the site did not block", async () => {

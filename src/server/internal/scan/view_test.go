@@ -62,6 +62,7 @@ type (
 		Findings       []markedJSON     `json:"findings"`
 		Fixed          []finding.Stored `json:"fixed"`
 		DismissedCount int              `json:"dismissed_count"`
+		BlockedWarning bool             `json:"blocked_warning"`
 	}
 )
 
@@ -256,7 +257,11 @@ func running(t *testing.T, f *fixture, st site.Site, runs []string, found ...fin
 
 func (a api) findings(id int64) findingsJSON {
 	a.t.Helper()
-	return decode[findingsJSON](a.t, a.do(http.MethodGet, scanPath(id)+"/findings", ""), http.StatusOK)
+	rec := a.do(http.MethodGet, scanPath(id)+"/findings", "")
+	if !strings.Contains(rec.Body.String(), `"blocked_warning":`) {
+		a.t.Fatalf("findings view %s has no \"blocked_warning\":", rec.Body.String())
+	}
+	return decode[findingsJSON](a.t, rec, http.StatusOK)
 }
 
 // byRule maps each finding to its rule id.
@@ -347,6 +352,34 @@ func TestFindingsViewMarksNewFixedUnknownDismissed(t *testing.T) {
 		if !m.Unknown || m.New {
 			t.Errorf("a running scan's finding %+v is not unknown", m)
 		}
+	}
+}
+
+// A blocked scan's findings view says it was blocked, so a client that reads
+// the view alone never takes what the scan did not find again for fixes. A
+// scan that was not blocked says it was not.
+func TestFindingsViewCarriesTheBlockedWarning(t *testing.T) {
+	f := newFixture(t)
+	a := f.api()
+	shop := f.site("Shop", "https://shop.example/")
+	at := "https://shop.example/"
+	kept := fnd(zap.Name, "10038", "shop.example", at)
+	gone := fnd(zap.Name, "10020", "shop.example", at)
+	base := ran(t, f, shop, map[string]scan.RunState{zap.Name: scan.RunCompleted}, kept, gone)
+	blocked := running(t, f, shop, []string{zap.Name}, kept)
+	const reason = "zap met a challenge or a wall status in 70% of its 1000 answers."
+	if err := f.store.SetBlocked(t.Context(), blocked.ID, reason); err != nil {
+		t.Fatalf("SetBlocked: %v", err)
+	}
+	updateRun(t, f.store, blocked.ID, scan.Run{Scanner: zap.Name, State: scan.RunCompleted})
+	finish(t, f.store, blocked.ID, scan.Completed, "")
+
+	got := a.findings(blocked.ID)
+	if !got.BlockedWarning || len(got.Fixed) != 1 || got.Fixed[0].RuleID != "10020" {
+		t.Fatalf("the blocked scan's findings view = %+v, want the warning beside zap's 10020 as fixed", got)
+	}
+	if got := a.findings(base.ID); got.BlockedWarning {
+		t.Errorf("the findings view of a scan that was not blocked = %+v, want no warning", got)
 	}
 }
 

@@ -429,11 +429,6 @@ func (s *Service) supervise(ctx context.Context, r *running) error {
 		case <-ctx.Done():
 			return errStopping
 		case <-sample:
-			// A stop and a tick that land together are a stop: a sample
-			// under the stopped context would only log its failure.
-			if ctx.Err() != nil {
-				return errStopping
-			}
 			s.sampleExits(ctx, r)
 			continue
 		case <-s.wake:

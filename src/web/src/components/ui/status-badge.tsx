@@ -57,11 +57,12 @@ export function ScanStatusBadge(props: { status: ScanStatus }) {
 }
 
 /** That a scan was blocked or could not reach the site, as a chip beside its
- *  status, which reads Completed for a scan blocked part of the way. Neutral,
- *  as New is: amber is high severity's, and the findings under the scans list
- *  carry severities. */
+ *  status, which reads Completed in the ok tone for a scan blocked part of
+ *  the way. Warn, the tone of the blocked alert on the scan's page, so the
+ *  green chip beside it never reads the scan as clean. Amber is high
+ *  severity's too, and the word tells them apart. */
 export function ScanBlockedBadge() {
-  return <Badge variant="neutral">Blocked</Badge>
+  return <Badge variant="warn">Blocked</Badge>
 }
 
 /** A scan's level as a chip. Both levels are facts, so both are muted. */

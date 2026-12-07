@@ -123,7 +123,7 @@ var commonFlags = []string{"--stdin", "--insecure", "--dont-extract-links", "--j
 // Never at either level: a time limit, which at v2.14.0 ends the run with
 // exit code 1 as an interrupt does, while the runner's deadline stops it
 // instead. Nor the wildcard filter off, a method but GET, or a status left
-// out of the results, which Plan B counts 403s and 429s from.
+// out of the results, which Plan B counts 403s, 429s and 503s from.
 var neverFlags = []string{"--time-limit", "--dont-filter", "-D", "--methods", "-m", "--filter-status", "-C"}
 
 func TestStepsSafe(t *testing.T) {
@@ -688,27 +688,19 @@ func TestFindingsKeepWhatAStoppedRunLeft(t *testing.T) {
 	}
 }
 
-// A run that writes more than the 64 MiB of results Findings reads keeps the
-// findings in their first 64 MiB, which once refused the whole file, and
-// leaves out the line the limit cuts and every line after it. Its step then
-// says the run ended short, so the runner times the job out with every
-// finding partial and a comparison never takes a path past the limit as
-// gone. A run within the limit, or with no results, is whole.
-//
-// The file is written a line at a time, and only the size check of Short
-// takes a file grown by Truncate: Findings reads lines, and the zeros
-// Truncate adds would be one line over the 1 MiB a line may hold.
-func TestFindingsPastTheLimitKeepTheFirstAndEndShort(t *testing.T) {
+// resultsPastTheLimit returns a work directory whose results are larger than
+// the 64 MiB Findings and Observe read: the lines of before, lines of no
+// finding and no answer up to 50 bytes short of the limit, then the lines of
+// after, the first of which the limit cuts. The file is written a line at a
+// time, each line under the 1 MiB a line may hold.
+func resultsPastTheLimit(t *testing.T, before, after []string) string {
+	t.Helper()
 	const limit = 64 << 20
-	first := response(t, "https://site.example/first", 200, nil)
 	work := t.TempDir()
 	f, err := os.Create(filepath.Join(work, "results.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Lines of no finding, each under the 1 MiB a line may hold, up to 50
-	// bytes short of the limit, then a response the limit cuts and one
-	// wholly past it.
 	pad := func(n int) string {
 		return `{"type":"statistics","pad":"` + strings.Repeat("a", n) + `"}` + "\n"
 	}
@@ -721,25 +713,44 @@ func TestFindingsPastTheLimitKeepTheFirstAndEndShort(t *testing.T) {
 		}
 		size += n
 	}
-	write(first)
+	for _, line := range before {
+		write(line)
+	}
 	for size+len(block) < limit-100 {
 		write(block)
 	}
 	write(pad(limit - 50 - size - overhead))
-	write(response(t, "https://site.example/cut", 200, nil))
-	write(response(t, "https://site.example/past", 200, nil))
+	for _, line := range after {
+		write(line)
+	}
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
+	return work
+}
+
+// A run that writes more than the 64 MiB of results Findings reads keeps the
+// findings in their first 64 MiB, which once refused the whole file, and
+// leaves out the line the limit cuts and every line after it. Its step then
+// says the run ended short, so the runner times the job out with every
+// finding partial and a comparison never takes a path past the limit as
+// gone. A run within the limit, or with no results, is whole.
+//
+// Only the size check of Short takes a file grown by Truncate: Findings reads
+// lines, and the zeros Truncate adds would be one line over the 1 MiB a line
+// may hold.
+func TestFindingsPastTheLimitKeepTheFirstAndEndShort(t *testing.T) {
+	const limit = 64 << 20
+	first := response(t, "https://site.example/first", 200, nil)
+	work := resultsPastTheLimit(t, []string{first}, []string{
+		response(t, "https://site.example/cut", 200, nil), response(t, "https://site.example/past", 200, nil),
+	})
 	found, err := feroxbuster.New().Findings(t.Context(), testJob(job.Safe, "https://site.example/"), work)
 	if err != nil {
 		t.Fatalf("Findings: %v", err)
 	}
 	if got, want := locations(found)["discovered-path"], []string{"https://site.example/first"}; !slices.Equal(got, want) {
 		t.Errorf("discovered %q, want %q, the path before the limit alone", got, want)
-	}
-	if got, want := observe(t, work), (job.Answers{Total: 1}); got != want {
-		t.Errorf("Observe = %+v, want %+v, the answer before the limit alone", got, want)
 	}
 	steps, err := feroxbuster.New().Steps(testJob(job.Safe, "https://site.example/"))
 	if err != nil {
@@ -819,7 +830,10 @@ func TestObserveCountsFeroxbusterAnswers(t *testing.T) {
 // Ruling R4: a run the runner stopped with SIGTERM writes no statistics, but
 // every response it kept before the stop is in its results, one whole line
 // each, since feroxbuster writes and flushes each line at once. The stopped
-// fixture holds the start URL, /.git and /.git/config.
+// fixture holds the start URL, /.git and /.git/config. A run stopped in the
+// middle of writing a line leaves that line unfinished, with no line break
+// after it, and the lines before it still count, as Findings keeps their
+// findings.
 func TestObserveCountsWhatAStoppedRunLeft(t *testing.T) {
 	results := fixture(t, "testtarget_safe_stopped.jsonl")
 	if strings.Contains(results, `"type":"statistics"`) {
@@ -827,6 +841,22 @@ func TestObserveCountsWhatAStoppedRunLeft(t *testing.T) {
 	}
 	if got, want := observe(t, workWithResults(t, results)), (job.Answers{Total: 3}); got != want {
 		t.Errorf("Observe = %+v, want %+v", got, want)
+	}
+	cut := results + `{"type":"response","url":"https://testtarget/ap`
+	if got, want := observe(t, workWithResults(t, cut)), (job.Answers{Total: 3}); got != want {
+		t.Errorf("Observe of a run cut mid-line = %+v, want %+v, the whole lines before the cut", got, want)
+	}
+}
+
+// Of results past the 64 MiB it reads, Observe counts the answers in their
+// first 64 MiB, as Findings takes their findings, and neither the one the
+// limit cuts nor one wholly past it.
+func TestObservePastTheLimitCountsTheFirst(t *testing.T) {
+	work := resultsPastTheLimit(t,
+		[]string{response(t, "https://site.example/a", 200, nil), response(t, "https://site.example/b", 403, nil)},
+		[]string{response(t, "https://site.example/cut", 403, nil), response(t, "https://site.example/past", 403, nil)})
+	if got, want := observe(t, work), (job.Answers{Total: 2, Blocked: 1}); got != want {
+		t.Errorf("Observe = %+v, want %+v, the answers before the limit alone", got, want)
 	}
 }
 

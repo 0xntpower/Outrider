@@ -68,8 +68,10 @@ const (
 	// passiveLeftFile, in the work directory, is where the plan's script
 	// writes how many records the passive scan had left once its wait ended.
 	passiveLeftFile = "passive-left.txt" //nolint:gosec // G101: a file's name, whose "pass" in passive the rule reads as a password, and no credential
-	// answersFile, in the work directory, is where the plan's last script
-	// writes ZAP's statistics of each site's answers by status.
+	// answersFile, in the work directory, is where the plan's two answers
+	// scripts write ZAP's statistics of each site's answers by status: once
+	// the passive scan's wait ends, and again as the plan ends, the second
+	// write over the first.
 	answersFile = "answers.json"
 	// statsCodePrefix starts the name of each of those statistics, which
 	// ends in the status.
@@ -388,8 +390,8 @@ func (a *alert) finding(host string) (finding.Finding, error) {
 }
 
 // Observe counts the answers ZAP got on the job's hosts, whatever their
-// scheme and port, from the statistics the plan's last script wrote in work
-// (answersJobs): ZAP's stats.code.<status> counter of each site. ZAP's
+// scheme and port, from the statistics the plan's answers scripts last wrote
+// in work (answersJobs): ZAP's stats.code.<status> counter of each site. ZAP's
 // passive scanner adds to them for each answer it reads from ZAP's history,
 // which holds every answer to the spiders, the Client Spider's browser
 // included, and few of the active scan's, since a plan run from the command

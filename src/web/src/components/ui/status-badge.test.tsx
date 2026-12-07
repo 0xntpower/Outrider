@@ -28,9 +28,9 @@ test("a running scan's chip is in the info tone, a thing in motion the owner sta
   expect(screen.getByText("Running")).toHaveAttribute("data-variant", "info")
 })
 
-// A blocked scan's mark sits on the site page above findings that carry
-// severities, so it spends no tone either.
-test("a blocked scan's mark is the neutral chip, never a tone", () => {
+// A blocked scan's mark sits beside its status, which reads Completed in the
+// ok tone, so it takes the blocked alert's warn tone to outweigh it.
+test("a blocked scan's mark is the warn chip", () => {
   render(() => <ScanBlockedBadge />)
-  expect(screen.getByText("Blocked")).toHaveAttribute("data-variant", "neutral")
+  expect(screen.getByText("Blocked")).toHaveAttribute("data-variant", "warn")
 })
