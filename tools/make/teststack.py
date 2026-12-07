@@ -9,11 +9,15 @@ so a local .env cannot reach it. It never pulls: a missing local image fails
 the run rather than testing the registry's copy. It always ends with
 `down --volumes`.
 
-Its three networks take three consecutive /24s of TEST_RANGE instead of the
+Its five networks take five consecutive /24s of TEST_RANGE instead of the
 daemon's address pools, of which a busy host has few left. The test target
 sits on the outbound network, whose subnet egress admits through its test-only
 OUTRIDER_EGRESS_TEST_ALLOW_CIDR, since the address policy refuses every
-private address.
+private address. The real Tor client needs the Tor network, so the stack runs
+the fake Tor (faketor.py, FAKETOR_IMAGE) in its place, at the addresses on
+tor-link and tor-out that compose.yaml gives Tor, moved into the stack's own
+subnets. The test target sits on tor-out too, where the fake reaches it by
+name, as a Tor exit would.
 
 The test target logs each request it serves, which read_requests reads and
 clear_requests empties, so a test can check what a scanner sent it.
@@ -48,10 +52,22 @@ TEST_RANGE = "10.236.0.0/16"
 
 SERVER = "outrider"
 EGRESS = "outrider-egress"
+TOR = "outrider-tor"
+EGRESS_TOR = "outrider-egress-tor"
 # The test target's service, and the host name the scanners reach it by.
 TESTTARGET = "testtarget"
 TESTTARGET_IMAGE = "outrider-testtarget:local"
 TESTTARGET_DIR = "deploy/testtarget"
+# The fake Tor, built from the repo root, as its Dockerfile copies faketor.py.
+FAKETOR_IMAGE = "outrider-faketor:local"
+FAKETOR_DOCKERFILE = "deploy/faketor/Dockerfile"
+FAKETOR_HEALTHCHECK = ("CMD", "python3", "/faketor.py", "healthcheck")
+# Tor's SOCKS port, where the fake listens too.
+TOR_SOCKS_PORT = 9050
+# The host numbers on tor-link of Tor (and so the fake) and of the Tor egress,
+# as compose.yaml places them, and of the fake on tor-out.
+_TOR_HOST = 2
+_EGRESS_TOR_HOST = 3
 # The uid and gid every Outrider container runs as, and so every throwaway
 # container a test stack starts.
 CONTAINER_USER = "65532:65532"
@@ -99,8 +115,10 @@ SERVER_ADDRESS = f"{SERVER}:8730"
 # ZAP limited (it reads more than 1000 as no limit), and testssl.sh, which
 # takes no rate, becomes the longest job.
 TEST_REQUESTS_PER_SECOND = 500
-# Slot k of TEST_RANGE is 10.236.(3k).0/24 and the two /24s after it.
-_SLOTS = 84
+# Slot k of TEST_RANGE is 10.236.(5k).0/24 and the four /24s after it, one
+# for each network, so 51 slots fit.
+_NETWORKS = 5
+_SLOTS = 51
 # What the daemon says when a pinned subnet overlaps a network it already has.
 _POOL_OVERLAP = "Pool overlaps"
 _PROJECT_HEX_BYTES = 4
@@ -116,18 +134,33 @@ class Subnets:
     default: str
     scan: str
     outbound: str  # also the egress test CIDR
+    tor_link: str
+    tor_out: str
 
     def __str__(self) -> str:
-        return f"{self.default}, {self.scan} and {self.outbound}"
+        return f"{self.default}, {self.scan}, {self.outbound}, {self.tor_link} and {self.tor_out}"
 
 
 def pick_subnets(rng: random.Random) -> Subnets:
-    """Three consecutive /24s of TEST_RANGE, at 10.236.(3k).0 for a k from 0
-    to 83 that rng draws."""
-    k = rng.randrange(_SLOTS)
-    nets = list(ipaddress.ip_network(TEST_RANGE).subnets(new_prefix=24))[3 * k : 3 * k + 3]
-    default, scan, outbound = (str(net) for net in nets)
-    return Subnets(default=default, scan=scan, outbound=outbound)
+    """Five consecutive /24s of TEST_RANGE, at 10.236.(5k).0 for a k from 0
+    to 50 that rng draws."""
+    first = _NETWORKS * rng.randrange(_SLOTS)
+    nets = list(ipaddress.ip_network(TEST_RANGE).subnets(new_prefix=24))[first : first + _NETWORKS]
+    default, scan, outbound, tor_link, tor_out = (str(net) for net in nets)
+    return Subnets(
+        default=default, scan=scan, outbound=outbound, tor_link=tor_link, tor_out=tor_out
+    )
+
+
+def tor_link_address(subnets: Subnets, host: int) -> str:
+    """Host number host of the stack's tor-link: 2 is Tor, the fake in a test
+    stack, and 3 the Tor egress."""
+    return str(ipaddress.ip_network(subnets.tor_link)[host])
+
+
+def tor_out_address(subnets: Subnets) -> str:
+    """The fake Tor's address on the stack's tor-out, its host 2."""
+    return str(ipaddress.ip_network(subnets.tor_out)[_TOR_HOST])
 
 
 # The six parts of the document. All past subnets are keyword-only, so no
@@ -148,8 +181,12 @@ def override(  # noqa: PLR0913
     compose.yaml's restart policy would bring a hard-killed run back with the
     daemon. The networks are pinned to subnets. Egress admits the outbound
     subnet, where the test target sits, and the server, when it is one of
-    services, answers to its service name. volumes are declared, which a named
-    volume only the override knows, such as smoke's data volume, needs.
+    services, answers to its service name. When services list Tor, the fake
+    Tor runs in its place, and it and the Tor egress, when listed, take their
+    addresses and the settings that name them from subnets, so the stack never
+    claims compose.yaml's own tor-link. The test target joins tor-out, where
+    the fake reaches it. volumes are declared, which a named volume only the
+    override knows, such as smoke's data volume, needs.
 
     ci_run, when not empty, labels every container, network and volume with
     the CI run whose cleanup removes them if the run is cancelled. cgroup, when
@@ -178,6 +215,8 @@ def override(  # noqa: PLR0913
         ("default", subnets.default),
         ("scan", subnets.scan),
         ("outbound", subnets.outbound),
+        ("tor-link", subnets.tor_link),
+        ("tor-out", subnets.tor_out),
     ):
         lines += [
             f"  {network}:",
@@ -204,11 +243,38 @@ def _service_settings(service: str, subnets: Subnets) -> list[str]:
     if service == EGRESS:
         cidr = json.dumps(subnets.outbound)
         return ["    environment:", f"      OUTRIDER_EGRESS_TEST_ALLOW_CIDR: {cidr}"]
+    tor = tor_link_address(subnets, _TOR_HOST)
+    egress_tor = json.dumps(tor_link_address(subnets, _EGRESS_TOR_HOST))
+    if service == TOR:
+        return [
+            f"    image: {FAKETOR_IMAGE}",
+            "    healthcheck:",
+            f"      test: {json.dumps(FAKETOR_HEALTHCHECK)}",
+            "    environment:",
+            f"      OUTRIDER_TOR_SOCKS_ADDRESS: {json.dumps(tor)}",
+            f"      OUTRIDER_TOR_CLIENT_ADDRESS: {egress_tor}",
+            "    networks:",
+            "      tor-link:",
+            f"        ipv4_address: {json.dumps(tor)}",
+            "      tor-out:",
+            f"        ipv4_address: {json.dumps(tor_out_address(subnets))}",
+        ]
+    if service == EGRESS_TOR:
+        return [
+            "    environment:",
+            f"      OUTRIDER_EGRESS_TOR_SOCKS: {json.dumps(f'{tor}:{TOR_SOCKS_PORT}')}",
+            "    networks:",
+            "      tor-link:",
+            f"        ipv4_address: {egress_tor}",
+        ]
     if service == TESTTARGET:
         return [
             f"    image: {TESTTARGET_IMAGE}",
             "    networks:",
             "      outbound:",
+            "        aliases:",
+            f"          - {TESTTARGET}",
+            "      tor-out:",
             "        aliases:",
             f"          - {TESTTARGET}",
         ]
@@ -218,6 +284,19 @@ def _service_settings(service: str, subnets: Subnets) -> list[str]:
 def build_testtarget(root: Path) -> bool:
     """Build TESTTARGET_IMAGE from deploy/testtarget into the local daemon, and
     report whether it built. docker's output is shown only when it fails."""
+    return _build(root, TESTTARGET_IMAGE, [str(root / TESTTARGET_DIR)])
+
+
+def build_faketor(root: Path) -> bool:
+    """Build FAKETOR_IMAGE from its Dockerfile, with the repo root as the
+    context, into the local daemon, and report whether it built. docker's
+    output is shown only when it fails. It is never pushed."""
+    return _build(root, FAKETOR_IMAGE, ["-f", str(root / FAKETOR_DOCKERFILE), str(root)])
+
+
+def _build(root: Path, image: str, source: Sequence[str]) -> bool:
+    """Build image from source, the Dockerfile and context arguments of
+    `docker build`, under the CI run's cgroup when it has one."""
     cgroup = _env(container.CGROUP_PARENT_VAR)
     argv = [
         "docker",
@@ -226,14 +305,14 @@ def build_testtarget(root: Path) -> bool:
         images.PLATFORM,
         *([f"--cgroup-parent={cgroup}"] if cgroup else []),
         "-t",
-        TESTTARGET_IMAGE,
-        str(root / TESTTARGET_DIR),
+        image,
+        *source,
     ]
     built = runner.run(argv, cwd=root, timeout_s=_BUILD_TIMEOUT_S)
     if not built.ok:
-        output.error(f"cannot build {TESTTARGET_IMAGE}", built.combined)
+        output.error(f"cannot build {image}", built.combined)
         return False
-    output.detail(f"built {TESTTARGET_IMAGE}")
+    output.detail(f"built {image}")
     return True
 
 
@@ -297,7 +376,8 @@ def run_stack(  # noqa: PLR0913
     The project is named prefix and a random suffix. env is the run's compose
     settings, OUTRIDER_VERSION among them. start names the services to start,
     every one when empty. extra_volumes are named volumes the run's env points
-    a service at, which the override declares. TESTTARGET_IMAGE must be built.
+    a service at, which the override declares. TESTTARGET_IMAGE must be built,
+    and FAKETOR_IMAGE too when compose.yaml runs Tor.
     """
     project = f"{prefix}{secrets.token_hex(_PROJECT_HEX_BYTES)}"
     with tempfile.TemporaryDirectory(prefix=prefix) as scratch:
