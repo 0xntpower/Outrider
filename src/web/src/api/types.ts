@@ -155,13 +155,17 @@ export interface MarkedFinding extends Finding {
 /** A scan's findings as its page shows them, in the server's order: by
  *  severity, most severe first, then title and host. fixed holds the
  *  baseline's findings this scan no longer has, in the same order.
- *  baseline_scan_id is left out when has_baseline is false. */
+ *  baseline_scan_id is left out when has_baseline is false. coverage_warning
+ *  is the scan's: set when egress refused or could not reach part of the
+ *  site, so what the scan did not find again may only have been out of its
+ *  reach. */
 export interface FindingsView {
   has_baseline: boolean
   baseline_scan_id?: number
   findings: MarkedFinding[]
   fixed: Finding[]
   dismissed_count: number
+  coverage_warning: boolean
 }
 
 const levels: readonly string[] = ["safe", "attack"] satisfies Level[]
@@ -361,6 +365,7 @@ export function isFindingsView(value: unknown): value is FindingsView {
     value.findings.every(isMarkedFinding) &&
     Array.isArray(value.fixed) &&
     value.fixed.every(isFinding) &&
-    typeof value.dismissed_count === "number"
+    typeof value.dismissed_count === "number" &&
+    typeof value.coverage_warning === "boolean"
   )
 }

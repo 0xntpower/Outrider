@@ -71,16 +71,21 @@ type MarkedFinding struct {
 // in finding.Store.ForScan's order. Fixed holds the baseline's findings that
 // the scan no longer has, from scanners that completed in both scans, in the
 // same order. BaselineScanID names the baseline, and is left out of the JSON
-// when HasBaseline is false. BlockedWarning is the scan's, so a client that
-// reads this view alone never takes a blocked scan's empty findings for a
-// clean site, or what it did not find again for fixes.
+// when HasBaseline is false. BlockedWarning is the scan's, and
+// CoverageWarning its View's, set when egress refused or could not reach part
+// of the site, so a client that reads this view alone never takes a blocked
+// scan's empty findings for a clean site, or what a blocked or cut-short scan
+// did not find again for fixes. An http:// site that is down is one such cut:
+// egress answers each request with its own 502, which a scanner takes for an
+// answer, and logs the start URL's host and port as unreachable.
 type FindingsView struct {
-	HasBaseline    bool             `json:"has_baseline"`
-	BaselineScanID int64            `json:"baseline_scan_id,omitzero"`
-	Findings       []MarkedFinding  `json:"findings"`
-	Fixed          []finding.Stored `json:"fixed"`
-	DismissedCount int              `json:"dismissed_count"`
-	BlockedWarning bool             `json:"blocked_warning"`
+	HasBaseline     bool             `json:"has_baseline"`
+	BaselineScanID  int64            `json:"baseline_scan_id,omitzero"`
+	Findings        []MarkedFinding  `json:"findings"`
+	Fixed           []finding.Stored `json:"fixed"`
+	DismissedCount  int              `json:"dismissed_count"`
+	BlockedWarning  bool             `json:"blocked_warning"`
+	CoverageWarning bool             `json:"coverage_warning"`
 }
 
 // View returns the scan with id as its page shows it. A scan that has ended
@@ -95,16 +100,9 @@ func (s *Service) View(ctx context.Context, id int64) (View, error) {
 	if err != nil {
 		return View{}, fmt.Errorf("view scan %d: %w", id, err)
 	}
-	refused, err := s.store.Refusals(ctx, id)
+	cut, thirdParty, err := s.refusalsOf(ctx, sc)
 	if err != nil {
 		return View{}, fmt.Errorf("view scan %d: %w", id, err)
-	}
-	if !sc.Status.terminal() {
-		live, err := s.liveRefusals(sc)
-		if err != nil {
-			return View{}, fmt.Errorf("view scan %d: %w", id, err)
-		}
-		refused = sortRefused(append(refused, live...))
 	}
 	exits, err := s.store.Exits(ctx, id)
 	if err != nil {
@@ -114,11 +112,30 @@ func (s *Service) View(ctx context.Context, id int64) (View, error) {
 	if err != nil {
 		return View{}, fmt.Errorf("view scan %d: %w", id, err)
 	}
-	cut, thirdParty := splitRefused(refused, sc.Hosts)
 	return View{
 		Scan: sc, Refusals: cut, ThirdParty: thirdParty, CoverageWarning: len(cut) > 0, CertificateChanged: changed,
 		Exits: exits,
 	}, nil
+}
+
+// refusalsOf returns sc's refusals split as View splits them (splitRefused):
+// those the worker stored at the end of a scan that has ended, and for a
+// queued or running one those the egress of its route has logged so far as
+// well.
+func (s *Service) refusalsOf(ctx context.Context, sc Scan) (cut, thirdParty []Refused, err error) {
+	refused, err := s.store.Refusals(ctx, sc.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !sc.Status.terminal() {
+		live, err := s.liveRefusals(sc)
+		if err != nil {
+			return nil, nil, err
+		}
+		refused = sortRefused(append(refused, live...))
+	}
+	cut, thirdParty = splitRefused(refused, sc.Hosts)
+	return cut, thirdParty, nil
 }
 
 // splitRefused splits refused, a scan's, into the ones that cut its coverage
@@ -187,9 +204,9 @@ func sortRefused(refused []Refused) []Refused {
 
 // FindingsView returns the findings of the scan with id, marked against its
 // baseline (Store.Baseline) by finding.Compare, and against its site's
-// dismissals. A scanner whose run did not complete in either scan makes its
-// findings unknown, neither new nor fixed (R2). A missing scan is
-// ErrNotFound.
+// dismissals, with the scan's blocked and coverage warnings. A scanner whose
+// run did not complete in either scan makes its findings unknown, neither new
+// nor fixed (R2). A missing scan is ErrNotFound.
 func (s *Service) FindingsView(ctx context.Context, id int64) (FindingsView, error) {
 	sc, err := s.store.Get(ctx, id)
 	if err != nil {
@@ -207,7 +224,11 @@ func (s *Service) FindingsView(ctx context.Context, id int64) (FindingsView, err
 	if err != nil {
 		return FindingsView{}, fmt.Errorf("findings of scan %d: %w", id, err)
 	}
-	v := FindingsView{Fixed: []finding.Stored{}, BlockedWarning: sc.BlockedWarning}
+	cut, _, err := s.refusalsOf(ctx, sc)
+	if err != nil {
+		return FindingsView{}, fmt.Errorf("findings of scan %d: %w", id, err)
+	}
+	v := FindingsView{Fixed: []finding.Stored{}, BlockedWarning: sc.BlockedWarning, CoverageWarning: len(cut) > 0}
 	var compared finding.Comparison
 	if ok {
 		v.HasBaseline, v.BaselineScanID = true, base.ID

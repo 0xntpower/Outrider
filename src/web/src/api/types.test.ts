@@ -238,6 +238,7 @@ describe("isFindingsView", () => {
     findings: [full, bare],
     fixed: [fixed],
     dismissed_count: 1,
+    coverage_warning: false,
   }
 
   test("takes a scan's findings compared with a baseline", () => {
@@ -246,7 +247,13 @@ describe("isFindingsView", () => {
 
   test("takes findings with no baseline, which leaves its id out", () => {
     expect(
-      isFindingsView({ has_baseline: false, findings: [], fixed: [], dismissed_count: 0 }),
+      isFindingsView({
+        has_baseline: false,
+        findings: [],
+        fixed: [],
+        dismissed_count: 0,
+        coverage_warning: true,
+      }),
     ).toBe(true)
   })
 
@@ -266,6 +273,8 @@ describe("isFindingsView", () => {
     ["a fixed finding that is not valid", { ...view, fixed: [{ ...fixed, title: undefined }] }],
     ["a baseline id that is text", { ...view, baseline_scan_id: "7" }],
     ["a missing dismissed count", { ...view, dismissed_count: undefined }],
+    ["a missing coverage warning", { ...view, coverage_warning: undefined }],
+    ["a coverage warning that is text", { ...view, coverage_warning: "true" }],
     ["missing findings", { ...view, findings: undefined }],
   ])("refuses %s", (_name, value) => {
     expect(isFindingsView(value)).toBe(false)

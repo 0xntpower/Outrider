@@ -115,7 +115,8 @@ const (
 	workerPoll  = time.Second
 	workerStall = 4 * time.Minute
 	workerGrace = 4 * time.Minute
-	// workerExitSample is how often the worker reads a Tor scan's exits.
+	// workerExitSample is how often the worker reads a Tor scan's exits and
+	// asks Tor whether it is still ready.
 	workerExitSample = 15 * time.Second
 	// workerProbeWait is how long the worker waits for egress to probe a
 	// scan's start URLs, and probePoll how often it looks for the results.

@@ -57,12 +57,13 @@ type (
 		DismissalReason string `json:"dismissal_reason"`
 	}
 	findingsJSON struct {
-		HasBaseline    bool             `json:"has_baseline"`
-		BaselineScanID int64            `json:"baseline_scan_id"`
-		Findings       []markedJSON     `json:"findings"`
-		Fixed          []finding.Stored `json:"fixed"`
-		DismissedCount int              `json:"dismissed_count"`
-		BlockedWarning bool             `json:"blocked_warning"`
+		HasBaseline     bool             `json:"has_baseline"`
+		BaselineScanID  int64            `json:"baseline_scan_id"`
+		Findings        []markedJSON     `json:"findings"`
+		Fixed           []finding.Stored `json:"fixed"`
+		DismissedCount  int              `json:"dismissed_count"`
+		BlockedWarning  bool             `json:"blocked_warning"`
+		CoverageWarning bool             `json:"coverage_warning"`
 	}
 )
 
@@ -258,8 +259,10 @@ func running(t *testing.T, f *fixture, st site.Site, runs []string, found ...fin
 func (a api) findings(id int64) findingsJSON {
 	a.t.Helper()
 	rec := a.do(http.MethodGet, scanPath(id)+"/findings", "")
-	if !strings.Contains(rec.Body.String(), `"blocked_warning":`) {
-		a.t.Fatalf("findings view %s has no \"blocked_warning\":", rec.Body.String())
+	for _, key := range []string{`"blocked_warning":`, `"coverage_warning":`} {
+		if !strings.Contains(rec.Body.String(), key) {
+			a.t.Fatalf("findings view %s has no %s", rec.Body.String(), key)
+		}
 	}
 	return decode[findingsJSON](a.t, rec, http.StatusOK)
 }
@@ -380,6 +383,59 @@ func TestFindingsViewCarriesTheBlockedWarning(t *testing.T) {
 	}
 	if got := a.findings(base.ID); got.BlockedWarning {
 		t.Errorf("the findings view of a scan that was not blocked = %+v, want no warning", got)
+	}
+}
+
+// R21: a scan whose coverage egress cut, a start URL's host and port it could
+// not reach or a refusal on the site's own hosts, may no longer find what it
+// could not reach, as when an http:// site went down and egress answered
+// feroxbuster's every request with its own 502. Its findings view carries the
+// scan view's coverage_warning beside blocked_warning, so a client that reads
+// it alone never takes those for fixes. A finished scan's refusals are the
+// stored ones, a running scan's those egress has logged so far, and a
+// third-party host egress refused cuts nothing.
+func TestFindingsViewCarriesTheCoverageWarning(t *testing.T) {
+	f := newFixture(t)
+	a := f.api()
+	shop := f.site("Shop", "http://shop.example/")
+	at := "http://shop.example/"
+	kept := fnd(zap.Name, "10038", "shop.example", at)
+	gone := fnd(zap.Name, "10020", "shop.example", at)
+	ran(t, f, shop, map[string]scan.RunState{zap.Name: scan.RunCompleted}, kept, gone)
+
+	down := ran(t, f, shop, map[string]scan.RunState{zap.Name: scan.RunCompleted}, kept)
+	if err := f.store.SaveRefusals(t.Context(), down.ID, []scan.Refused{
+		{Host: "shop.example", Port: 80, Reason: egress.ReasonUnreachable},
+	}); err != nil {
+		t.Fatalf("SaveRefusals: %v", err)
+	}
+	got := a.findings(down.ID)
+	if !got.CoverageWarning || got.BlockedWarning || len(got.Fixed) != 1 || got.Fixed[0].RuleID != "10020" {
+		t.Fatalf("the findings view of a scan that could not reach its start URL = %+v, "+
+			"want the coverage warning beside zap's 10020 as fixed", got)
+	}
+	if v := a.view(down.ID); !v.CoverageWarning {
+		t.Fatalf("the scan view = %+v, want the coverage warning the findings view carries", v)
+	}
+
+	fonts := ran(t, f, shop, map[string]scan.RunState{zap.Name: scan.RunCompleted}, kept)
+	if err := f.store.SaveRefusals(t.Context(), fonts.ID, []scan.Refused{
+		{Host: "fonts.example.net", Port: 443, Reason: egress.ReasonOutOfScope},
+	}); err != nil {
+		t.Fatalf("SaveRefusals: %v", err)
+	}
+	if got := a.findings(fonts.ID); got.CoverageWarning {
+		t.Errorf("the findings view of a scan that refused only another site = %+v, want no coverage warning", got)
+	}
+
+	live := running(t, f, shop, []string{zap.Name}, kept)
+	if got := a.findings(live.ID); got.CoverageWarning {
+		t.Fatalf("the findings view of a running scan egress refused nothing for = %+v, want no coverage warning", got)
+	}
+	f.scope.refuse(egress.Refusal{ScanID: live.ID, Host: "shop.example", Port: 80, Reason: egress.ReasonUnreachable})
+	if got := a.findings(live.ID); !got.CoverageWarning {
+		t.Errorf("the findings view of a running scan whose start URL egress could not reach = %+v, "+
+			"want the coverage warning", got)
 	}
 }
 

@@ -964,6 +964,30 @@ func TestFindingsFailARunThatGotNoAnswer(t *testing.T) {
 	}
 }
 
+// R21, by hand on the 0.3.0 images: feroxbuster through a live egress to an
+// http:// site whose host refuses every connection on port 80. Egress answers
+// each plain-HTTP request with its own 502, which is an answer, so the run
+// ends with every request answered and no error: 4,760 requests, 0 errors,
+// 4,760 server errors, each filtered as the wildcard its probes learned. No
+// rule of the adapter's can tell the site was down, and none guesses from a
+// 502. Egress logs the start URL's host and port as unreachable instead,
+// which sets the scan's coverage warning, and the findings view then lists
+// what the scan no longer found under its caveat
+// (scan.TestFindingsViewCarriesTheCoverageWarning).
+func TestAnHTTPSiteDownBehindEgressReadsAsAnswered(t *testing.T) {
+	results := fixture(t, "http_site_down_behind_egress.jsonl")
+	if stats := statistics(t, results); stats["requests"] != 4760.0 || stats["errors"] != 0.0 || stats["server_errors"] != 4760.0 {
+		t.Fatalf("the fixture's statistics %v, want 4,760 requests, every one egress's 5xx", stats)
+	}
+	work := workWithResults(t, results)
+	if found, err := feroxbuster.New().Findings(t.Context(), testJob(job.Safe, "http://deadsite/"), work); err != nil || len(found) != 0 {
+		t.Errorf("Findings = %+v, %v, want no findings and no error", found, err)
+	}
+	if got, want := observe(t, work), (job.Answers{Total: 4760, Requests: 4760}); got != want {
+		t.Errorf("Observe = %+v, want %+v", got, want)
+	}
+}
+
 // A run that got some answers, however few, is no run that reached nothing:
 // its findings and counts stay as they were, and the server's share rule
 // judges its unanswered requests. So does a run that made no request, and a

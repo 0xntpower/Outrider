@@ -227,20 +227,25 @@ func (r *running) noteWalls(results []egress.ProbeResult) {
 }
 
 // answersOf is what st, a run's final status, counts of the run's answers, and
-// nil when it counts none. Counts that cannot be, below zero, with more walls
-// than answers or more unanswered requests than requests, or too many to take
-// a share of, are logged and count as none: no evidence either way.
+// nil when it counts none. The wall counts (Total, Blocked) and the request
+// counts (Requests, Unanswered) are judged apart, so a bad pair never takes
+// the other's evidence with it. A pair that cannot be, below zero, with more
+// walls than answers or more unanswered requests than requests, or too many
+// to take a share of, is logged and counts as zero: no evidence either way.
 func answersOf(ctx context.Context, id int64, scanner string, st job.Status) *job.Answers {
 	if st.Observed == nil || st.Observed.Answers == nil {
 		return nil
 	}
 	a := *st.Observed.Answers
-	if a.Blocked < 0 || a.Blocked > a.Total || a.Total > math.MaxInt/100 ||
-		a.Unanswered < 0 || a.Unanswered > a.Requests || a.Requests > math.MaxInt/100 {
+	if a.Blocked < 0 || a.Blocked > a.Total || a.Total > math.MaxInt/100 {
 		slog.WarnContext(ctx, "the scanner's counts of its answers cannot be right, so they are no evidence",
-			"scan_id", id, "scanner", scanner, "total", a.Total, "blocked", a.Blocked, "requests", a.Requests,
-			"unanswered", a.Unanswered)
-		return nil
+			"scan_id", id, "scanner", scanner, "total", a.Total, "blocked", a.Blocked)
+		a.Total, a.Blocked = 0, 0
+	}
+	if a.Unanswered < 0 || a.Unanswered > a.Requests || a.Requests > math.MaxInt/100 {
+		slog.WarnContext(ctx, "the scanner's counts of its requests cannot be right, so they are no evidence",
+			"scan_id", id, "scanner", scanner, "requests", a.Requests, "unanswered", a.Unanswered)
+		a.Requests, a.Unanswered = 0, 0
 	}
 	return &a
 }

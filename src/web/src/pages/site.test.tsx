@@ -40,7 +40,13 @@ const completed = {
   runs: [{ scanner: "zap", state: "completed" }],
 }
 
-const noFindings = { has_baseline: false, findings: [], fixed: [], dismissed_count: 0 }
+const noFindings = {
+  has_baseline: false,
+  findings: [],
+  fixed: [],
+  dismissed_count: 0,
+  coverage_warning: false,
+}
 
 // The site page's latest completed scan as its own page reads it, and every
 // scan's findings.
@@ -322,6 +328,7 @@ test("the site page shows the findings of its latest completed scan", async () =
       ],
       fixed: [],
       dismissed_count: 0,
+      coverage_warning: false,
     }),
   })
   const section = await screen.findByRole("region", { name: "Findings" })
