@@ -18,8 +18,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"golang.org/x/net/idna"
-
 	"outrider/internal/finding"
 )
 
@@ -130,8 +128,8 @@ type refusalKey struct {
 // destination is where a request asks egress to connect.
 type destination struct {
 	method string
-	// host is in the IDNA ASCII form dialedHost gives, normalized as
-	// finding.NormalizeHost spells it, without an IPv6 literal's brackets.
+	// host is ASCII, normalized as finding.NormalizeHost spells it, without
+	// an IPv6 literal's brackets.
 	host      string
 	port      int
 	plainHTTP bool
@@ -271,40 +269,26 @@ func forwardDestination(r *http.Request) (destination, error) {
 }
 
 // newDestination validates a host and port taken from a request. The host
-// becomes the name egress dials, as dialedHost converts it, so on every path,
-// a tunnel, plain HTTP or a probe, the scope judges the name that is dialed.
+// must be ASCII, so an internationalized name comes in its xn-- form and is
+// lower-cased like any other. A host that is not ASCII is refused rather than
+// converted: http.Transport converts it with its own copy of the IDNA tables,
+// so a conversion here could judge a name other than the one dialed (U+0130
+// lower-cases to an ASCII i, but UTS 46 maps it to i and U+0307).
 func newDestination(method, host, port string, plainHTTP bool) (destination, error) {
 	n, err := strconv.Atoi(port)
 	if err != nil || n < 1 || n > 65535 {
 		return destination{}, fmt.Errorf("port %q is not a number from 1 to 65535", port)
 	}
-	host, err = dialedHost(host)
-	if err != nil {
-		return destination{}, err
+	for i := range len(host) {
+		if host[i] >= utf8.RuneSelf {
+			return destination{}, fmt.Errorf("host %q is not ASCII: egress takes an internationalized name only in its xn-- form", host)
+		}
 	}
 	host = finding.NormalizeHost(host)
 	if host == "" || len(host) > maxHostLen {
 		return destination{}, fmt.Errorf("host %q is empty or longer than %d bytes", host, maxHostLen)
 	}
 	return destination{method: method, host: host, port: n, plainHTTP: plainHTTP}, nil
-}
-
-// dialedHost is host as http.Transport dials it. The transport converts a host
-// with a byte past ASCII by idna.Lookup and leaves any other as it is, and so
-// does dialedHost. Lower-casing is not that conversion: U+0130 lower-cases to
-// an ASCII i, but UTS 46 maps it to i and U+0307. A host the profile refuses is
-// an error here, since the transport would dial it raw.
-func dialedHost(host string) (string, error) {
-	for i := range len(host) {
-		if host[i] >= utf8.RuneSelf {
-			ascii, err := idna.Lookup.ToASCII(host)
-			if err != nil {
-				return "", fmt.Errorf("host %q has no IDNA ASCII form: %w", host, err)
-			}
-			return ascii, nil
-		}
-	}
-	return host, nil
 }
 
 // admit reads the scope and checks d against it. When it refuses d it has
