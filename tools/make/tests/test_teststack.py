@@ -350,3 +350,21 @@ def test_run_stack_draws_new_subnets_until_its_tries_run_out(
     assert teststack.run_stack(tmp_path, "outrider-test-", {}, lambda _stack: True) == came_up
     assert len(drawn) == draws
     assert len(set(drawn)) == len(drawn)
+
+
+def test_request_log_errors_name_the_stack(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Every scanner's stack runs at once, so an error names its stack.
+    def gone(_cmd: Sequence[str], **_kwargs: object) -> runner.RunResult:
+        return runner.RunResult(ok=False, stderr="gone")
+
+    monkeypatch.setattr(runner, "run", gone)
+    stack = teststack.Stack(
+        root=tmp_path, project="outrider-contract-zap-ab12", argv=(), env={}, subnets=SUBNETS
+    )
+    assert teststack.read_requests(stack) is None
+    assert not teststack.clear_requests(stack)
+    err = capsys.readouterr().err
+    assert "cannot read the request log of testtarget in outrider-contract-zap-ab12" in err
+    assert "cannot clear the request log of testtarget in outrider-contract-zap-ab12" in err

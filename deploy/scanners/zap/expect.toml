@@ -73,9 +73,11 @@ fingerprint = true
 # sent all 200 within one second, and the check failed that run. At the test
 # rate of 500 the allowance of 750 would hide the browser. 50 divides 1000,
 # so ZAP's whole-millisecond limiter keeps to it exactly. The Attack job's
-# 2,667 requests took 2 min 24 s, and the whole zap contract run, both
-# levels, 3 min 14 s, beside the other scanners' runs, when last measured
-# (2026-12-07).
+# 2,682 requests took 2 min 17 s, and the whole zap contract run, both
+# levels, 3 min 6 s, beside the other scanners' runs, when last measured
+# (2026-12-07). Safe runs at the test rate of 500 with no rate check, since
+# this one proves ZAP's limit for both levels: zap.go passes the job's rate
+# as the same -config network.ratelimit.rules.rule(0).reqsPerSec at either.
 rate = 50
 rate_check = true
 rate_burst = 1.5

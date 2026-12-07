@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -103,6 +104,25 @@ func TestStepsAreTheWholeJob(t *testing.T) {
 	}
 	if got.Path != want.Path || !slices.Equal(got.Args, want.Args) || got.Dir != want.Dir || !slices.Equal(got.Env, want.Env) {
 		t.Fatalf("the step runs %q %q in %q, want Command's %q %q in %q", got.Path, got.Args, got.Dir, want.Path, want.Args, want.Dir)
+	}
+}
+
+// testssl.sh runs the same checks at both levels, as the contract tests'
+// expect.toml says: a Safe and an Attack job get the same command.
+func TestCommandIsTheSameAtBothLevels(t *testing.T) {
+	work := t.TempDir()
+	command := func(level job.Level) *exec.Cmd {
+		j := testJob("https://site.example/", "https://other.example:8443/")
+		j.Level = level
+		cmd, err := testssl.New().Command(t.Context(), j, work)
+		if err != nil {
+			t.Fatalf("Command at %v: %v", level, err)
+		}
+		return cmd
+	}
+	s, a := command(job.Safe), command(job.Attack)
+	if s.Path != a.Path || !slices.Equal(s.Args, a.Args) || s.Dir != a.Dir || !slices.Equal(s.Env, a.Env) {
+		t.Fatalf("Safe runs %q %q in %q, Attack %q %q in %q", s.Path, s.Args, s.Dir, a.Path, a.Args, a.Dir)
 	}
 }
 

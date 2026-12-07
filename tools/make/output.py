@@ -44,10 +44,11 @@ def bold(text: str) -> str:
 
 def error(msg: str, detail_text: str = "") -> None:
     """Print an error with a red 'error:' prefix to stderr, and its detail
-    indented under it."""
-    print(f"{c(Color.RED, 'error')}: {msg}", file=sys.stderr)
-    for line in detail_text.splitlines():
-        print(f"       {c(Color.GRAY, line)}", file=sys.stderr)
+    indented under it, in one write, so a line another thread prints cannot
+    land inside the block."""
+    lines = [f"{c(Color.RED, 'error')}: {msg}"]
+    lines.extend(f"       {c(Color.GRAY, line)}" for line in detail_text.splitlines())
+    sys.stderr.write("\n".join(lines) + "\n")
 
 
 def detail(msg: str) -> None:

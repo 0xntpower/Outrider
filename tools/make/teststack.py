@@ -581,13 +581,14 @@ def read_requests(stack: Stack) -> list[Request] | None:
     """The requests the stack's test target logged since its request log was
     last cleared, or None having said why they cannot be read."""
     read = stack.compose(["exec", "-T", TESTTARGET, "cat", REQUEST_LOG])
+    unread = f"cannot read the request log of {TESTTARGET} in {stack.project}"
     if not read.ok:
-        output.error(f"cannot read the request log of {TESTTARGET}", read.combined)
+        output.error(unread, read.combined)
         return None
     try:
         requests = parse_requests(read.stdout)
     except ValueError as exc:
-        output.error(f"cannot read the request log of {TESTTARGET}", str(exc))
+        output.error(unread, str(exc))
         return None
     return requests
 
@@ -598,7 +599,9 @@ def clear_requests(stack: Stack) -> bool:
     open, so its next line starts the emptied log."""
     cleared = stack.compose(["exec", "-T", TESTTARGET, "sh", "-c", f": > {REQUEST_LOG}"])
     if not cleared.ok:
-        output.error(f"cannot clear the request log of {TESTTARGET}", cleared.combined)
+        output.error(
+            f"cannot clear the request log of {TESTTARGET} in {stack.project}", cleared.combined
+        )
     return cleared.ok
 
 
