@@ -90,6 +90,22 @@ test("each level says what it runs", async () => {
   )
 })
 
+// Through Tor feroxbuster keeps Safe's wordlist at Attack too (R21), so the
+// Attack level promises the larger one only on the direct route.
+test("the Attack level says what feroxbuster takes through Tor", async () => {
+  openNewScan({})
+  const user = userEvent.setup()
+  const attack = await screen.findByRole("radio", { name: "Attack" })
+  await user.click(screen.getByRole("radio", { name: "Through Tor" }))
+  expect(attack).toHaveAccessibleDescription(
+    "Everything in Safe, plus attack payloads such as injection and XSS. Through Tor, feroxbuster keeps Safe's wordlist and searches each directory it finds.",
+  )
+  await user.click(screen.getByRole("radio", { name: "Direct" }))
+  expect(attack).toHaveAccessibleDescription(
+    "Everything in Safe, plus attack payloads such as injection and XSS, and a larger wordlist that also searches each directory it finds.",
+  )
+})
+
 test("a new scan is Safe unless Attack is chosen, and opens the scan page", async () => {
   const requests = openNewScan({ "POST /api/v1/sites/1/scans": json(started, 201) })
   const user = userEvent.setup()

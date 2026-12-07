@@ -1,6 +1,6 @@
 import { render, screen } from "@solidjs/testing-library"
 import { expect, test } from "vitest"
-import type { Severity } from "~/api/types"
+import type { ScanStatus, Severity } from "~/api/types"
 import { FindingMarkBadge, ScanBlockedBadge, ScanStatusBadge, SeverityBadge } from "./status-badge"
 
 // The Voltz report's severity bands: critical convicts, high flags, and the
@@ -28,9 +28,22 @@ test("a running scan's chip is in the info tone, a thing in motion the owner sta
   expect(screen.getByText("Running")).toHaveAttribute("data-variant", "info")
 })
 
-// A blocked scan's mark sits beside its status, which reads Completed in the
-// ok tone, so it takes the blocked alert's warn tone to outweigh it.
-test("a blocked scan's mark is the warn chip", () => {
+// A blocked scan's mark sits on the site page above findings that carry
+// severities, so it spends no tone either (HRW 6.3).
+test("a blocked scan's mark is the neutral chip, never a tone", () => {
   render(() => <ScanBlockedBadge />)
-  expect(screen.getByText("Blocked")).toHaveAttribute("data-variant", "warn")
+  expect(screen.getByText("Blocked")).toHaveAttribute("data-variant", "neutral")
+})
+
+// Completed in the ok tone beside Blocked would read as plainly done, so a
+// blocked completed scan's status is muted. A blocked scan of another status
+// keeps its tone, and a completed scan that was not blocked keeps ok.
+test.each<[ScanStatus, boolean, string]>([
+  ["completed", true, "muted"],
+  ["completed", false, "ok"],
+  ["failed", true, "bad"],
+  ["running", true, "info"],
+])("a %s scan's chip, blocked %s, is in the %s tone", (status, blocked, tone) => {
+  render(() => <ScanStatusBadge status={status} blocked={blocked} />)
+  expect(screen.getByText(/^(Completed|Failed|Running)$/)).toHaveAttribute("data-variant", tone)
 })

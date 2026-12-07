@@ -204,7 +204,10 @@ function SiteScans(props: { siteId: number }) {
                         </TableCell>
                         <TableCell>
                           <span class="flex flex-wrap items-center gap-1.5">
-                            <ScanStatusBadge status={scan().status} />
+                            <ScanStatusBadge
+                              status={scan().status}
+                              blocked={scan().blocked_warning}
+                            />
                             <Show when={scan().blocked_warning}>
                               <ScanBlockedBadge />
                             </Show>
