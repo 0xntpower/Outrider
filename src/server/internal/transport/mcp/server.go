@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"net/http"
 	"runtime/debug"
+	"slices"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -90,13 +91,17 @@ type Deps struct {
 
 // server is the MCP face.
 //
-// Safe for concurrent use: every field is read-only after construction.
+// Safe for concurrent use: every field is read-only after construction, and
+// the channel in attacks is what orders the calls that share it.
 type server struct {
 	deps Deps
 	// signer signs and checks the confirmation of a question put to the
 	// owner, and now is the clock a confirmation's expiry is checked against.
 	signer signer
 	now    func() time.Time
+	// attacks admits one attack start at a time, held from reading what its
+	// confirmation binds to the start it sends.
+	attacks chan struct{}
 }
 
 // newServer is the server on d. A key that is not 32 bytes is a wiring
@@ -106,7 +111,7 @@ func newServer(d Deps) *server {
 	if len(d.Key) != sha256.Size {
 		panic(fmt.Sprintf("mcptransport: the confirmation key is %d bytes, want %d", len(d.Key), sha256.Size))
 	}
-	return &server{deps: d, signer: signer{key: d.Key}, now: time.Now}
+	return &server{deps: d, signer: signer{key: d.Key}, now: time.Now, attacks: make(chan struct{}, 1)}
 }
 
 // Handler is the endpoint: one protocol server, built once, that answers
@@ -116,7 +121,11 @@ func newServer(d Deps) *server {
 // and refuses cross-site and non-JSON writes, so a page the owner has open
 // never reaches a tool. The handler is safe for concurrent use.
 func Handler(d Deps) http.Handler {
-	s := newServer(d)
+	return newServer(d).handler()
+}
+
+// handler is the endpoint on s.
+func (s *server) handler() http.Handler {
 	protocol := s.newProtocolServer()
 	return mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return protocol },
@@ -147,7 +156,7 @@ func (s *server) newProtocolServer() *mcp.Server {
 			Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
 			Logger:       s.sdkLogger(),
 		})
-	for _, t := range s.views() {
+	for _, t := range slices.Concat(s.views(), s.actions()) {
 		protocol.AddTool(t.describe(), s.call(t))
 	}
 	return protocol

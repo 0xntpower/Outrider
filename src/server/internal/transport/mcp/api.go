@@ -22,7 +22,10 @@ type apiError struct {
 func (e *apiError) Error() string { return e.message }
 
 // send calls the API in process with body as JSON when there is one, and
-// answers the body the API wrote. A status of 400 or more is an *apiError.
+// answers the body the API wrote. A status of 300 or more is an *apiError:
+// the API redirects nowhere, so a redirect is the mux cleaning a path no
+// route takes, such as one a dot segment in a fingerprint changed, and never
+// the call done.
 func (s *server) send(ctx context.Context, method, path string, body any) ([]byte, error) {
 	payload := io.Reader(http.NoBody)
 	if body != nil {
@@ -41,7 +44,7 @@ func (s *server) send(ctx context.Context, method, path string, body any) ([]byt
 	}
 	w := &recorder{header: http.Header{}}
 	s.deps.API.ServeHTTP(w, r)
-	if w.status >= http.StatusBadRequest {
+	if w.status >= http.StatusMultipleChoices {
 		return nil, refusal(w.status, w.body.Bytes())
 	}
 	return w.body.Bytes(), nil
