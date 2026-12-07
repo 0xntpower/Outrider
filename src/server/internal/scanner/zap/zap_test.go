@@ -753,17 +753,18 @@ func TestObserveCountsZAPAnswers(t *testing.T) {
 // ZAP counts every site it reached, a third-party host a page's script came
 // from among them, which a Client Spider's browser asks for. Only the job's
 // own hosts count, whatever the scheme and port, and the case and trailing
-// dot of either spelling. A 429 is blocked as a 403 is.
+// dot of either spelling. A 429 or a 503 is blocked as a 403 is, and a 502,
+// egress's own answer when it cannot reach the site, is no wall.
 func TestObserveCountsOnlyTheJobsHosts(t *testing.T) {
 	answers := `{
 		"https://shop.example": {"stats.code.200": 5, "stats.code.403": 2, "stats.code.429": 1},
 		"http://shop.example": {"stats.code.301": 3},
-		"https://shop.example:8443": {"stats.code.404": 4},
+		"https://shop.example:8443": {"stats.code.404": 4, "stats.code.503": 6, "stats.code.502": 7},
 		"https://Other.Example.": {"stats.code.200": 2},
 		"https://cdn.third-party.example": {"stats.code.403": 40}
 	}`
 	j := testJob(job.Safe, 20*time.Minute, "https://Shop.Example./", "https://other.example/app")
-	if got, want := observe(t, j, workWithAnswers(t, answers)), (job.Answers{Total: 17, Blocked: 3}); got != want {
+	if got, want := observe(t, j, workWithAnswers(t, answers)), (job.Answers{Total: 30, Blocked: 9}); got != want {
 		t.Errorf("Observe = %+v, want %+v, the job's two hosts alone", got, want)
 	}
 }
