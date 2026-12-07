@@ -75,9 +75,14 @@ func TestClassifyBlock(t *testing.T) {
 			want: "200 with an Imperva block page",
 		},
 		{
-			name: "Imperva's challenge on a 200", status: http.StatusOK,
+			name: "Imperva's challenge on a 403", status: http.StatusForbidden,
 			body: `<html><head><meta name="robots" content="noindex,nofollow"><script src="/_Incapsula_Resource?SWJIYLWA=719d34d31c8e3a6e6fffd425f7e032f3"></script></head><body></body></html>`,
-			want: "200 with an Imperva block page",
+			want: "403 with an Imperva block page",
+		},
+		// R11: Imperva puts its script on ordinary pages too.
+		{
+			name: "a 200 page that loads Imperva's script", status: http.StatusOK,
+			body: `<html><head><script src="/_Incapsula_Resource?SWJIYLWA=719d34d31c8e3a6e6fffd425f7e032f3"></script></head><body>hello</body></html>`,
 		},
 		{
 			name: "PerimeterX on a 200", status: http.StatusOK,
