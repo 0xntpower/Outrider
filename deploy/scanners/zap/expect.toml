@@ -26,6 +26,12 @@
 # links to, and no post of the account page's logout form reaches the target,
 # though the spiders post the account page's other form. A request to either
 # path would fail the job.
+#
+# Each job's final status must carry ZAP's count of its answers, above zero,
+# from which a Tor scan's share of blocked answers is judged.
+
+[observed]
+answers = true
 
 [safe]
 rules = [
