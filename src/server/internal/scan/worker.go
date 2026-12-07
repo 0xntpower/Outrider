@@ -35,8 +35,13 @@ const (
 	// within the probe wait.
 	reasonProbe = "Outrider could not probe the site through Tor"
 	// reasonBlockedAtStart fails a Tor scan whose every start URL its start
-	// probe found blocked, and is its blocked reason too.
+	// probe found blocked, the site answering at least one, and is its
+	// blocked reason too.
 	reasonBlockedAtStart = "Blocked through Tor: the site challenged or refused Tor"
+	// reasonNoAnswerAtStart fails a Tor scan none of whose start URLs
+	// answered its start probe through Tor, and is its blocked reason too: a
+	// site that drops Tor's connections, or a Tor that reaches nothing.
+	reasonNoAnswerAtStart = "No start URL answered through Tor"
 )
 
 var (
@@ -239,7 +244,7 @@ func (s *Service) run(ctx context.Context, sc Scan, headers job.Headers) bool {
 	err := s.begin(ctx, r, headers)
 	// The jobs hold the session now, and the service lets go of it.
 	s.forget(sc.ID)
-	if err == nil {
+	if err == nil && !r.cancelled {
 		err = s.supervise(ctx, r)
 	}
 	s.end(ctx, r, err)
@@ -248,14 +253,16 @@ func (s *Service) run(ctx context.Context, sc Scan, headers job.Headers) bool {
 
 // begin clears every other route's scope, then publishes the scan's on its
 // route's lane, then probes the start URLs through that lane (startProbe),
-// then hands each scanner its job, which names that lane's proxy. So the
-// egress of the other route holds no scope and refuses everything the scan
-// sends it. A Tor scan first asks Tor again whether it has finished
-// bootstrapping, since Tor can stop after Start asked, and fails before it
-// clears, publishes or writes anything when it has not. A worker that stopped
-// before that ask is errStopping, not Tor not ready. A Tor scope carries a
-// fresh isolation nonce, which r keeps for the scan. A run whose job cannot
-// be handed over fails at once, and the scan goes on with the others.
+// then, unless the owner cancelled meanwhile, hands each scanner its job,
+// which names that lane's proxy. So the egress of the other route holds no
+// scope and refuses everything the scan sends it. A cancel during the probe
+// leaves r cancelled with no task, and the scan ends cancelled. A Tor scan
+// first asks Tor again whether it has finished bootstrapping, since Tor can
+// stop after Start asked, and fails before it clears, publishes or writes
+// anything when it has not. A worker that stopped before that ask is
+// errStopping, not Tor not ready. A Tor scope carries a fresh isolation
+// nonce, which r keeps for the scan. A run whose job cannot be handed over
+// fails at once, and the scan goes on with the others.
 func (s *Service) begin(ctx context.Context, r *running, headers job.Headers) error {
 	lane := s.lanes[r.scan.Route]
 	scope := scopeOf(r.scan)
@@ -280,6 +287,13 @@ func (s *Service) begin(ctx context.Context, r *running, headers job.Headers) er
 		"allow_oob", scope.AllowOOB)
 	if err := s.startProbe(ctx, r); err != nil {
 		return err
+	}
+	if s.takeCancel(r.scan.ID) {
+		// The owner cancelled while the probe ran, which takes up to
+		// ProbeWait. No job is written, and the scan ends cancelled.
+		r.cancelled = true
+		slog.InfoContext(ctx, "the scan was cancelled during its start probe, so no job is written", "scan_id", r.scan.ID)
+		return nil
 	}
 	r.tasks = make([]*task, 0, len(r.scan.Runs))
 	for i := range r.scan.Runs {
@@ -453,8 +467,14 @@ func (s *Service) sampleExits(ctx context.Context, r *running) {
 	if err == nil {
 		err = s.store.SaveExits(ctx, r.scan.ID, exits)
 	}
-	if err == nil {
+	switch {
+	case err == nil:
 		r.exitErr = ""
+		return
+	case ctx.Err() != nil:
+		// The worker stopped during the read, which is why it failed. The
+		// end reads the exits once more under a context the stop does not
+		// end.
 		return
 	}
 	if msg := err.Error(); msg != r.exitErr {
@@ -624,20 +644,24 @@ func (s *Service) record(ctx context.Context, id int64, t *task) error {
 
 // end ends the scan, whatever stopped it, cause being nil when every run
 // ended. In order: a Tor scan whose runs all ended on their own, not
-// cancelled, has its start URLs probed again (endProbe), the refusals the
-// scan's egress logged are saved while its scope still names the scan (R11),
-// every lane's scope is cleared, so both egresses refuse everything, every
-// job directory is cleared, which also stops a job still open, a Tor scan
-// ends its use of Tor (endTor), and the scan's end is recorded. A scan that
-// vanished (R36) gets the cleanup and no record. When ctx has ended, before
-// or during the end probe, the cleanup is all, and the store keeps the scan
-// running for Recover.
+// cancelled, has its start URLs probed again (endProbe), and ends cancelled
+// if the owner cancelled meanwhile, the refusals the scan's egress logged
+// are saved while its scope still names the scan (R11), every lane's scope
+// is cleared, so both egresses refuse everything, every job directory is
+// cleared, which also stops a job still open, a Tor scan ends its use of Tor
+// (endTor), and the scan's end is recorded. A scan that vanished (R36) gets
+// the cleanup and no record. When ctx has ended, before or during the end
+// probe, the cleanup is all, and the store keeps the scan running for
+// Recover.
 func (s *Service) end(ctx context.Context, r *running, cause error) {
 	id := r.scan.ID
 	vanished, stopping := errors.Is(cause, errVanished), errors.Is(cause, errStopping)
 	if cause == nil && !r.cancelled && r.scan.Route == RouteTor {
 		s.endProbe(ctx, r)
 		stopping = ctx.Err() != nil
+		// A cancel that came while the end probe ran ends the scan
+		// cancelled, as one that came a moment sooner would have.
+		r.cancelled = s.takeCancel(id)
 	}
 	if !vanished && !stopping {
 		vanished = s.saveRefusals(ctx, r)

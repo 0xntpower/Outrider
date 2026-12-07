@@ -210,14 +210,14 @@ func TestRenderShowsTheBlockedWarning(t *testing.T) {
 	r.Route = "tor"
 	r.BlockedWarning = true
 	r.BlockedReason = "Blocked through Tor at the start: https://shop.example/account. " +
-		"zap met a challenge, 403 or 429 in 70% of its 1000 answers."
+		"zap met a challenge or a block in 70% of its 1000 answers."
 	r.Refusals = []report.Refusal{{Host: "www.shop.example", Port: 443, Reason: "host out of scope"}}
 	head := top(t, render(t, r))
 	for _, want := range []string{
 		heading,
 		`<p class="notice">The site may have blocked or challenged this scan, so its findings may not be all the site has.</p>`,
 		`<p class="text">Blocked through Tor at the start: https://shop.example/account. ` +
-			`zap met a challenge, 403 or 429 in 70% of its 1000 answers.</p>`,
+			`zap met a challenge or a block in 70% of its 1000 answers.</p>`,
 	} {
 		if !strings.Contains(head, want) {
 			t.Errorf("the top of the report lacks %s:\n%s", want, head)
@@ -252,8 +252,8 @@ func TestRenderListsOtherSitesApart(t *testing.T) {
 	}
 	for _, row := range []string{
 		"These alone do not cut the scan's coverage.",
-		"A start URL that redirects to another site does, and is listed under Coverage cut short when Outrider saw " +
-			"the redirect as the scan started.",
+		"A start URL that redirects to another site does. Outrider checks for that as a scan without a session " +
+			"starts, and lists what it finds under Coverage cut short.",
 		`<td class="url">fonts.example.net</td><td>443</td>`,
 		`<td class="url">static.third-party.invalid</td><td>80</td>`,
 	} {

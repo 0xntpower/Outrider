@@ -40,11 +40,12 @@ const reasonEndProbe = "Outrider could not probe the site through Tor as the sca
 var wallStatuses = []int{http.StatusForbidden, http.StatusTooManyRequests, http.StatusServiceUnavailable}
 
 // startProbe probes the scan's start URLs through its lane's egress, once its
-// scope is published and before any job. On both routes it keeps each start
-// URL that redirects to another site as a cut of the scan's coverage
-// (saveRedirects, Plan A R28). A direct scan judges nothing else, and a probe
-// that fails leaves it to run. A Tor scan whose probe fails is a failure with
-// reasonProbe. Every start URL blocked is a failure with reasonBlockedAtStart,
+// scope is published and before any job. On both routes a scan without a
+// session keeps each start URL that redirects to another site as a cut of its
+// coverage (saveRedirects, Plan A R28). A direct scan judges nothing else, and
+// a probe that fails leaves it to run. A Tor scan whose probe fails is a
+// failure with reasonProbe. Every start URL blocked is a failure with
+// reasonBlockedAtStart, or reasonNoAnswerAtStart when none answered at all,
 // which is its blocked reason too, and some blocked is a blocked reason
 // recorded at once, so the scan's page shows it while the scan runs. A worker
 // that stopped is errStopping, and a scan that vanished errVanished.
@@ -62,8 +63,13 @@ func (s *Service) startProbe(ctx context.Context, r *running) error {
 		return nil
 	}
 	r.noteWalls(results)
-	if err := s.saveRedirects(ctx, r, results); err != nil {
-		return err
+	// A probe carries no session, and a scan with one sends it with every
+	// request, so a start URL that sends a visitor without it to a login on
+	// another site says nothing of where the scanners go.
+	if !r.scan.HasSession {
+		if err := s.saveRedirects(ctx, r, results); err != nil {
+			return err
+		}
 	}
 	if !tor {
 		return nil
@@ -73,8 +79,12 @@ func (s *Service) startProbe(ctx context.Context, r *running) error {
 	case 0:
 		return nil
 	case len(r.scan.URLs):
-		r.blocked = append(r.blocked, reasonBlockedAtStart)
-		return &failure{reason: reasonBlockedAtStart, err: errBlockedAtStart}
+		reason := reasonBlockedAtStart
+		if !anyAnswered(r.scan.URLs, results) {
+			reason = reasonNoAnswerAtStart
+		}
+		r.blocked = append(r.blocked, reason)
+		return &failure{reason: reason, err: errBlockedAtStart}
 	}
 	r.blocked = append(r.blocked, "Blocked through Tor at the start: "+strings.Join(blocked, ", ")+".")
 	return s.recordBlocked(ctx, r)
@@ -185,6 +195,14 @@ func offSiteRedirects(sc Scan, results []egress.ProbeResult) []Refused {
 	return out
 }
 
+// anyAnswered reports whether results hold an answer to one of urls. A URL
+// that got no answer through Tor after the retry has no status.
+func anyAnswered(urls []string, results []egress.ProbeResult) bool {
+	return slices.ContainsFunc(results, func(res egress.ProbeResult) bool {
+		return res.Status != 0 && slices.Contains(urls, res.URL)
+	})
+}
+
 // blockedURLs are the start URLs, urls, that results judge blocked, in the
 // order of urls.
 func blockedURLs(urls []string, results []egress.ProbeResult) []string {
@@ -240,7 +258,7 @@ func (r *running) shareParts() []string {
 		if a.Total < minShareAnswers && (a.Blocked < a.Total || !r.walled) {
 			continue
 		}
-		parts = append(parts, t.run.Scanner+" met a challenge, 403 or 429 in "+strconv.Itoa(a.Blocked*100/a.Total)+
+		parts = append(parts, t.run.Scanner+" met a challenge or a block in "+strconv.Itoa(a.Blocked*100/a.Total)+
 			"% of its "+strconv.Itoa(a.Total)+" answers.")
 	}
 	return parts
