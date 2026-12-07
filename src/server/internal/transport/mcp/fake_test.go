@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -62,6 +63,8 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.got = append(f.got, apiRequest{method: r.Method, path: r.URL.Path, body: string(body)})
 	f.mu.Unlock()
+	// The handler a test registered reads the body as the real one does.
+	r.Body = io.NopCloser(bytes.NewReader(body))
 	f.mux.ServeHTTP(w, r)
 }
 
@@ -75,20 +78,68 @@ func (f *fakeAPI) requests() []apiRequest {
 // testKey is the confirmation key every test server signs with.
 var testKey = bytes.Repeat([]byte{7}, 32)
 
+// logLines keeps what a test server logs, one JSON line per record.
+//
+// Safe for concurrent use: the server logs from its request goroutines while
+// the test reads.
+type logLines struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *logLines) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+// String is every line logged so far.
+func (l *logLines) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+// served is an MCP server under test: where it listens, and what it logged.
+type served struct {
+	*httptest.Server
+	log *logLines
+}
+
 // serve is the MCP server on api, listening until the test ends.
-func serve(t *testing.T, api http.Handler) *httptest.Server {
+func serve(t *testing.T, api http.Handler) served {
 	t.Helper()
-	srv := httptest.NewServer(mcptransport.Handler(mcptransport.Deps{API: api, Key: testKey, Version: "test"}))
+	return listen(t, api, mcptransport.Handler)
+}
+
+// serveAt is serve with a server whose clock reads now.
+func serveAt(t *testing.T, api http.Handler, now func() time.Time) served {
+	t.Helper()
+	return listen(t, api, func(d mcptransport.Deps) http.Handler { return mcptransport.HandlerAt(d, now) })
+}
+
+// listen serves what handler makes of api until the test ends, its log kept.
+func listen(t *testing.T, api http.Handler, handler func(mcptransport.Deps) http.Handler) served {
+	t.Helper()
+	log := &logLines{}
+	d := mcptransport.Deps{API: api, Key: testKey, Version: "test", Log: slog.New(slog.NewJSONHandler(log, nil))}
+	srv := httptest.NewServer(handler(d))
 	t.Cleanup(srv.Close)
-	return srv
+	return served{Server: srv, log: log}
 }
 
 // connect serves the MCP server on api and connects a client to it, as an
 // agent's client connects.
 func connect(t *testing.T, api http.Handler) *mcp.ClientSession {
 	t.Helper()
+	return dial(t, serve(t, api))
+}
+
+// dial connects a client to srv.
+func dial(t *testing.T, srv served) *mcp.ClientSession {
+	t.Helper()
 	client := mcp.NewClient(&mcp.Implementation{Name: "outrider-test", Version: "1.0.0"}, nil)
-	transport := &mcp.StreamableClientTransport{Endpoint: serve(t, api).URL, DisableStandaloneSSE: true, MaxRetries: -1}
+	transport := &mcp.StreamableClientTransport{Endpoint: srv.URL, DisableStandaloneSSE: true, MaxRetries: -1}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	session, err := client.Connect(ctx, transport, nil)

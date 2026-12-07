@@ -153,6 +153,25 @@ func TestConfirmedRefusesOtherArguments(t *testing.T) {
 	}
 }
 
+// The tool is signed in, so a yes to scan_start counts for no other tool,
+// even one called with the same arguments about the same site.
+func TestConfirmedRefusesAnotherToolsConfirmation(t *testing.T) {
+	s := confirmServerAt(testKey, askedAt)
+	token := askConfirm(t, s, confirmArgs)
+	other := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "site_change", Arguments: json.RawMessage(withConfirm(confirmArgs, token))}}
+	ok, res := s.confirmed(other, confirmQuestion, confirmBind)
+	if ok || res == nil || res.IsError {
+		t.Fatalf("confirmed under site_change with scan_start's confirmation = %v, %+v, want the question again", ok, res)
+	}
+	got := confirmText(t, res)
+	if !strings.HasPrefix(got, doesNotFit) || !strings.Contains(got, "call site_change again") {
+		t.Fatalf("confirmed under site_change says %q, want it to start %q and ask again for site_change", got, doesNotFit)
+	}
+	if tokenIn(t, res) == token {
+		t.Fatal("the question asked again gives scan_start's confirmation")
+	}
+}
+
 func TestConfirmedRefusesAChangedBind(t *testing.T) {
 	s := confirmServerAt(testKey, askedAt)
 	token := askConfirm(t, s, confirmArgs)
