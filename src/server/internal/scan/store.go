@@ -47,10 +47,10 @@ var (
 	ErrConflict = errors.New("the scan's state does not allow this")
 )
 
-// Store keeps scans in the scans, scanner_runs, refusals and scan_exits
-// tables, which it alone writes (HRA 2.2). Every transition is one guarded write, WHERE the
-// row is in the state the transition leaves, with RowsAffected checked
-// (HRG 7.1). A write that finds the scan in another state changes nothing
+// Store keeps scans in the scans, scanner_runs, refusals, scan_exits and
+// scan_certificates tables, which it alone writes (HRA 2.2). Every transition
+// is one guarded write, WHERE the row is in the state the transition leaves,
+// with RowsAffected checked (HRG 7.1). A write that finds the scan in another state changes nothing
 // and answers ErrConflict, and one that finds no scan answers ErrNotFound.
 // The store stamps every time from the server's clock.
 //
@@ -372,6 +372,91 @@ func (s *Store) Exits(ctx context.Context, id int64) ([]torcontrol.Exit, error) 
 	return exits, nil
 }
 
+// SaveCertificates stores the certificates a run of the scan saw, each by its
+// host, port and SHA-256 fingerprint, in one transaction. A certificate the
+// scan has already is skipped, so a retry after a crash succeeds. No
+// certificates is a no-op, and a missing scan is ErrNotFound. The caller
+// keeps each to the scan's targets.
+func (s *Store) SaveCertificates(ctx context.Context, id int64, certs []job.Certificate) error {
+	if len(certs) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+	err := db.InTx(ctx, s.db, func(tx *sql.Tx) error {
+		if err := scanExists(ctx, tx, id); err != nil {
+			return err
+		}
+		for _, c := range certs {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO scan_certificates (scan_id, host, port, sha256) VALUES (?, ?, ?, ?)
+				ON CONFLICT (scan_id, host, port, sha256) DO NOTHING`, id, c.Host, c.Port, c.SHA256); err != nil {
+				return fmt.Errorf("insert a certificate of %s port %d: %w", c.Host, c.Port, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("save the certificates of scan %d: %w", id, err)
+	}
+	return nil
+}
+
+// CertificateChanged reports whether, for any host and port of sc's
+// certificates, the latest earlier scan of sc's site that recorded one there,
+// of either route, recorded another set of fingerprints. A host and port that
+// sc has no certificate on, or that no earlier scan recorded one on, compares
+// with nothing, so the site's first scan, a scan whose run saw none and a new
+// start URL's host are never changed. Earlier is queued earlier, the order
+// scans run in.
+func (s *Store) CertificateChanged(ctx context.Context, sc Scan) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+	// Each row is one of sc's fingerprints, ours 1, or one of the latest
+	// earlier scan's on a host and port of sc's, ours 0. A key holds each
+	// fingerprint once, and the order lets the sets compare as slices.
+	rows, err := s.db.QueryContext(ctx, `SELECT 1 AS ours, host, port, sha256 FROM scan_certificates WHERE scan_id = ?
+		UNION ALL
+		SELECT 0, k.host, k.port, c.sha256
+		FROM (SELECT DISTINCT host, port FROM scan_certificates WHERE scan_id = ?) AS k
+		JOIN scan_certificates AS c ON c.host = k.host AND c.port = k.port AND c.scan_id = (
+			SELECT max(e.id) FROM scans AS e WHERE e.site_id = ? AND e.id < ? AND EXISTS (
+				SELECT 1 FROM scan_certificates AS x WHERE x.scan_id = e.id AND x.host = k.host AND x.port = k.port))
+		ORDER BY sha256`, sc.ID, sc.ID, sc.SiteID, sc.ID)
+	if err != nil {
+		return false, fmt.Errorf("compare the certificates of scan %d: %w", sc.ID, err)
+	}
+	defer rows.Close()
+	type target struct {
+		host string
+		port int
+	}
+	mine, before := map[target][]string{}, map[target][]string{}
+	for rows.Next() {
+		var (
+			ours bool
+			t    target
+			sum  string
+		)
+		if err := rows.Scan(&ours, &t.host, &t.port, &sum); err != nil {
+			return false, fmt.Errorf("compare the certificates of scan %d: read a row: %w", sc.ID, err)
+		}
+		if ours {
+			mine[t] = append(mine[t], sum)
+		} else {
+			before[t] = append(before[t], sum)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("compare the certificates of scan %d: read the rows: %w", sc.ID, err)
+	}
+	for t, sums := range before {
+		if !slices.Equal(mine[t], sums) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // Recover settles, in one transaction, the scans a restart interrupted.
 // Every running scan fails with "Outrider restarted mid-scan". Every queued
 // scan with a session fails with "the session was lost in a restart, start
@@ -444,8 +529,8 @@ func (s *Store) HasActive(ctx context.Context, siteID int64) (bool, error) {
 }
 
 // Delete deletes a scan that has ended, and with it its runs, findings,
-// refusals and exits. A queued or running scan is ErrConflict, and a missing
-// one ErrNotFound.
+// refusals, exits and certificates. A queued or running scan is ErrConflict,
+// and a missing one ErrNotFound.
 func (s *Store) Delete(ctx context.Context, id int64) error {
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()

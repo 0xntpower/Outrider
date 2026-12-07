@@ -51,8 +51,12 @@ type Report struct {
 	// warning's weight, with BlockedReason, the owner's account of why.
 	BlockedWarning bool
 	BlockedReason  string
-	StartedAt      time.Time
-	FinishedAt     time.Time
+	// CertificateChanged is set when a certificate the scan saw differs from
+	// the one the site's earlier scans saw on the same host and port, and the
+	// report warns of it at the coverage warning's weight, with what to check.
+	CertificateChanged bool
+	StartedAt          time.Time
+	FinishedAt         time.Time
 	// Runs are the scanners' runs, in the order the report lists them.
 	Runs []Run
 	// Findings are listed in the order given. The caller leaves out the

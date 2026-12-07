@@ -35,15 +35,16 @@ type (
 		Address     string `json:"address"`
 	}
 	viewJSON struct {
-		ID              int64         `json:"id"`
-		Status          string        `json:"status"`
-		Error           string        `json:"error"`
-		BlockedWarning  bool          `json:"blocked_warning"`
-		BlockedReason   string        `json:"blocked_reason"`
-		Refusals        []refusedJSON `json:"refusals"`
-		ThirdParty      []refusedJSON `json:"third_party"`
-		CoverageWarning bool          `json:"coverage_warning"`
-		Exits           []exitJSON    `json:"exits"`
+		ID                 int64         `json:"id"`
+		Status             string        `json:"status"`
+		Error              string        `json:"error"`
+		BlockedWarning     bool          `json:"blocked_warning"`
+		BlockedReason      string        `json:"blocked_reason"`
+		Refusals           []refusedJSON `json:"refusals"`
+		ThirdParty         []refusedJSON `json:"third_party"`
+		CoverageWarning    bool          `json:"coverage_warning"`
+		CertificateChanged bool          `json:"certificate_changed"`
+		Exits              []exitJSON    `json:"exits"`
 	}
 	markedJSON struct {
 		ID              int64  `json:"id"`
@@ -68,7 +69,8 @@ func (a api) view(id int64) viewJSON {
 	a.t.Helper()
 	rec := a.do(http.MethodGet, scanPath(id), "")
 	for _, key := range []string{
-		`"refusals":`, `"third_party":`, `"coverage_warning":`, `"exits":`, `"blocked_warning":`, `"blocked_reason":`,
+		`"refusals":`, `"third_party":`, `"coverage_warning":`, `"certificate_changed":`, `"exits":`, `"blocked_warning":`,
+		`"blocked_reason":`,
 	} {
 		if !strings.Contains(rec.Body.String(), key) {
 			a.t.Fatalf("scan view %s has no %s", rec.Body.String(), key)
@@ -385,5 +387,56 @@ func TestFindingsViewTreatsAScannerTheBaselineLacksAsUnknown(t *testing.T) {
 	}
 	if len(got.Fixed) != 1 || got.Fixed[0].Scanner != zap.Name || got.Fixed[0].RuleID != "10020" {
 		t.Fatalf("fixed = %+v, want zap's 10020 alone and nothing of feroxbuster's", got.Fixed)
+	}
+}
+
+// changedCertificate is what the scan page and the export say of a scan whose
+// certificate differs from the site's earlier scans'.
+const changedCertificate = "The certificate this scan saw differs from the one the site's earlier scans saw. A renewal " +
+	"does this, and so can a Tor exit that intercepts the connection, so check when the site's certificate was issued."
+
+// The view flags a scan whose certificate differs from the site's earlier
+// scans', as soon as its run is stored and once it ended, and so does the
+// export. The site's first scan and a scan that saw no certificate have
+// nothing to compare, and read as unchanged.
+func TestScanViewFlagsAChangedCertificate(t *testing.T) {
+	f := newFixture(t)
+	a := f.api()
+	shop := f.site("Shop", "https://shop.example/")
+	saved := func(sc scan.Scan, c byte) {
+		t.Helper()
+		if err := f.store.SaveCertificates(t.Context(), sc.ID, []job.Certificate{certAt("shop.example", 443, c)}); err != nil {
+			t.Fatalf("SaveCertificates: %v", err)
+		}
+	}
+	export := func(id int64) string {
+		t.Helper()
+		return wantReport(t, a.do(http.MethodGet, scanPath(id)+"/export", ""))
+	}
+
+	first := running(t, f, shop, names)
+	saved(first, 'a')
+	finish(t, f.store, first.ID, scan.Completed, "")
+	none := ran(t, f, shop, map[string]scan.RunState{testssl.Name: scan.RunFailed})
+	for _, sc := range []scan.Scan{first, none} {
+		if v := a.view(sc.ID); v.CertificateChanged {
+			t.Fatalf("scan %d with nothing to compare reads as changed: %+v", sc.ID, v)
+		}
+		if strings.Contains(export(sc.ID), "certificate this scan saw") {
+			t.Fatalf("the export of scan %d says its certificate changed", sc.ID)
+		}
+	}
+
+	renewed := running(t, f, shop, names)
+	saved(renewed, 'b')
+	if v := a.view(renewed.ID); v.Status != "running" || !v.CertificateChanged {
+		t.Fatalf("a running scan whose testssl run saw another certificate = %+v, want it flagged", v)
+	}
+	finish(t, f.store, renewed.ID, scan.Completed, "")
+	if v := a.view(renewed.ID); !v.CertificateChanged {
+		t.Fatalf("the completed scan with another certificate = %+v, want it flagged", v)
+	}
+	if body := export(renewed.ID); !strings.Contains(body, changedCertificate) {
+		t.Fatalf("the export does not say the certificate changed:\n%s", body)
 	}
 }

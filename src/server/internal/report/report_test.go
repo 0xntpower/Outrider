@@ -232,6 +232,29 @@ func TestRenderShowsTheBlockedWarning(t *testing.T) {
 	}
 }
 
+// A scan whose certificate differs from the site's earlier scans' says so
+// ahead of its findings, at the coverage warning's weight, with what to check.
+// One whose certificate did not change says nothing of certificates.
+func TestRenderFlagsAChangedCertificate(t *testing.T) {
+	const (
+		heading = "<h2>Certificate changed</h2>"
+		notice  = `<p class="notice">The certificate this scan saw differs from the one the site's earlier scans saw. ` +
+			"A renewal does this, and so can a Tor exit that intercepts the connection, so check when the site's " +
+			"certificate was issued.</p>"
+	)
+	if out := render(t, sample()); strings.Contains(out, heading) || strings.Contains(out, "certificate this scan saw") {
+		t.Errorf("a scan whose certificate did not change says it did:\n%s", out)
+	}
+	r := sample()
+	r.CertificateChanged = true
+	head := top(t, render(t, r))
+	for _, want := range []string{heading, notice} {
+		if !strings.Contains(head, want) {
+			t.Errorf("the top of the report lacks %s:\n%s", want, head)
+		}
+	}
+}
+
 // Another site's hosts, the fonts, analytics and CDN files a page asks for,
 // are listed under their own heading, and refusing them alone sets no
 // coverage warning. A start URL that redirects to one of them leaves that

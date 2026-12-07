@@ -451,7 +451,7 @@ func (s *Service) supervise(ctx context.Context, r *running) error {
 			if r.cancelled {
 				s.cancelJob(ctx, r.scan.ID, t)
 			}
-			if err := s.check(ctx, r.scan.ID, r.scan.Hosts, t, now); err != nil {
+			if err := s.check(ctx, r.scan, t, now); err != nil {
 				return err
 			}
 		}
@@ -499,25 +499,25 @@ func (s *Service) cancelJob(ctx context.Context, id int64, t *task) {
 // check reads the job's status. A status of the job's own that the worker has
 // not seen shows the job alive: its progress goes to the store, and a final
 // one ends the run (R14). A job whose status has not changed for Stall, or
-// that has not ended Grace past its deadline, is stopped. hosts are the
-// scan's.
-func (s *Service) check(ctx context.Context, id int64, hosts []string, t *task, now time.Time) error {
+// that has not ended Grace past its deadline, is stopped. sc is the running
+// scan.
+func (s *Service) check(ctx context.Context, sc Scan, t *task, now time.Time) error {
 	st, ok, err := t.scanner.Status()
-	noteReadError(ctx, id, t, err)
+	noteReadError(ctx, sc.ID, t, err)
 	if err == nil && ok && st.JobID == t.jobID && changed(st, t.last) {
 		t.last, t.changed = st, now
 		if st.State.Terminal() {
-			return s.settle(ctx, id, hosts, t, st)
+			return s.settle(ctx, sc, t, st)
 		}
-		if err := s.progress(ctx, id, t, st); err != nil {
+		if err := s.progress(ctx, sc.ID, t, st); err != nil {
 			return err
 		}
 	}
 	switch {
 	case !now.Before(t.deadline.Add(s.cfg.Grace)):
-		return s.stop(ctx, id, t, RunTimedOut, "stopped "+span(s.cfg.Grace)+" past its deadline")
+		return s.stop(ctx, sc.ID, t, RunTimedOut, "stopped "+span(s.cfg.Grace)+" past its deadline")
 	case now.Sub(t.changed) >= s.cfg.Stall:
-		return s.stop(ctx, id, t, RunFailed, "stopped after "+span(s.cfg.Stall)+" without progress")
+		return s.stop(ctx, sc.ID, t, RunFailed, "stopped after "+span(s.cfg.Stall)+" without progress")
 	}
 	return nil
 }
@@ -565,12 +565,14 @@ func (s *Service) progress(ctx context.Context, id int64, t *task, st job.Status
 }
 
 // settle ends the run the scanner ended, as the scanner reported it, and
-// stores the run's findings on hosts, the scan's, in one Save (R38), the
-// partial findings of a run that did not complete too. It keeps the answers
-// the final status counts, for the scan's end to judge. A completed run whose
-// findings cannot be read fails. A Save that fails ends the scan, and the
-// scan's end tells a failure from a scan that vanished.
-func (s *Service) settle(ctx context.Context, id int64, hosts []string, t *task, st job.Status) error {
+// stores the run's findings on the hosts of sc, the running scan, in one Save
+// (R38), the partial findings of a run that did not complete too. It keeps the
+// answers the final status counts, for the scan's end to judge, and stores the
+// certificates of a run that completed (saveCertificates). A completed run
+// whose findings cannot be read fails. A Save that fails ends the scan, and
+// the scan's end tells a failure from a scan that vanished.
+func (s *Service) settle(ctx context.Context, sc Scan, t *task, st job.Status) error {
+	id := sc.ID
 	t.run.State = runStates[st.State]
 	t.run.Phase, t.run.Version, t.run.Error = st.Phase, cmp.Or(st.Version, t.run.Version), st.Error
 	t.answers = answersOf(ctx, id, t.run.Scanner, st)
@@ -578,7 +580,7 @@ func (s *Service) settle(ctx context.Context, id int64, hosts []string, t *task,
 	switch {
 	case err == nil:
 		var dropped int
-		if found, dropped = onHosts(found, hosts); dropped > 0 {
+		if found, dropped = onHosts(found, sc.Hosts); dropped > 0 {
 			slog.WarnContext(ctx, "dropped findings on hosts outside the scan", "scan_id", id, "scanner", t.run.Scanner,
 				"dropped", dropped)
 		}
@@ -592,6 +594,11 @@ func (s *Service) settle(ctx context.Context, id int64, hosts []string, t *task,
 	case !errors.Is(err, fs.ErrNotExist):
 		// A run that did not complete may have left none, which is no error.
 		slog.WarnContext(ctx, "cannot read the findings of a run", "scan_id", id, "scanner", t.run.Scanner, "error", err)
+	}
+	if t.run.State == RunCompleted {
+		if err := s.saveCertificates(ctx, sc, t, st); err != nil {
+			return err
+		}
 	}
 	slog.InfoContext(ctx, "run ended", "scan_id", id, "scanner", t.run.Scanner, "state", t.run.State.String(),
 		"findings", len(found), "error", t.run.Error)
@@ -612,6 +619,38 @@ func onHosts(found []finding.Finding, hosts []string) (kept []finding.Finding, d
 		}
 	}
 	return kept, len(found) - len(kept)
+}
+
+// saveCertificates stores the certificates st, the final status of t's run,
+// says the site served on sc's targets. settle calls it for a completed run
+// alone: one that did not complete may have reached only some of a host's
+// certificates, which would read as a change. status.json is the scanner's
+// own, so a certificate whose fingerprint is not 64 lowercase hex characters,
+// or whose host and port are not one of sc's targets, the host compared as
+// onHosts compares a finding's, is dropped, and the drop is logged at warn
+// with the job and a count, never a value. A Save that fails ends the scan,
+// whose certificate check would otherwise miss what the run saw.
+func (s *Service) saveCertificates(ctx context.Context, sc Scan, t *task, st job.Status) error {
+	if st.Observed == nil || len(st.Observed.Certificates) == 0 {
+		return nil
+	}
+	targets := scopeOf(sc).Targets
+	kept := make([]job.Certificate, 0, len(st.Observed.Certificates))
+	for _, c := range st.Observed.Certificates {
+		c.Host = finding.NormalizeHost(c.Host)
+		fingerprint := len(c.SHA256) == 64 && strings.Trim(c.SHA256, "0123456789abcdef") == ""
+		if fingerprint && slices.Contains(targets, net.JoinHostPort(c.Host, strconv.Itoa(c.Port))) {
+			kept = append(kept, c)
+		}
+	}
+	if dropped := len(st.Observed.Certificates) - len(kept); dropped > 0 {
+		slog.WarnContext(ctx, "dropped certificates that are not SHA-256 fingerprints on the scan's targets",
+			"scan_id", sc.ID, "scanner", t.run.Scanner, "job_id", t.jobID, "dropped", dropped)
+	}
+	if err := s.store.SaveCertificates(ctx, sc.ID, kept); err != nil {
+		return &failure{reason: "Outrider could not store the certificates " + t.run.Scanner + " saw", err: err}
+	}
+	return nil
 }
 
 // stop ends a job its scanner did not end: it writes the job's cancel file

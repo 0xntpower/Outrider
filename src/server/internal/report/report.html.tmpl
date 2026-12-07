@@ -99,6 +99,10 @@ tbody th { font-weight: 600 }
 <p class="notice">The site may have blocked or challenged this scan, so its findings may not be all the site has.</p>
 <p class="text">{{.BlockedReason}}</p>
 </section>
+{{end}}{{if .CertificateChanged}}<section>
+<h2>Certificate changed</h2>
+<p class="notice">The certificate this scan saw differs from the one the site's earlier scans saw. A renewal does this, and so can a Tor exit that intercepts the connection, so check when the site's certificate was issued.</p>
+</section>
 {{end}}{{if .Refusals}}<section>
 <h2>Coverage cut short</h2>
 <p class="notice">Outrider kept the scan to the site's own hosts, and refused or could not reach the destinations below, so what they serve was not scanned.</p>

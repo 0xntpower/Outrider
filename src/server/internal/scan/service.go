@@ -515,9 +515,10 @@ func (s *Service) List(ctx context.Context, siteID int64) ([]Scan, error) {
 	return s.store.ListForSite(ctx, siteID)
 }
 
-// Delete deletes a scan that has ended, with its runs, findings, refusals and
-// exits. A queued or running scan is an error matching ErrConflict whose
-// message tells the owner to cancel it first, and a missing one ErrNotFound.
+// Delete deletes a scan that has ended, with its runs, findings, refusals,
+// exits and certificates. A queued or running scan is an error matching
+// ErrConflict whose message tells the owner to cancel it first, and a missing
+// one ErrNotFound.
 func (s *Service) Delete(ctx context.Context, id int64) error {
 	err := s.store.Delete(ctx, id)
 	if errors.Is(err, ErrConflict) {
