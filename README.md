@@ -189,6 +189,8 @@ Or through a private proxy whose name is in `OUTRIDER_HOSTS`:
 claude mcp add --transport http outrider https://<host>:8730/mcp
 ```
 
+The dashboard's **Connect an agent** page, at the foot of its navigation, gives this command for the address you opened the dashboard at, with a button that copies it.
+
 The tools do what the dashboard does: `status_view` gives the version and whether Tor is ready, `sites_view` and `site_change` read and change sites, `scans_view`, `scan_start` and `scan_act` read, start, cancel and delete scans, `findings_view` and `finding_act` read findings and dismiss or restore them, and `scan_export` gives a scan's HTML report.
 
 Sessions stay in the dashboard. No tool takes or returns one, so an agent starts only scans without a session.
