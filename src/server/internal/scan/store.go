@@ -485,11 +485,13 @@ func (s *Store) Recover(ctx context.Context) (failedSessionScans []int64, err er
 }
 
 // Baseline returns the scan that sc's findings compare with: of the scans of
-// sc's site queued before sc that completed, the latest with sc's level, sc's
-// route, sc's HasSession and the same hosts. It returns false when there is
-// none. A site can block one route and not the other, so new and fixed never
-// mix routes. Hosts compare in the stored form, sorted and each once, so
-// their order in sc.Hosts does not matter.
+// sc's site queued before sc that completed without a blocked warning, the
+// latest with sc's level, sc's route, sc's HasSession and the same hosts. It
+// returns false when there is none. A blocked scan missed what the block hid,
+// which would read as new in the next scan, so it is never a baseline. A site
+// can block one route and not the other, so new and fixed never mix routes.
+// Hosts compare in the stored form, sorted and each once, so their order in
+// sc.Hosts does not matter.
 func (s *Store) Baseline(ctx context.Context, sc Scan) (Scan, bool, error) {
 	level, err := sc.Level.MarshalText()
 	if err != nil {
@@ -502,8 +504,8 @@ func (s *Store) Baseline(ctx context.Context, sc Scan) (Scan, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 	scans, err := s.query(ctx, selectScans+`WHERE s.id = (SELECT id FROM scans
-		WHERE site_id = ? AND id < ? AND status = ? AND level = ? AND route = ? AND has_session = ? AND hosts = ?
-		ORDER BY id DESC LIMIT 1) ORDER BY r.rowid`,
+		WHERE site_id = ? AND id < ? AND status = ? AND blocked = '' AND level = ? AND route = ? AND has_session = ?
+		AND hosts = ? ORDER BY id DESC LIMIT 1) ORDER BY r.rowid`,
 		sc.SiteID, sc.ID, Completed.String(), string(level), string(route), sc.HasSession, joinHosts(sc.Hosts))
 	if err != nil {
 		return Scan{}, false, fmt.Errorf("baseline of scan %d: %w", sc.ID, err)
