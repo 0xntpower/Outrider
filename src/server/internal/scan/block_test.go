@@ -627,12 +627,15 @@ func TestDirectScanProbesOnlyForRedirects(t *testing.T) {
 	})
 }
 
-// R28: a direct scan none of whose start URLs answered its start probe fails
-// before any scanner runs, as a Tor scan does, since its scanners would only
-// retry against egress's refusals until their deadlines. The error, which is
-// its blocked reason too, names what egress found of each start URL's host,
-// once a host, where egress knows. A scan one of whose start URLs answered
-// runs.
+// R28: a direct scan none of whose start URLs egress could reach fails before
+// any scanner runs, as a Tor scan does, since its scanners would only retry
+// against egress's refusals until their deadlines. The error, which is its
+// blocked reason too, names what egress found of each start URL's host, once
+// a host. R30: only a reason egress found at the network level counts, a name
+// that does not resolve, an address that is not public or a host no dial
+// reached. A start URL whose host took the connection and gave the probe no
+// answer, as a server with TLS the probe cannot speak does, may still answer
+// the scanners, so that scan runs, and so does one a start URL answered.
 func TestDirectScanWhoseStartURLsNoneAnsweredFails(t *testing.T) {
 	noAnswer := func(url, reason string) egress.ProbeResult {
 		return egress.ProbeResult{URL: url, Blocked: true, Reason: reason}
@@ -664,11 +667,6 @@ func TestDirectScanWhoseStartURLsNoneAnsweredFails(t *testing.T) {
 			"No start URL answered: shop.example could not be reached.",
 		},
 		{
-			"a host that gave no answer", []string{shopURL},
-			[]egress.ProbeResult{noAnswer(shopURL, "no answer")},
-			"No start URL answered: shop.example gave no answer.",
-		},
-		{
 			"two hosts", []string{shopURL, "https://10.0.0.5/"},
 			[]egress.ProbeResult{noAnswer(shopURL, egress.ReasonResolve), noAnswer("https://10.0.0.5/", egress.ReasonPrivate)},
 			"No start URL answered: shop.example could not be resolved. " +
@@ -696,22 +694,36 @@ func TestDirectScanWhoseStartURLsNoneAnsweredFails(t *testing.T) {
 		})
 	}
 
-	t.Run("one start URL answered", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			f := newFixture(t)
-			f.runWorker()
-			f.prober.answer(egress.ProbeStart, noAnswer(accountURL, egress.ReasonUnreachable))
-			sc := f.start(f.site("Shop", shopURL, accountURL).ID, job.Safe, false, nil)
-			if jobs := f.dir(zap.Name).submitted(); len(jobs) != 1 || jobs[0].ScanID != sc.ID {
-				t.Fatalf("zap's jobs = %+v, want one of the scan", jobs)
-			}
-			f.endAll(job.Completed, "")
-			f.advance(poll)
-			got := f.get(sc.ID)
-			wantStatus(t, got, scan.Completed)
-			wantNotBlocked(t, got)
+	runs := []struct {
+		name    string
+		urls    []string
+		results []egress.ProbeResult
+	}{
+		{"one start URL answered", []string{shopURL, accountURL}, []egress.ProbeResult{noAnswer(accountURL, egress.ReasonUnreachable)}},
+		{"a start URL that took the connection and gave no answer", []string{shopURL}, []egress.ProbeResult{noAnswer(shopURL, "no answer")}},
+		{
+			"an unreachable start URL beside one that gave no answer", []string{shopURL, accountURL},
+			[]egress.ProbeResult{noAnswer(shopURL, egress.ReasonUnreachable), noAnswer(accountURL, "no answer")},
+		},
+	}
+	for _, c := range runs {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(t)
+				f.runWorker()
+				f.prober.answer(egress.ProbeStart, c.results...)
+				sc := f.start(f.site("Shop", c.urls...).ID, job.Safe, false, nil)
+				if jobs := f.dir(zap.Name).submitted(); len(jobs) != 1 || jobs[0].ScanID != sc.ID {
+					t.Fatalf("zap's jobs = %+v, want one of the scan", jobs)
+				}
+				f.endAll(job.Completed, "")
+				f.advance(poll)
+				got := f.get(sc.ID)
+				wantStatus(t, got, scan.Completed)
+				wantNotBlocked(t, got)
+			})
 		})
-	})
+	}
 }
 
 // Plan A R28, on both routes: a start URL whose answer redirects to a host
@@ -802,6 +814,12 @@ func TestStartProbeMarksRedirectsCheckedOnlyWhenEveryStartURLAnswered(t *testing
 			name: "a direct scan whose probe failed", route: scan.RouteDirect,
 			fail: errors.New("write probe request /scope/probe.json: no space left on device"),
 		},
+		// A wall's page hides where the site would have sent the probe.
+		{name: "a direct scan one start URL challenged", route: scan.RouteDirect, answers: []egress.ProbeResult{challenged(accountURL)}},
+		{
+			name: "a direct scan one start URL answered 429", route: scan.RouteDirect,
+			answers: []egress.ProbeResult{{URL: accountURL, Status: http.StatusTooManyRequests}},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -861,6 +879,40 @@ func TestCancelDuringTheStartProbeWritesNoJob(t *testing.T) {
 				}
 				if r := rounds(p, sc.ID); !reflect.DeepEqual(r, []egress.ProbeRound{egress.ProbeStart}) {
 					t.Errorf("the cancelled scan was probed %v, want at its start alone", r)
+				}
+			})
+		})
+	}
+}
+
+// R30: a cancel that comes while a start probe runs wins over the failure the
+// probe then finds, on either route, as a cancel a moment sooner would have:
+// the scan ends cancelled, with no job written and its scopes cleared.
+func TestCancelDuringAFailingStartProbeEndsCancelled(t *testing.T) {
+	for _, route := range []scan.Route{scan.RouteDirect, scan.RouteTor} {
+		t.Run(route.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(t)
+				f.runWorker()
+				p, none := f.prober, egress.ProbeResult{URL: shopURL, Blocked: true, Reason: egress.ReasonUnreachable}
+				if route == scan.RouteTor {
+					p, none = f.torProber, unreached(shopURL)
+				}
+				p.answer(egress.ProbeStart, none)
+				p.hold(egress.ProbeStart)
+				sc := f.startOn(route, f.site("Shop", shopURL).ID, job.Safe, false, nil)
+				f.cancel(sc.ID)
+				wantStatus(t, f.get(sc.ID), scan.Running)
+				p.release(egress.ProbeStart)
+				synctest.Wait()
+
+				got := f.get(sc.ID)
+				if got.Status != scan.Cancelled || got.Error != "" {
+					t.Fatalf("scan = %v %q, want cancelled with no error", got.Status, got.Error)
+				}
+				wantNoJob(t, f, sc.ID)
+				if f.scope.live() || f.torScope.live() {
+					t.Errorf("after the cancel the direct scope is live %v and the Tor scope %v", f.scope.live(), f.torScope.live())
 				}
 			})
 		})

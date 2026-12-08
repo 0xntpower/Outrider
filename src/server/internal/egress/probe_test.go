@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"outrider/internal/egress"
@@ -501,6 +503,66 @@ func TestRunProbesEndsWhenAProbePanics(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("RunProbes went on after a probe panicked")
 	}
+}
+
+// timedResolver fails every lookup, as a DNS blip does, and records when each
+// came.
+type timedResolver struct {
+	mu sync.Mutex
+	at []time.Time
+}
+
+func (r *timedResolver) LookupNetIP(_ context.Context, _, host string) ([]netip.Addr, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.at = append(r.at, time.Now())
+	return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+}
+
+// R30: in direct mode the probe's retry waits 3 s after the attempt that got
+// no answer, so a blip shorter than that fails one attempt, not both. The
+// proxy here dials nothing and resolves in memory, so the probe runs inside
+// the bubble on its fake clock.
+func TestDirectProbeWaitsBeforeItsRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		scopePath := filepath.Join(dir, "scope", "scope.json")
+		logDir := filepath.Join(dir, "log")
+		for _, d := range []string{filepath.Dir(scopePath), logDir} {
+			if err := os.Mkdir(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		resolver := &timedResolver{}
+		proxy := &egress.Proxy{
+			ScopePath: scopePath, LogDir: logDir, Resolver: resolver,
+			Dial: func(context.Context, string, string) (net.Conn, error) {
+				return nil, errors.New("the test proxy dials nothing")
+			},
+			Logger: slog.New(slog.DiscardHandler),
+		}
+		if err := egress.WriteScope(scopePath, egress.Scope{ScanID: 7, Hosts: []string{"site.example"}, Ports: []int{443}}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, stop := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- proxy.RunProbes(ctx, 10*time.Millisecond) }()
+		files := egress.ProbeFile{Dir: filepath.Dir(scopePath), LogDir: logDir, Poll: 10 * time.Millisecond}
+		got, err := files.Probe(t.Context(), 7, egress.ProbeStart, []string{"https://site.example/"})
+		stop()
+		if err := <-done; err != nil {
+			t.Fatalf("RunProbes = %v", err)
+		}
+		if err != nil {
+			t.Fatalf("Probe: %v", err)
+		}
+		wantResults(t, got, egress.ProbeResult{URL: "https://site.example/", Blocked: true, Reason: egress.ReasonResolve})
+		resolver.mu.Lock()
+		defer resolver.mu.Unlock()
+		if len(resolver.at) != 2 || resolver.at[1].Sub(resolver.at[0]) != 3*time.Second {
+			t.Fatalf("lookups at %v, want two 3 s apart", resolver.at)
+		}
+	})
 }
 
 // Plan A R28: the direct egress probes too, through the dial that vets each
