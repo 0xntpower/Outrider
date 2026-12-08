@@ -71,6 +71,9 @@ var (
 	// errBlockedAtStart is the cause of a Tor scan whose every start URL was
 	// blocked at its start probe.
 	errBlockedAtStart = errors.New("the start probe found every start URL blocked through Tor")
+	// errNoAnswerAtStart is the cause of a direct scan none of whose start
+	// URLs answered its start probe.
+	errNoAnswerAtStart = errors.New("no start URL answered the start probe")
 )
 
 // failure ends the scan at once, failed with reason, the owner's account of

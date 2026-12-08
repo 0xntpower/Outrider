@@ -569,16 +569,17 @@ func TestFullBlockShareOfFewAnswersWarnsBehindAWalledStartURL(t *testing.T) {
 }
 
 // Plan A R28: a direct scan probes its start URLs too, through the direct
-// egress, at its start alone, and only to find a redirect to another site. The
-// probe carries no session, and its verdicts set no warning. A probe that
-// fails or never answers leaves the scan to run once the probe wait is over.
+// egress, at its start alone, to find a redirect out of its scope and whether
+// any start URL answers at all. The probe carries no session, and its
+// verdicts set no warning. A probe that fails or never answers leaves the
+// scan to run once the probe wait is over.
 func TestDirectScanProbesOnlyForRedirects(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFixture(t)
 		f.runWorker()
 		st := f.site("Shop", shopURL)
 		const secret = "sid=s3ss10n-Value-4c1d"
-		f.prober.answer(egress.ProbeStart, egress.ProbeResult{URL: shopURL, Blocked: true, Reason: "no answer"})
+		f.prober.answer(egress.ProbeStart, challenged(shopURL))
 		sc := f.start(st.ID, job.Safe, false, job.Headers{{Name: "Cookie", Value: secret}})
 
 		if jobs := f.dir(zap.Name).submitted(); len(jobs) != 1 || len(jobs[0].Headers) != 1 {
@@ -623,6 +624,93 @@ func TestDirectScanProbesOnlyForRedirects(t *testing.T) {
 		if jobs := f.dir(zap.Name).submitted(); jobs[len(jobs)-1].ScanID != held.ID {
 			t.Fatalf("zap's jobs = %+v, want one of the scan whose probe never answered", jobs)
 		}
+	})
+}
+
+// R28: a direct scan none of whose start URLs answered its start probe fails
+// before any scanner runs, as a Tor scan does, since its scanners would only
+// retry against egress's refusals until their deadlines. The error, which is
+// its blocked reason too, names what egress found of each start URL's host,
+// once a host, where egress knows. A scan one of whose start URLs answered
+// runs.
+func TestDirectScanWhoseStartURLsNoneAnsweredFails(t *testing.T) {
+	noAnswer := func(url, reason string) egress.ProbeResult {
+		return egress.ProbeResult{URL: url, Blocked: true, Reason: reason}
+	}
+	cases := []struct {
+		name    string
+		urls    []string
+		results []egress.ProbeResult
+		msg     string
+	}{
+		{
+			"an address that is not public", []string{"https://10.0.0.5/"},
+			[]egress.ProbeResult{noAnswer("https://10.0.0.5/", egress.ReasonPrivate)},
+			"No start URL answered: Outrider scans public addresses only, and 10.0.0.5 is not public.",
+		},
+		{
+			"a name at an address that is not public", []string{"https://beast.example.net/"},
+			[]egress.ProbeResult{noAnswer("https://beast.example.net/", egress.ReasonPrivate)},
+			"No start URL answered: Outrider scans public addresses only, and beast.example.net is at an address that is not public.",
+		},
+		{
+			"a name that does not resolve", []string{shopURL},
+			[]egress.ProbeResult{noAnswer(shopURL, egress.ReasonResolve)},
+			"No start URL answered: shop.example could not be resolved.",
+		},
+		{
+			"a host egress could not reach", []string{shopURL, accountURL},
+			[]egress.ProbeResult{noAnswer(shopURL, egress.ReasonUnreachable), noAnswer(accountURL, egress.ReasonUnreachable)},
+			"No start URL answered: shop.example could not be reached.",
+		},
+		{
+			"a host that gave no answer", []string{shopURL},
+			[]egress.ProbeResult{noAnswer(shopURL, "no answer")},
+			"No start URL answered: shop.example gave no answer.",
+		},
+		{
+			"two hosts", []string{shopURL, "https://10.0.0.5/"},
+			[]egress.ProbeResult{noAnswer(shopURL, egress.ReasonResolve), noAnswer("https://10.0.0.5/", egress.ReasonPrivate)},
+			"No start URL answered: shop.example could not be resolved. " +
+				"Outrider scans public addresses only, and 10.0.0.5 is not public.",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(t)
+				f.runWorker()
+				f.prober.answer(egress.ProbeStart, c.results...)
+				sc := f.start(f.site("Shop", c.urls...).ID, job.Safe, false, nil)
+
+				got := f.get(sc.ID)
+				if got.Status != scan.Failed || got.Error != c.msg {
+					t.Fatalf("scan = %v %q, want failed with %q", got.Status, got.Error, c.msg)
+				}
+				wantBlocked(t, got, c.msg)
+				wantNoJob(t, f, sc.ID)
+				if f.scope.live() {
+					t.Error("the direct scope is still published after the scan ended")
+				}
+			})
+		})
+	}
+
+	t.Run("one start URL answered", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newFixture(t)
+			f.runWorker()
+			f.prober.answer(egress.ProbeStart, noAnswer(accountURL, egress.ReasonUnreachable))
+			sc := f.start(f.site("Shop", shopURL, accountURL).ID, job.Safe, false, nil)
+			if jobs := f.dir(zap.Name).submitted(); len(jobs) != 1 || jobs[0].ScanID != sc.ID {
+				t.Fatalf("zap's jobs = %+v, want one of the scan", jobs)
+			}
+			f.endAll(job.Completed, "")
+			f.advance(poll)
+			got := f.get(sc.ID)
+			wantStatus(t, got, scan.Completed)
+			wantNotBlocked(t, got)
+		})
 	})
 }
 
