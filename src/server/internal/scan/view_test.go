@@ -388,8 +388,8 @@ func TestFindingsViewCarriesTheBlockedWarning(t *testing.T) {
 
 // R21: a scan whose coverage egress cut, a start URL's host and port it could
 // not reach or a refusal on the site's own hosts, may no longer find what it
-// could not reach, as when an http:// site went down and egress answered
-// feroxbuster's every request with its own 502. Its findings view carries the
+// could not reach, as when an http:// site went down and egress closed each of
+// the scanners' requests unanswered. Its findings view carries the
 // scan view's coverage_warning beside blocked_warning, so a client that reads
 // it alone never takes those for fixes. A finished scan's refusals are the
 // stored ones, a running scan's those egress has logged so far, and a

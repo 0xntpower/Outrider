@@ -158,10 +158,11 @@ func (invalid) Is(target error) bool {
 	return target == ErrInvalid
 }
 
-// torNotReady is Start's refusal of a Tor scan while Tor is not ready, or its
-// control socket cannot answer.
-const torNotReady invalid = "Tor is not ready, so a scan through it cannot start. Tor connects to the Tor network " +
-	"when Outrider starts, which takes a few minutes. Try again then, or scan directly."
+// torNotReady is Start's refusal of a Tor scan while Tor is not ready, which
+// is also while it reports its network down, or its control socket cannot
+// answer.
+const torNotReady invalid = "Tor is not ready, or reports its network down, so a scan through it cannot start. " +
+	"Try again in a few minutes, or scan directly."
 
 // The refusals of Cancel and Delete, fit to show the owner. A scan that has
 // ended needs nothing more, and one that has not must end before it goes.

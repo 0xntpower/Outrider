@@ -177,7 +177,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	d, err := connectDestination(r)
 	if err != nil {
-		p.badRequest(ctx, w, r, false, err)
+		p.badRequest(ctx, w, r, err)
 		return
 	}
 	s, ok := p.admit(ctx, w, d)
@@ -207,7 +207,7 @@ func (p *Proxy) serveForward(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	d, err := forwardDestination(r)
 	if err != nil {
-		p.badRequest(ctx, w, r, true, err)
+		p.badRequest(ctx, w, r, err)
 		return
 	}
 	s, ok := p.admit(ctx, w, d)
@@ -387,12 +387,11 @@ func (p *Proxy) refuse(ctx context.Context, w http.ResponseWriter, s *Scope, d d
 	p.reply(ctx, w, d.plainHTTP, "egress refused "+d.String()+": "+reason, http.StatusForbidden)
 }
 
-// badRequest replies to r, which egress cannot read as a destination, with a
-// 400 and err (reply). plainHTTP is whether r is a plain HTTP request in
-// absolute form.
-func (p *Proxy) badRequest(ctx context.Context, w http.ResponseWriter, r *http.Request, plainHTTP bool, err error) {
+// badRequest replies to r, a CONNECT or a plain HTTP request in absolute form
+// that egress cannot read as a destination, with a 400 and err (reply).
+func (p *Proxy) badRequest(ctx context.Context, w http.ResponseWriter, r *http.Request, err error) {
 	p.Logger.InfoContext(ctx, "malformed proxy request", "method", r.Method, "error", err)
-	p.reply(ctx, w, plainHTTP, err.Error(), http.StatusBadRequest)
+	p.reply(ctx, w, r.Method != http.MethodConnect, err.Error(), http.StatusBadRequest)
 }
 
 // reply ends a request egress refused or could not carry. A CONNECT gets text

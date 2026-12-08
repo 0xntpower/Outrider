@@ -398,8 +398,9 @@ func (a *alert) finding(host string) (finding.Finding, error) {
 // line keeps the rest out of it. Blocked counts the walls' statuses: 403, a
 // Cloudflare challenge among them, 429, and 503, which Cloudflare's older
 // interstitial and rate limits answer with. A 502, a gateway's word that the
-// server behind it failed, counts as an answer but no wall. ZAP filters no answer, so a site that
-// answers every path with one challenge page shows here as every answer
+// server behind it failed, counts as an answer but no wall. ZAP filters no
+// answer, so a site that answers every path with one challenge page shows
+// here as every answer
 // blocked. A site of another host, such as a third party a page's script
 // came from, is left out.
 //

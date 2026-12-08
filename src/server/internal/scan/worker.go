@@ -32,8 +32,8 @@ const (
 	reasonTorNotReady   = "Tor was not ready when the scan was to start"
 	reasonNoneCompleted = "no scanner completed its run"
 	// reasonTorDown fails a running Tor scan whose Tor stayed not ready for
-	// torDownLimit, and names that limit.
-	reasonTorDown = "Tor stopped answering for 2 minutes, so the scan stopped."
+	// torDownLimit, its network down among the ways, and names that limit.
+	reasonTorDown = "Tor was not ready, or reported its network down, for 2 minutes, so the scan stopped."
 	// reasonProbe fails a Tor scan whose start probe egress could not answer
 	// within the probe wait.
 	reasonProbe = "Outrider could not probe the site through Tor"
