@@ -690,6 +690,58 @@ func TestStartURLRedirectingOutOfScopeCutsCoverage(t *testing.T) {
 	}
 }
 
+// R29: a scan's view lists the site's other hosts as a hint only once its
+// start probe has put every start URL's redirect on record. That takes a scan
+// without a session, whose probe carries no session either, and an answer to
+// every start URL, on either route. Any other scan reads as not checked.
+func TestStartProbeMarksRedirectsCheckedOnlyWhenEveryStartURLAnswered(t *testing.T) {
+	cases := []struct {
+		name    string
+		route   scan.Route
+		session job.Headers
+		answers []egress.ProbeResult
+		fail    error
+		checked bool
+	}{
+		{name: "a direct scan every start URL answered", route: scan.RouteDirect, checked: true},
+		{name: "a Tor scan every start URL answered", route: scan.RouteTor, checked: true},
+		{name: "a scan with a session", route: scan.RouteDirect, session: job.Headers{{Name: "Cookie", Value: "sid=abcdef"}}},
+		{
+			name: "a direct scan one start URL did not answer", route: scan.RouteDirect,
+			answers: []egress.ProbeResult{{URL: accountURL, Blocked: true, Reason: "no answer"}},
+		},
+		{
+			name: "a direct scan whose probe failed", route: scan.RouteDirect,
+			fail: errors.New("write probe request /scope/probe.json: no space left on device"),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(t)
+				f.runWorker()
+				p := f.prober
+				if tc.route == scan.RouteTor {
+					p = f.torProber
+				}
+				p.answer(egress.ProbeStart, tc.answers...)
+				if tc.fail != nil {
+					p.fail(egress.ProbeStart, tc.fail)
+				}
+				sc := f.startOn(tc.route, f.site("Shop", shopURL, accountURL).ID, job.Safe, false, tc.session)
+				if got := f.get(sc.ID); got.Status != scan.Running || got.RedirectsChecked != tc.checked {
+					t.Fatalf("the scan reads %+v, want it running with its redirects checked %v", got, tc.checked)
+				}
+				f.endAll(job.Completed, "")
+				f.advance(poll)
+				if got := f.get(sc.ID); got.Status != scan.Completed || got.RedirectsChecked != tc.checked {
+					t.Fatalf("once ended the scan reads %+v, want it completed with its redirects checked %v", got, tc.checked)
+				}
+			})
+		})
+	}
+}
+
 // Fix round 1: the start probe can take up to the probe wait, and a cancel
 // that comes meanwhile ends the scan cancelled before any job is written,
 // with its scope cleared, on either route, an Attack scan included.

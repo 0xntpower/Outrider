@@ -278,6 +278,73 @@ func TestCoverageCountsOnlyTheStartURLsHostsAndPorts(t *testing.T) {
 	})
 }
 
+// R29: only a scan whose start probe put every start URL's redirect on record
+// lists the site's other hosts as a hint. A redirect from example.com to
+// www.example.com leaves only egress's refusal of www.example.com in any other
+// scan, so there it cuts coverage, as in 0.3.0: a scan with a session, whose
+// probe records no redirect, a scan one of whose start URLs did not answer the
+// probe, and a scan stored before 0.3.1. A checked scan gets the hint alone.
+func TestSameDomainRefusalsCutUntilRedirectsAreChecked(t *testing.T) {
+	const out = egress.ReasonOutOfScope
+	www := egress.Refusal{Host: "www.example.com", Port: 443, Reason: out}
+	wantCut := func(t *testing.T, a api, id int64) {
+		t.Helper()
+		want := []refusedJSON{{Host: www.Host, Port: www.Port, Reason: out}}
+		if v := a.view(id); !v.CoverageWarning || !reflect.DeepEqual(v.Refusals, want) || len(v.OtherHosts) != 0 {
+			t.Fatalf("the view = %+v, want the warning with refusals %+v and no other hosts", v, want)
+		}
+	}
+	t.Run("a scan with a session", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newFixture(t)
+			f.runWorker()
+			sc := f.start(f.site("Shop", "https://example.com/").ID, job.Safe, false,
+				job.Headers{{Name: "Cookie", Value: "sid=abcdef"}})
+			f.scope.refuse(egress.Refusal{ScanID: sc.ID, Host: www.Host, Port: www.Port, Reason: www.Reason})
+			wantCut(t, f.api(), sc.ID)
+		})
+	})
+	t.Run("a direct scan one start URL did not answer", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newFixture(t)
+			f.runWorker()
+			f.prober.answer(egress.ProbeStart, egress.ProbeResult{URL: "https://example.com/account", Blocked: true, Reason: "no answer"})
+			sc := f.start(f.site("Shop", "https://example.com/", "https://example.com/account").ID, job.Safe, false, nil)
+			f.scope.refuse(egress.Refusal{ScanID: sc.ID, Host: www.Host, Port: www.Port, Reason: www.Reason})
+			wantCut(t, f.api(), sc.ID)
+		})
+	})
+	// Enqueue leaves the column at its default, as a row stored before the
+	// column existed has it.
+	t.Run("a scan stored before 0.3.1", func(t *testing.T) {
+		f := newFixture(t)
+		st := f.site("Shop", "https://example.com/")
+		sc, err := f.store.Enqueue(t.Context(), st.ID, job.Safe, scan.RouteDirect, false, st.URLs, st.Hosts, names)
+		if err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		markRunning(t, f.store, sc.ID)
+		f.scope.refuse(egress.Refusal{ScanID: sc.ID, Host: www.Host, Port: www.Port, Reason: www.Reason})
+		wantCut(t, f.api(), sc.ID)
+		f.scope.refuse(egress.Refusal{ScanID: sc.ID, Host: "fonts.example.net", Port: 443, Reason: out})
+		if v := f.api().view(sc.ID); len(v.ThirdParty) != 1 || len(v.OtherHosts) != 0 {
+			t.Fatalf("the view = %+v, want another site's host listed apart, as in 0.3.0", v)
+		}
+	})
+	t.Run("a checked scan", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newFixture(t)
+			f.runWorker()
+			sc := f.start(f.site("Shop", "https://example.com/").ID, job.Safe, false, nil)
+			f.scope.refuse(egress.Refusal{ScanID: sc.ID, Host: "api.example.com", Port: 443, Reason: out})
+			want := []refusedJSON{{Host: "api.example.com", Port: 443, Reason: out}}
+			if v := f.api().view(sc.ID); v.CoverageWarning || len(v.Refusals) != 0 || !reflect.DeepEqual(v.OtherHosts, want) {
+				t.Fatalf("the view = %+v, want no warning and other hosts %+v", v, want)
+			}
+		})
+	})
+}
+
 // ran is a completed scan of the site, stored as the worker would leave it:
 // a run of each scanner runs names, ended in its state there, and found saved
 // as its findings.
@@ -306,6 +373,11 @@ func runningOn(t *testing.T, f *fixture, route scan.Route, st site.Site, runs []
 		t.Fatalf("Enqueue: %v", err)
 	}
 	markRunning(t, f.store, sc.ID)
+	// As a start probe that every start URL answered leaves a scan without
+	// a session.
+	if err := f.store.SetRedirectsChecked(t.Context(), sc.ID); err != nil {
+		t.Fatalf("SetRedirectsChecked: %v", err)
+	}
 	for _, n := range runs {
 		updateRun(t, f.store, sc.ID, scan.Run{Scanner: n, State: scan.RunRunning})
 	}

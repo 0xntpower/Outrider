@@ -32,7 +32,7 @@ const (
 // grows with each insert, and ordering by it gives a scan's runs in the order
 // Enqueue inserted them.
 const selectScans = `SELECT s.id, s.site_id, s.level, s.route, s.has_session, s.urls, s.hosts, s.status, s.error,
-	s.blocked, s.queued_at, s.started_at, s.finished_at,
+	s.blocked, s.redirects_checked, s.queued_at, s.started_at, s.finished_at,
 	r.scanner, r.state, r.phase, r.version, r.error, r.started_at, r.finished_at
 	FROM scans AS s LEFT JOIN scanner_runs AS r ON r.scan_id = s.id `
 
@@ -252,6 +252,24 @@ func (s *Store) SetBlocked(ctx context.Context, id int64, reason string) error {
 	})
 	if err != nil {
 		return fmt.Errorf("record why scan %d reads as blocked: %w", id, err)
+	}
+	return nil
+}
+
+// SetRedirectsChecked records that the running scan's start probe put every
+// start URL's redirect out of its scope on record, so its view lists a refusal
+// of another host of the site as a hint (splitRefused). The scan keeps it once
+// it ended. A scan that is not running is ErrConflict, and a missing one
+// ErrNotFound.
+func (s *Store) SetRedirectsChecked(ctx context.Context, id int64) error {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+	err := db.InTx(ctx, s.db, func(tx *sql.Tx) error {
+		return guarded(ctx, tx, id, `UPDATE scans SET redirects_checked = 1 WHERE id = ? AND status = ?`, id,
+			Running.String())
+	})
+	if err != nil {
+		return fmt.Errorf("record that scan %d's redirects were checked: %w", id, err)
 	}
 	return nil
 }
@@ -584,7 +602,8 @@ func scanRow(rows *sql.Rows) (Scan, error) {
 		scanner, state, phase, version, runErr sql.NullString
 	)
 	err := rows.Scan(&sc.ID, &sc.SiteID, &level, &route, &sc.HasSession, &urls, &hosts, &status, &sc.Error,
-		&sc.BlockedReason, &queued, &started, &finished, &scanner, &state, &phase, &version, &runErr, &runStart, &runFinish)
+		&sc.BlockedReason, &sc.RedirectsChecked, &queued, &started, &finished, &scanner, &state, &phase, &version, &runErr,
+		&runStart, &runFinish)
 	if err != nil {
 		return Scan{}, fmt.Errorf("read a row: %w", err)
 	}
