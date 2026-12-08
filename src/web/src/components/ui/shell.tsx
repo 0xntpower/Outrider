@@ -1,4 +1,4 @@
-import { Globe, Menu } from "@lucide/solid"
+import { Bot, Globe, Menu } from "@lucide/solid"
 import { useLocation } from "@solidjs/router"
 import { useQuery, useQueryClient } from "@tanstack/solid-query"
 import {
@@ -21,6 +21,7 @@ import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "~/components/prim
 import { Skeleton } from "~/components/primitives/skeleton"
 import { Button } from "~/components/ui/button"
 import { TrailSlot } from "~/components/ui/page-trail"
+import { TextLink } from "~/components/ui/text-link"
 import { ThemeControl } from "~/components/ui/theme-control"
 import { cn } from "~/lib/utils"
 import { createThemeChoice, type Theme } from "~/theme"
@@ -42,12 +43,12 @@ type CurrentSite = { id: number; ownPage: boolean }
 /**
  * The application's chrome (HRW 5.1), the Voltz dashboard's shell: from md a
  * rail beside the page with the mark, Sites and the saved sites under it,
- * and the theme control and the version at its foot, and at every width a
- * top bar over the page, its rule level with the rail header's, holding the
- * page's trail, and below md the button that opens the same rail in a
- * drawer. The page region is the one that scrolls, and it owns the gutter.
- * The theme choice is held here, so the rail and the drawer show the same
- * one.
+ * and the connect page's link, the theme control and the version at its
+ * foot, and at every width a top bar over the page, its rule level with the
+ * rail header's, holding the page's trail, and below md the button that
+ * opens the same rail in a drawer. The page region is the one that scrolls,
+ * and it owns the gutter. The theme choice is held here, so the rail and the
+ * drawer show the same one.
  */
 export function Shell(props: ParentProps) {
   const location = useLocation()
@@ -180,6 +181,16 @@ function Rail(props: { theme: Theme; onTheme: (theme: Theme) => void; onNavigate
         <SiteList current={current()} onNavigate={() => props.onNavigate?.()} />
       </nav>
       <div class="flex shrink-0 flex-col gap-3 border-t p-4">
+        {/* The Voltz panel's connect link, at the foot. Its page belongs to
+            no section, so there the nav marks no entry current. */}
+        <TextLink
+          href="/connect"
+          class="flex w-fit items-center gap-2 text-mini"
+          onClick={() => props.onNavigate?.()}
+        >
+          <Bot aria-hidden="true" class="size-3.5" />
+          Connect an agent
+        </TextLink>
         <ThemeControl theme={props.theme} onChange={(theme) => props.onTheme(theme)} />
         <Version />
       </div>

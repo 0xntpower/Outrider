@@ -117,6 +117,46 @@ test("on a scan's page the entry of its site is current", async () => {
   expect(within(nav).getByRole("link", { name: "Shop" })).not.toHaveAttribute("aria-current")
 })
 
+test("the rail's foot links to the page that connects an agent", async () => {
+  open("/")
+  const user = userEvent.setup()
+  const connect = screen.getByRole("link", { name: "Connect an agent" })
+  expect(connect).toHaveAttribute("href", "/connect")
+  expect(connect.querySelector("svg")).toHaveAttribute("aria-hidden", "true")
+  await user.click(connect)
+  await waitFor(() => expect(location.pathname).toBe("/connect"))
+  expect(
+    await screen.findByRole("heading", { level: 1, name: "Connect an agent" }),
+  ).toBeInTheDocument()
+})
+
+test("following Connect an agent in the drawer closes it", async () => {
+  open("/")
+  const user = userEvent.setup()
+  await user.click(screen.getByRole("button", { name: "Open navigation" }))
+  const drawer = await screen.findByRole("dialog", { name: "Navigation" })
+  await user.click(within(drawer).getByRole("link", { name: "Connect an agent" }))
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+  expect(location.pathname).toBe("/connect")
+})
+
+test("on the connect page no nav entry is current, and the foot's link is the current page", async () => {
+  open("/connect")
+  expect(
+    await screen.findByRole("heading", { level: 1, name: "Connect an agent" }),
+  ).toBeInTheDocument()
+  const nav = rail()
+  await within(nav).findByRole("link", { name: "Example" })
+  for (const link of within(nav).getAllByRole("link")) {
+    expect(link).not.toHaveAttribute("aria-current")
+  }
+  // The router marks a link to the location it is at.
+  expect(screen.getByRole("link", { name: "Connect an agent" })).toHaveAttribute(
+    "aria-current",
+    "page",
+  )
+})
+
 test("the rail says when no site is saved", async () => {
   stubApi({ "GET /api/v1/sites": json([]) })
   render(() => <App />)
