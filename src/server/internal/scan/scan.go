@@ -225,8 +225,8 @@ type Scan struct {
 
 // Refused is one destination egress refused or could not reach during a scan,
 // once per host, port and reason (egress logs each at most once per scan), or
-// a host on another site that a start URL redirects to, whose Reason names
-// that start URL.
+// a host and port out of the scan's scope that a start URL redirects to, whose
+// Reason names that start URL.
 type Refused struct {
 	Host   string `json:"host"`
 	Port   int    `json:"port"`

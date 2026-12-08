@@ -68,10 +68,13 @@ type Report struct {
 	// Refusals are the destinations egress refused or could not reach
 	// during the scan that cut its coverage. When there is any, the report
 	// warns that the scan missed what they serve, and says so in place of an
-	// empty list of findings unless BlockedWarning already does. ThirdParty
-	// are the hosts of other sites egress refused, which the report lists
-	// apart and does not warn of.
+	// empty list of findings unless BlockedWarning already does. OtherHosts
+	// are the site's other hosts and ports that its pages load from and no
+	// start URL names, which the report lists as a hint, with what to add to
+	// scan them. ThirdParty are the hosts of other sites egress refused,
+	// which the report lists apart. Neither is warned of.
 	Refusals   []Refusal
+	OtherHosts []Refusal
 	ThirdParty []Refusal
 	// OutriderVersion is the version of Outrider that made the report, at
 	// GeneratedAt.
@@ -88,8 +91,8 @@ type Run struct {
 }
 
 // Refusal is one destination egress refused or could not reach during the
-// scan. Reason says which, in egress's words. The report does not print the
-// reason of another site's host, which is always out of scope.
+// scan. Reason says which, in egress's words. The report prints it only for
+// a destination that cut the scan's coverage.
 type Refusal struct {
 	Host   string
 	Port   int

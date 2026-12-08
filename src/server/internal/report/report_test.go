@@ -352,6 +352,53 @@ func TestRenderListsOtherSitesApart(t *testing.T) {
 	}
 }
 
+// The site's other hosts, those its pages load from that no start URL names,
+// are a hint under their own heading: what to add to scan them, and no
+// warning. A scan that refused only those and found nothing says plainly it
+// has no findings. The section sits after the coverage warning and before the
+// other sites.
+func TestRenderHintsAtOtherHostsOfTheSite(t *testing.T) {
+	const (
+		heading = "<h2>Other hosts of the site</h2>"
+		hint    = "<p>Pages also load from these hosts. Add one as a start URL to scan it.</p>"
+	)
+	if out := render(t, sample()); strings.Contains(out, heading) {
+		t.Errorf("a scan egress refused nothing for lists other hosts of the site:\n%s", out)
+	}
+	r := sample()
+	r.Findings = nil
+	r.OtherHosts = []report.Refusal{
+		{Host: "api.shop.example", Port: 443, Reason: "host out of scope"},
+		{Host: "shop.example", Port: 8443, Reason: "port not allowed"},
+	}
+	out := render(t, r)
+	head := top(t, out)
+	for _, want := range []string{
+		heading, hint,
+		`<td class="url">api.shop.example</td><td>443</td>`,
+		`<td class="url">shop.example</td><td>8443</td>`,
+	} {
+		if !strings.Contains(head, want) {
+			t.Errorf("the top of the report lacks %s:\n%s", want, head)
+		}
+	}
+	if strings.Contains(head, "<h2>Coverage cut short</h2>") || strings.Contains(head, `class="notice"`) {
+		t.Errorf("a scan that refused other hosts of the site alone warns:\n%s", head)
+	}
+	if !strings.Contains(out, "<p>No findings.</p>") {
+		t.Errorf("a scan without findings that refused other hosts of the site alone does not say No findings:\n%s", out)
+	}
+
+	r.Refusals = []report.Refusal{{Host: "shop.example", Port: 443, Reason: "unreachable"}}
+	r.ThirdParty = []report.Refusal{{Host: "fonts.example.net", Port: 443, Reason: "host out of scope"}}
+	head = top(t, render(t, r))
+	cut, hosts, other := strings.Index(head, "<h2>Coverage cut short</h2>"), strings.Index(head, heading),
+		strings.Index(head, "<h2>Not fetched from other sites</h2>")
+	if cut < 0 || hosts < cut || other < hosts {
+		t.Errorf("the report does not list the cut, the other hosts and the other sites in that order:\n%s", head)
+	}
+}
+
 func TestRenderPrintsLevelAndSession(t *testing.T) {
 	cases := []struct {
 		level, levelText string

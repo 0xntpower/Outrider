@@ -37,6 +37,7 @@ const scan = {
   queued_at: "2026-12-02T09:00:00Z",
   runs: [{ scanner: "zap", state: "completed" }],
   refusals: [],
+  other_hosts: [],
   third_party: [],
   coverage_warning: false,
   certificate_changed: false,

@@ -51,6 +51,7 @@ const running = {
     },
   ],
   refusals: [],
+  other_hosts: [],
   third_party: [],
   coverage_warning: false,
   certificate_changed: false,
@@ -560,17 +561,64 @@ test("hosts of other sites show beside a coverage warning about the site's own",
   openScan({
     "GET /api/v1/scans/9": json({
       ...completed,
-      refusals: [{ host: "www.example.com", port: 8443, reason: "port not allowed" }],
+      refusals: [{ host: "example.com", port: 443, reason: "unreachable" }],
       third_party: [{ host: "fonts.example.net", port: 443, reason: "host out of scope" }],
       coverage_warning: true,
     }),
   })
   expect(await screen.findByText("Coverage cut short")).toBeInTheDocument()
-  const site = screen.getByRole("row", { name: /www\.example\.com/ })
-  expect(within(site).getByText("Port 8443, port not allowed")).toBeInTheDocument()
+  const site = screen.getByRole("row", { name: /^example\.com/ })
+  expect(within(site).getByText("Port 443, unreachable")).toBeInTheDocument()
   expect(screen.queryByRole("row", { name: /fonts\.example\.net/ })).not.toBeInTheDocument()
   const list = screen.getByRole("list", { name: "Not fetched from other sites" })
   expect(within(list).getByText("fonts.example.net")).toBeInTheDocument()
+})
+
+// Pages often load from other hosts of the site, such as an API or a CDN
+// host, which no start URL names. The scan did not reach what they serve, but
+// a start URL on one scans it, so the page lists them as a hint, once each
+// with a port no scheme implies, and never as a coverage warning.
+test("other hosts of the site are a hint, with no coverage warning", async () => {
+  const outOfScope = "host out of scope"
+  openScan({
+    "GET /api/v1/scans/9": json({
+      ...completed,
+      other_hosts: [
+        { host: "2001:db8::1", port: 8443, reason: "port not allowed" },
+        { host: "api.example.com", port: 443, reason: outOfScope },
+        { host: "cdn.example.com", port: 80, reason: outOfScope },
+        { host: "cdn.example.com", port: 443, reason: outOfScope },
+        { host: "example.com", port: 8443, reason: "port not allowed" },
+      ],
+      third_party: [{ host: "fonts.example.net", port: 443, reason: outOfScope }],
+    }),
+  })
+  const list = await screen.findByRole("list", { name: "Other hosts of the site" })
+  const hosts = within(list)
+    .getAllByRole("listitem")
+    .map((item) => item.textContent)
+  expect(hosts).toEqual([
+    "[2001:db8::1]:8443",
+    "api.example.com",
+    "cdn.example.com",
+    "example.com:8443",
+  ])
+  expect(
+    screen.getByText("Pages also load from these hosts. Add one as a start URL to scan it."),
+  ).toBeInTheDocument()
+  expect(screen.queryByText("Coverage cut short")).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole("heading", { name: "Destinations not reached" }),
+  ).not.toBeInTheDocument()
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+  const others = screen.getByRole("list", { name: "Not fetched from other sites" })
+  expect(within(others).getByText("fonts.example.net")).toBeInTheDocument()
+})
+
+test("a scan that refused no other host of the site shows no hint", async () => {
+  openScan({ "GET /api/v1/scans/9": json(completed) })
+  await screen.findByRole("row", { name: /zap/ })
+  expect(screen.queryByText("Other hosts of the site")).not.toBeInTheDocument()
 })
 
 test("the scan page lists the scan's findings", async () => {

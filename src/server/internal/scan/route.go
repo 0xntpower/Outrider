@@ -71,8 +71,8 @@ func (r *Route) UnmarshalText(b []byte) error {
 // refusal log, its probes of the start URLs, and the proxy address the
 // route's jobs name. One field of the scan picks them all, so they cannot
 // disagree. Both lanes probe: the Tor lane to judge blocks and find
-// redirects to other sites, the direct lane to find those redirects alone
-// (Plan A R28).
+// redirects out of the scan's scope, the direct lane to find those redirects
+// alone (Plan A R28).
 //
 // A Lane is a plain value. Its Scope is used by the scan worker alone, but for
 // Refusals, which View may call beside it, and its Probe by the worker alone.

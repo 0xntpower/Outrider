@@ -207,14 +207,16 @@ func TestScansViewPagesASitesScans(t *testing.T) {
 
 // scans_view passes a scan's view through unread, so every field the API
 // gives reaches the agent: a Tor scan's route and exits, its warnings, the
-// blocked reason and the changed certificate among them.
+// blocked reason, the site's other hosts and the changed certificate among
+// them.
 func TestScansViewPassesTheScanThrough(t *testing.T) {
 	torScan := scansOf(7)[0]
 	torScan.Route = scan.RouteTor
 	torScan.BlockedWarning, torScan.BlockedReason = true, "the site challenged Tor"
 	view := apiJSON(t, scan.View{
 		Scan:               torScan,
-		Refusals:           []scan.Refused{{Host: "shop.example", Port: 8443, Reason: egress.ReasonPort}},
+		Refusals:           []scan.Refused{{Host: "shop.example", Port: 443, Reason: egress.ReasonUnreachable}},
+		OtherHosts:         []scan.Refused{{Host: "api.shop.example", Port: 443, Reason: egress.ReasonOutOfScope}},
 		ThirdParty:         []scan.Refused{{Host: "fonts.example.net", Port: 443, Reason: egress.ReasonOutOfScope}},
 		CoverageWarning:    true,
 		CertificateChanged: true,
@@ -520,7 +522,7 @@ func TestScansViewOverBudgetSaysWhereToReadIt(t *testing.T) {
 		refused = append(refused, scan.Refused{Host: "cdn" + strconv.Itoa(i) + ".example.net", Port: 443, Reason: egress.ReasonOutOfScope})
 	}
 	api := newFakeAPI(t)
-	api.answer("GET /api/v1/scans/7", http.StatusOK, apiJSON(t, scan.View{Scan: scansOf(7)[0], Refusals: []scan.Refused{}, ThirdParty: refused}))
+	api.answer("GET /api/v1/scans/7", http.StatusOK, apiJSON(t, scan.View{Scan: scansOf(7)[0], Refusals: []scan.Refused{}, OtherHosts: []scan.Refused{}, ThirdParty: refused}))
 	got := viewRefusal(t, callTool(t, connect(t, api), "scans_view", map[string]any{"scan": 7}))
 	if !strings.Contains(got, "64 KiB") || !strings.Contains(got, "the scan's page in the dashboard") || strings.Contains(got, "Narrow") {
 		t.Errorf("scans_view of a scan over the budget says %q, want its size and the scan's page in the dashboard, and no narrowing", got)
