@@ -110,8 +110,8 @@ type Config struct {
 	ExitSample time.Duration // 15 s
 	// ProbeWait is how long the worker waits for a probe of the start URLs,
 	// at a scan's start and at a Tor scan's end. Egress probes four URLs at
-	// a time, each in at most two attempts of 45 s, so a site's 20 start URLs
-	// take at most 7.5 min.
+	// a time, each in at most two attempts of 45 s, 3 s apart in a direct
+	// scan, so a site's 20 start URLs take at most 7.75 min.
 	ProbeWait time.Duration // 10 min
 	// TestRequestsPerSecond, when above zero, replaces the requests a second
 	// of every job's rate (concurrency stays). Only the test stacks make.py

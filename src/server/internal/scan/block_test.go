@@ -40,9 +40,9 @@ func challenged(url string) egress.ProbeResult {
 	return egress.ProbeResult{URL: url, Blocked: true, Status: http.StatusForbidden, Reason: "cloudflare challenge"}
 }
 
-// unreached is a probe's verdict on url when Tor gave no answer after the
-// retry.
-func unreached(url string) egress.ProbeResult {
+// noAnswerThroughTor is a probe's verdict on url when Tor gave no answer
+// after the retry.
+func noAnswerThroughTor(url string) egress.ProbeResult {
 	return egress.ProbeResult{URL: url, Blocked: true, Reason: "no answer through Tor"}
 }
 
@@ -95,7 +95,7 @@ func TestTorScanBlockedAtStartEndsBeforeAnyJob(t *testing.T) {
 		f := newFixture(t)
 		f.runWorker()
 		st := f.site("Shop", shopURL, accountURL)
-		f.torProber.answer(egress.ProbeStart, challenged(shopURL), unreached(accountURL))
+		f.torProber.answer(egress.ProbeStart, challenged(shopURL), noAnswerThroughTor(accountURL))
 		sc := f.startOn(scan.RouteTor, st.ID, job.Safe, false, nil)
 
 		got := f.get(sc.ID)
@@ -182,7 +182,7 @@ func TestTorScanWhoseEndProbeCannotReachWarns(t *testing.T) {
 		f := newFixture(t)
 		f.runWorker()
 		sc := f.startOn(scan.RouteTor, f.site("Shop", shopURL, accountURL).ID, job.Safe, false, nil)
-		f.torProber.answer(egress.ProbeEnd, unreached(shopURL), unreached(accountURL))
+		f.torProber.answer(egress.ProbeEnd, noAnswerThroughTor(shopURL), noAnswerThroughTor(accountURL))
 		f.dir(zap.Name).endObserved(t, job.Completed, job.Answers{Total: 1000})
 		f.dir(nuclei.Name).end(t, job.Completed, "")
 		f.dir(testssl.Name).end(t, job.Completed, "")
@@ -897,7 +897,7 @@ func TestCancelDuringAFailingStartProbeEndsCancelled(t *testing.T) {
 				f.runWorker()
 				p, none := f.prober, egress.ProbeResult{URL: shopURL, Blocked: true, Reason: egress.ReasonUnreachable}
 				if route == scan.RouteTor {
-					p, none = f.torProber, unreached(shopURL)
+					p, none = f.torProber, noAnswerThroughTor(shopURL)
 				}
 				p.answer(egress.ProbeStart, none)
 				p.hold(egress.ProbeStart)
@@ -1049,7 +1049,7 @@ func TestTorScanWhoseStartURLsNoneAnsweredSaysSo(t *testing.T) {
 		results []egress.ProbeResult
 		msg     string
 	}{
-		{"none answered", []egress.ProbeResult{unreached(shopURL), unreached(accountURL)}, "No start URL answered through Tor"},
+		{"none answered", []egress.ProbeResult{noAnswerThroughTor(shopURL), noAnswerThroughTor(accountURL)}, "No start URL answered through Tor"},
 		{"every one challenged", []egress.ProbeResult{challenged(shopURL), challenged(accountURL)}, msgBlockedAtStart},
 	}
 	for _, c := range cases {

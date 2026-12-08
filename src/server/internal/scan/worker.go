@@ -275,13 +275,12 @@ func (s *Service) run(ctx context.Context, sc Scan, headers job.Headers) bool {
 // which names that lane's proxy. So the egress of the other route holds no
 // scope and refuses everything the scan sends it. A cancel during the probe
 // leaves r cancelled with no task, and the scan ends cancelled, even when the
-// probe found a failure. A Tor scan
-// first asks Tor again whether it is ready, since Tor can stop after Start
-// asked, and fails before it clears, publishes or writes anything when it is
-// not. A worker that stopped before that ask is errStopping, not Tor not
-// ready. A Tor scope carries a fresh isolation nonce, which r keeps for the
-// scan. A run whose job cannot be handed over fails at once, and the scan
-// goes on with the others.
+// probe found a failure. A Tor scan first asks Tor again whether it is ready,
+// since Tor can stop after Start asked, and fails before it clears, publishes
+// or writes anything when it is not. A worker that stopped before that ask is
+// errStopping, not Tor not ready. A Tor scope carries a fresh isolation nonce,
+// which r keeps for the scan. A run whose job cannot be handed over fails at
+// once, and the scan goes on with the others.
 func (s *Service) begin(ctx context.Context, r *running, headers job.Headers) error {
 	lane := s.lanes[r.scan.Route]
 	scope := scopeOf(r.scan)
