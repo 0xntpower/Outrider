@@ -682,6 +682,37 @@ test("shows the blocked warning with its reason", async () => {
   expect(within(header).getByText("Blocked")).toHaveAttribute("data-variant", "neutral")
 })
 
+// The Scanners table of a blocked scan reads no cleaner than its header: a
+// run that completed is muted as the scan's status is, and a run that failed
+// keeps its tone.
+test("a blocked scan's completed runs are muted, and a failed run keeps its tone", async () => {
+  openScan({
+    "GET /api/v1/scans/9": json({
+      ...completed,
+      blocked_warning: true,
+      blocked_reason: "zap met a challenge or a wall status in 74% of its 1200 answers.",
+      runs: [
+        { scanner: "nuclei", state: "completed", version: "3.4.10" },
+        { scanner: "testssl", state: "failed", error: "runner restarted" },
+        { scanner: "zap", state: "completed", version: "2.16.1" },
+      ],
+    }),
+  })
+  const scanners = await screen.findByRole("region", { name: "Scanners" })
+  for (const name of [/nuclei/, /zap/]) {
+    const row = await within(scanners).findByRole("row", { name })
+    expect(within(row).getByText("Completed")).toHaveAttribute("data-variant", "muted")
+  }
+  const testssl = within(scanners).getByRole("row", { name: /testssl/ })
+  expect(within(testssl).getByText("Failed")).toHaveAttribute("data-variant", "bad")
+})
+
+test("a scan that was not blocked keeps its completed runs in the ok tone", async () => {
+  openScan({ "GET /api/v1/scans/9": json(completed) })
+  const zap = await screen.findByRole("row", { name: /zap/ })
+  expect(within(zap).getByText("Completed")).toHaveAttribute("data-variant", "ok")
+})
+
 // A scanner opens its share reason, and the page keeps its name as the
 // server wrote it, as every other line of the page does.
 test("keeps a scanner's name in the blocked reason as the server wrote it", async () => {

@@ -74,9 +74,14 @@ export function LevelBadge(props: { level: Level }) {
   return <Badge variant="muted">{levelNames[props.level]}</Badge>
 }
 
-/** A scanner run's state as a chip in its tone. */
-export function RunStateBadge(props: { state: RunState }) {
-  return <Badge variant={runStates[props.state].tone}>{runStates[props.state].label}</Badge>
+/** A scanner run's state as a chip in its tone. A completed run of a scan
+ *  that was blocked or could not reach the site is muted rather than ok, as
+ *  the scan's own status is, so no run reads as a clean result. A run in any
+ *  other state keeps its tone. */
+export function RunStateBadge(props: { state: RunState; blocked?: boolean }) {
+  const tone = () =>
+    props.blocked && props.state === "completed" ? "muted" : runStates[props.state].tone
+  return <Badge variant={tone()}>{runStates[props.state].label}</Badge>
 }
 
 /** A finding's severity as a chip in its tone, a fixed width so the titles

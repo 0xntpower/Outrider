@@ -211,7 +211,7 @@ Tor connects to the Tor network when Outrider starts, which takes a few minutes.
 
 ### Blocked scans
 
-Many sites block or challenge Tor. A scan Outrider finds blocked is never shown as clean. Its page shows a blocked warning with the reason, the site's page and its list of scans mark the scan blocked, and the export says so too.
+Many sites block or challenge Tor. A scan Outrider finds blocked is never shown as clean. Its page shows a blocked warning with the reason, and **Completed** in grey, not green, for the scan and for each scanner that completed. The site's page and its list of scans mark the scan blocked, and the export says so too.
 
 As a Tor scan starts, and again when its scanners finish unless you cancelled it, `outrider-egress-tor` requests each start URL through Tor with a plain GET that carries Tor Browser's user agent. An answer counts as blocked when it is a Cloudflare challenge or a known block or captcha page from Cloudflare, Akamai, Imperva, PerimeterX, Wordfence, Sucuri, AWS WAF, hCaptcha, reCAPTCHA or DataDome. Most of those count only on a 403, 429 or 503, so a page that merely embeds a captcha is no block. A bare 403, 429 or 503 is no block either, since a site also answers with one for reasons of its own, such as a private path or an overloaded server. A start URL that gives no answer through Tor, after one retry, counts as blocked.
 
