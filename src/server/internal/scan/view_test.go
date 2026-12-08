@@ -600,12 +600,13 @@ func TestFindingsViewNeverComparesWithABlockedScan(t *testing.T) {
 
 // R21: a scan whose coverage egress cut, as a start URL's host and port it
 // could not reach, may no longer find what it could not reach, as when an
-// http:// site went down mid-scan and the scanners got no page from it. Its
-// findings view carries the scan view's coverage_warning beside
-// blocked_warning, so a client that reads it alone never takes those for
-// fixes. A finished scan's refusals are the stored ones, a running scan's
-// those egress has logged so far, and neither another site's host nor, in a
-// scan whose redirects were checked, another host of the site cuts anything.
+// http:// site went down mid-scan and egress closed each of the scanners'
+// requests unanswered. Its findings view carries the scan view's
+// coverage_warning beside blocked_warning, so a client that reads it alone
+// never takes those for fixes. A finished scan's refusals are the stored
+// ones, a running scan's those egress has logged so far, and neither another
+// site's host nor, in a scan whose redirects were checked, another host of
+// the site cuts anything.
 func TestFindingsViewCarriesTheCoverageWarning(t *testing.T) {
 	f := newFixture(t)
 	a := f.api()

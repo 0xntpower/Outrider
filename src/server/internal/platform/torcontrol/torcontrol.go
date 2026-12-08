@@ -42,7 +42,12 @@ type Client struct {
 	Timeout time.Duration // 5 s in production
 }
 
-// Ready reports whether GETINFO status/bootstrap-phase says PROGRESS=100.
+// Ready reports whether Tor can carry a scan: GETINFO status/bootstrap-phase
+// says PROGRESS=100, and GETINFO network-liveness says up, Tor's own view
+// that its network works. A Tor that loses its network stays at 100, and
+// reads down once a circuit it counts times out with no cell received since
+// the circuit began. A liveness that is neither up nor down, or a Tor that
+// does not know the key, is an error.
 func (c Client) Ready(ctx context.Context) (bool, error) {
 	cn, err := c.open(ctx)
 	if err != nil {
@@ -54,10 +59,19 @@ func (c Client) Ready(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	progress, err := bootstrapProgress(phase)
-	if err != nil {
+	if err != nil || progress != 100 {
 		return false, err
 	}
-	return progress == 100, nil
+	switch live, err := cn.getinfo("network-liveness"); {
+	case err != nil:
+		return false, err
+	case live == "up":
+		return true, nil
+	case live == "down":
+		return false, nil
+	default:
+		return false, fmt.Errorf("network-liveness %q is neither up nor down", live)
+	}
 }
 
 // NewIdentity sends SIGNAL NEWNYM.

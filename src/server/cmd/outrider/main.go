@@ -25,8 +25,8 @@
 // OUTRIDER_EGRESS_TOR_LOG_DIR (default /egress-tor-log) and
 // OUTRIDER_EGRESS_TOR_PROXY (default http://outrider-egress-tor:3128). The
 // two routes may share no directory and no proxy. A Tor scan starts only once
-// Tor has finished bootstrapping, which the server asks through Tor's control
-// socket, OUTRIDER_TOR_CONTROL_SOCKET (default
+// Tor is ready, bootstrapped and seeing its network live, which the server
+// asks through Tor's control socket, OUTRIDER_TOR_CONTROL_SOCKET (default
 // /run/tor-control/control.sock), with the cookie Tor writes to
 // OUTRIDER_TOR_CONTROL_COOKIE (default /run/tor-control/control.authcookie),
 // and which GET /api/v1/status reports. A job directory, a scope file's
