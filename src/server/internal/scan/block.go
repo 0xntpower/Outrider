@@ -8,11 +8,11 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"outrider/internal/egress"
 	"outrider/internal/finding"
@@ -42,14 +42,18 @@ var wallStatuses = []int{http.StatusForbidden, http.StatusTooManyRequests, http.
 
 // startProbe probes the scan's start URLs through its lane's egress, once its
 // scope is published and before any job. On both routes a scan without a
-// session keeps each start URL that redirects to another site as a cut of its
-// coverage (saveRedirects, Plan A R28). A direct scan judges nothing else, and
-// a probe that fails leaves it to run. A Tor scan whose probe fails is a
-// failure with reasonProbe. Every start URL blocked is a failure with
-// reasonBlockedAtStart, or reasonNoAnswerAtStart when none answered at all,
-// which is its blocked reason too, and some blocked is a blocked reason
-// recorded at once, so the scan's page shows it while the scan runs. A worker
-// that stopped is errStopping, and a scan that vanished errVanished.
+// session keeps each start URL that redirects out of its scope as a cut of its
+// coverage (saveRedirects, Plan A R28). A direct scan none of whose start URLs
+// egress could reach is a failure with what egress found of their hosts (R28,
+// unreached, noAnswerReason), which is its blocked reason too, since its
+// scanners would only retry against egress until their deadlines. A direct
+// scan judges nothing else, and a probe that fails leaves it to run. A Tor
+// scan whose probe fails is a failure with reasonProbe. Every start URL
+// blocked is a failure with reasonBlockedAtStart, or reasonNoAnswerAtStart
+// when none answered at all, which is its blocked reason too, and some
+// blocked is a blocked reason recorded at once, so the scan's page shows it
+// while the scan runs. A worker that stopped is errStopping, and a scan that
+// vanished errVanished.
 func (s *Service) startProbe(ctx context.Context, r *running) error {
 	results, err := s.probe(ctx, r, egress.ProbeStart)
 	tor := r.scan.Route == RouteTor
@@ -59,14 +63,19 @@ func (s *Service) startProbe(ctx context.Context, r *running) error {
 	case err != nil && tor:
 		return &failure{reason: reasonProbe, err: err}
 	case err != nil:
-		slog.WarnContext(ctx, "cannot probe the start URLs for redirects to other sites, so the scan runs without that check",
+		slog.WarnContext(ctx, "cannot probe the start URLs for redirects out of the scan's scope, so the scan runs without that check",
 			"scan_id", r.scan.ID, "error", err)
 		return nil
 	}
 	r.noteWalls(results)
+	if !tor && unreached(r.scan.URLs, results) {
+		reason := noAnswerReason(results)
+		r.blocked = append(r.blocked, reason)
+		return &failure{reason: reason, err: errNoAnswerAtStart}
+	}
 	// A probe carries no session, and a scan with one sends it with every
-	// request, so a start URL that sends a visitor without it to a login on
-	// another site says nothing of where the scanners go.
+	// request, so a start URL that sends a visitor without it to a login page
+	// says nothing of where the scanners go.
 	if !r.scan.HasSession {
 		if err := s.saveRedirects(ctx, r, results); err != nil {
 			return err
@@ -141,35 +150,55 @@ func (s *Service) recordBlocked(ctx context.Context, r *running) error {
 	return nil
 }
 
-// saveRedirects keeps the start URLs' redirects to other sites among results
-// for the scan's end, and stores them at once, so the scan's page lists them
-// while it runs. A scan that vanished is errVanished. Any other failure is
-// logged and passed over, since the end stores them again.
+// saveRedirects keeps the start URLs' redirects out of the scan's scope among
+// results for the scan's end, and stores them at once, so the scan's page
+// lists them while it runs. Once they are stored, and every start URL
+// answered, so none can hide a redirect, it marks the scan's redirects
+// checked (R29), and the scan's view lists the site's other hosts as a hint.
+// A scan that vanished is errVanished. Any other failure is logged and passed
+// over, since the end stores the redirects again, and a scan whose redirects
+// are not marked checked keeps 0.3.0's rule, in which the site's other hosts
+// cut coverage.
 func (s *Service) saveRedirects(ctx context.Context, r *running, results []egress.ProbeResult) error {
-	r.redirects = offSiteRedirects(r.scan, results)
-	if len(r.redirects) == 0 {
+	r.redirects = outOfScopeRedirects(r.scan, results)
+	if len(r.redirects) > 0 {
+		slog.InfoContext(ctx, "start URLs redirect out of the scan's scope", "scan_id", r.scan.ID, "redirects", len(r.redirects))
+		err := s.store.SaveRefusals(ctx, r.scan.ID, r.redirects)
+		switch {
+		case errors.Is(err, ErrNotFound):
+			return errVanished
+		case err != nil:
+			slog.WarnContext(ctx, "cannot store the start URLs' redirects out of the scan's scope, the scan's end tries again",
+				"scan_id", r.scan.ID, "error", err)
+			return nil
+		}
+	}
+	if !allAnswered(r.scan.URLs, results) {
 		return nil
 	}
-	slog.InfoContext(ctx, "start URLs redirect to other sites", "scan_id", r.scan.ID, "redirects", len(r.redirects))
-	err := s.store.SaveRefusals(ctx, r.scan.ID, r.redirects)
+	err := s.store.SetRedirectsChecked(ctx, r.scan.ID)
 	switch {
 	case errors.Is(err, ErrNotFound):
 		return errVanished
 	case err != nil:
-		slog.WarnContext(ctx, "cannot store the start URLs' redirects to other sites, the scan's end tries again",
+		slog.WarnContext(ctx, "cannot record that the start URLs' redirects were checked, so the site's other hosts cut coverage",
 			"scan_id", r.scan.ID, "error", err)
 	}
 	return nil
 }
 
-// offSiteRedirects are the redirects among results that lead one of sc's start
-// URLs off its site, as refusals that cut its coverage: a start URL whose
-// Location has a host on none of the registrable domains of sc's hosts
-// (domainOf), or a host that is not ASCII, which no stored host is and which
-// may spell a look-alike of one. Each names the host, the port the Location
-// names or its scheme implies, 0 for another scheme, and the start URL. A
-// Location without a host leads to no site.
-func offSiteRedirects(sc Scan, results []egress.ProbeResult) []Refused {
+// outOfScopeRedirects are the redirects among results that lead one of sc's
+// start URLs out of its scope, as refusals that cut its coverage: a start URL
+// whose Location names a host and port sc's scope does not admit (scopeOf),
+// which is where the probe stopped. That is a host of another site, another
+// host of the site, as www.example.com while scanning example.com, a port no
+// start URL names, or a host that is not ASCII, which no stored host is and
+// which may spell a look-alike of one. Each names the host, the port the
+// Location names or its scheme implies, 0 for another scheme, and the start
+// URL (redirectReason). A Location without a host leads to no site, and one
+// the scope admits is a page the probe followed.
+func outOfScopeRedirects(sc Scan, results []egress.ProbeResult) []Refused {
+	scope := scopeOf(sc)
 	var out []Refused
 	for _, res := range results {
 		if res.Location == "" || !slices.Contains(sc.URLs, res.URL) {
@@ -180,10 +209,6 @@ func offSiteRedirects(sc Scan, results []egress.ProbeResult) []Refused {
 			continue
 		}
 		host := finding.NormalizeHost(u.Hostname())
-		ascii := !strings.ContainsFunc(host, func(c rune) bool { return c > unicode.MaxASCII })
-		if ascii && slices.ContainsFunc(sc.Hosts, func(h string) bool { return domainOf(h) == domainOf(host) }) {
-			continue
-		}
 		// A port url.Parse accepted is digits. A Location that names no port,
 		// on a scheme schemePorts has no port for, leaves none, and the
 		// refusal names 0.
@@ -191,9 +216,78 @@ func offSiteRedirects(sc Scan, results []egress.ProbeResult) []Refused {
 		if p, err := strconv.Atoi(cmp.Or(u.Port(), schemePorts[u.Scheme])); err == nil {
 			port = p
 		}
-		out = append(out, Refused{Host: host, Port: port, Reason: "the start URL " + res.URL + " redirects to this host"})
+		if admitted, _ := scope.Admits(host, port, u.Scheme == "http"); admitted {
+			continue
+		}
+		out = append(out, Refused{Host: host, Port: port, Reason: redirectReason(res.URL)})
 	}
 	return out
+}
+
+// redirectReason is the Reason of the refusal that records start URL u's
+// redirect out of the scan's scope. It names u, which is how View tells such
+// a cut from what egress logged.
+func redirectReason(u string) string {
+	return "the start URL " + u + " redirects to this host"
+}
+
+// unreached reports whether results say that egress could not reach any of
+// urls at the network level: each got no answer, with a name that does not
+// resolve, an address that is not public or a host no dial reached as its
+// reason (egress.ProbeResult). A host that took the connection and gave the
+// probe no answer may still answer the scanners, as a server whose TLS only
+// testssl and ZAP speak does (R30).
+func unreached(urls []string, results []egress.ProbeResult) bool {
+	network := []string{egress.ReasonResolve, egress.ReasonPrivate, egress.ReasonUnreachable}
+	return !slices.ContainsFunc(urls, func(u string) bool {
+		return !slices.ContainsFunc(results, func(res egress.ProbeResult) bool {
+			return res.URL == u && res.Status == 0 && slices.Contains(network, res.Reason)
+		})
+	})
+}
+
+// noAnswerReason is why a direct scan egress could reach none of whose start
+// URLs fails (unreached): that no start URL answered, then for each start
+// URL's host, once, in the order of results, what egress found of it, from
+// the probe's reason.
+func noAnswerReason(results []egress.ProbeResult) string {
+	whys := make([]string, 0, len(results))
+	seen := make(map[string]bool, len(results))
+	for _, res := range results {
+		u, err := url.Parse(res.URL)
+		if err != nil || seen[u.Hostname()] {
+			continue
+		}
+		seen[u.Hostname()] = true
+		whys = append(whys, whyNoAnswer(u.Hostname(), res.Reason))
+	}
+	return "No start URL answered: " + strings.Join(whys, " ")
+}
+
+// whyNoAnswer says, as a sentence, why egress could not reach host, from
+// reason, the probe's, one of those unreached counts.
+func whyNoAnswer(host, reason string) string {
+	switch reason {
+	case egress.ReasonPrivate:
+		if _, err := netip.ParseAddr(host); err == nil {
+			return "Outrider scans public addresses only, and " + host + " is not public."
+		}
+		return "Outrider scans public addresses only, and " + host + " is at an address that is not public."
+	case egress.ReasonResolve:
+		return host + " could not be resolved."
+	}
+	return host + " could not be reached."
+}
+
+// allAnswered reports whether results hold an answer to every one of urls
+// that is no wall: not judged blocked, and not a wall's status, since a wall's
+// page hides where the site would have sent the probe.
+func allAnswered(urls []string, results []egress.ProbeResult) bool {
+	return !slices.ContainsFunc(urls, func(u string) bool {
+		return !slices.ContainsFunc(results, func(res egress.ProbeResult) bool {
+			return res.URL == u && res.Status != 0 && !res.Blocked && !slices.Contains(wallStatuses, res.Status)
+		})
+	})
 }
 
 // anyAnswered reports whether results hold an answer to one of urls. A URL

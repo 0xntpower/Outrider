@@ -830,7 +830,7 @@ func TestObserveCountsZAPAnswers(t *testing.T) {
 // from among them, which a Client Spider's browser asks for. Only the job's
 // own hosts count, whatever the scheme and port, and the case and trailing
 // dot of either spelling. A 429 or a 503 is blocked as a 403 is, and a 502,
-// egress's own answer when it cannot reach the site, is no wall.
+// a gateway's word that the server behind it failed, is no wall.
 func TestObserveCountsOnlyTheJobsHosts(t *testing.T) {
 	answers := `{
 		"https://shop.example": {"stats.code.200": 5, "stats.code.403": 2, "stats.code.429": 1},

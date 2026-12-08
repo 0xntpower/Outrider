@@ -804,8 +804,8 @@ func statistics(t *testing.T, results string) map[string]any {
 }
 
 // Each response the run kept is an answer, the start URL's own among them,
-// and each 403, 429 or 503 a blocked one, but not a 502, which is egress's
-// own answer when it cannot reach the site. The Safe fixture's nine are 200s and
+// and each 403, 429 or 503 a blocked one, but not a 502, a gateway's word
+// that the server behind it failed. The Safe fixture's nine are 200s and
 // 301s. The Attack fixture adds /.git/ and /static/, which the test target
 // refuses as directories with no index. A response feroxbuster marks as its
 // wildcard is no answer of the site's.
@@ -964,26 +964,26 @@ func TestFindingsFailARunThatGotNoAnswer(t *testing.T) {
 	}
 }
 
-// R21, by hand on the 0.3.0 images: feroxbuster through a live egress to an
-// http:// site whose host refuses every connection on port 80. Egress answers
-// each plain-HTTP request with its own 502, which is an answer, so the run
-// ends with every request answered and no error: 4,760 requests, 0 errors,
-// 4,760 server errors, each filtered as the wildcard its probes learned. No
-// rule of the adapter's can tell the site was down, and none guesses from a
-// 502. Egress logs the start URL's host and port as unreachable instead,
-// which sets the scan's coverage warning, and the findings view then lists
-// what the scan no longer found under its caveat
+// 0.3.1 R1, by hand on images of this change: feroxbuster through a live
+// egress to an http:// site whose host refuses every connection on port 80.
+// Egress closes each plain-HTTP request's connection without an answer, where
+// 0.3.0 answered its own 502, so feroxbuster exits 0 at once, printing "Could
+// not connect to any target provided", with 1 request and 1 error, as a run
+// whose route is dead at the start. Findings fails it as a run that reached
+// nothing (TestFindingsFailARunThatGotNoAnswer). Egress still logs the start
+// URL's host and port as unreachable, which sets the scan's coverage warning
 // (scan.TestFindingsViewCarriesTheCoverageWarning).
-func TestAnHTTPSiteDownBehindEgressReadsAsAnswered(t *testing.T) {
+func TestAnHTTPSiteDownBehindEgressGetsNoAnswer(t *testing.T) {
 	results := fixture(t, "http_site_down_behind_egress.jsonl")
-	if stats := statistics(t, results); stats["requests"] != 4760.0 || stats["errors"] != 0.0 || stats["server_errors"] != 4760.0 {
-		t.Fatalf("the fixture's statistics %v, want 4,760 requests, every one egress's 5xx", stats)
+	if stats := statistics(t, results); stats["requests"] != 1.0 || stats["errors"] != 1.0 {
+		t.Fatalf("the fixture's statistics %v, want 1 request, 1 error", stats)
 	}
 	work := workWithResults(t, results)
-	if found, err := feroxbuster.New().Findings(t.Context(), testJob(job.Safe, "http://deadsite/"), work); err != nil || len(found) != 0 {
-		t.Errorf("Findings = %+v, %v, want no findings and no error", found, err)
+	found, err := feroxbuster.New().Findings(t.Context(), testJob(job.Safe, "http://deadsite/"), work)
+	if err == nil || err.Error() != "feroxbuster got no answer from the site" || len(found) != 0 {
+		t.Errorf("Findings = %+v, %v, want no findings and the error that it got no answer", found, err)
 	}
-	if got, want := observe(t, work), (job.Answers{Total: 4760, Requests: 4760}); got != want {
+	if got, want := observe(t, work), (job.Answers{Requests: 1, Unanswered: 1}); got != want {
 		t.Errorf("Observe = %+v, want %+v", got, want)
 	}
 }

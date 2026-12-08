@@ -18,7 +18,7 @@ LABEL = '    labels:\n      outrider-ci-run: "42-1"\n'
 SCANNERS = ("nuclei", "testssl", "zap")
 # The fields every scan view holds, empty.
 EMPTY_VIEW = (
-    ', "refusals": [], "third_party": [], "coverage_warning": false,'
+    ', "refusals": [], "other_hosts": [], "third_party": [], "coverage_warning": false,'
     ' "route": "direct", "blocked_warning": false, "exits": []'
 )
 # GET /api/v1/scans/{id} on a running scan, as the server answers it.
@@ -41,6 +41,7 @@ RUNNING = {
         {"scanner": "zap", "state": "pending"},
     ],
     "refusals": [],
+    "other_hosts": [],
     "third_party": [],
     "coverage_warning": False,
     "certificate_changed": False,
@@ -172,6 +173,7 @@ def test_scan_status_parsing() -> None:
     assert scan.status == "running"
     assert scan.error == ""
     assert scan.refusals == ()
+    assert scan.other_hosts == ()
     assert scan.third_party == ()
     assert not scan.coverage_warning
     assert not scan.ended
@@ -229,12 +231,22 @@ def test_parse_scan_reads_the_refusals() -> None:
         {"host": "testtarget", "port": 80, "reason": "unreachable"},
         {"host": "www.testtarget", "port": 443, "reason": "host out of scope"},
     ]
+    other_hosts = [{"host": "testtarget", "port": 8443, "reason": "port not allowed"}]
     third_party = [{"host": "cdn.example", "port": 443, "reason": "host out of scope"}]
-    doc = {**RUNNING, "refusals": refusals, "third_party": third_party, "coverage_warning": True}
+    doc = {
+        **RUNNING,
+        "refusals": refusals,
+        "other_hosts": other_hosts,
+        "third_party": third_party,
+        "coverage_warning": True,
+    }
     scan = smoke.parse_scan(json.dumps(doc))
     assert scan.refusals == (
         smoke.Refusal(host="testtarget", port=80, reason="unreachable"),
         smoke.Refusal(host="www.testtarget", port=443, reason="host out of scope"),
+    )
+    assert scan.other_hosts == (
+        smoke.Refusal(host="testtarget", port=8443, reason="port not allowed"),
     )
     assert scan.third_party == (
         smoke.Refusal(host="cdn.example", port=443, reason="host out of scope"),
@@ -242,13 +254,21 @@ def test_parse_scan_reads_the_refusals() -> None:
     assert scan.coverage_warning
 
 
-# Every view holds its refusals, its third-party hosts, its coverage warning,
-# its route, its blocked warning and its exits, so one without any of them
-# fails smoke rather than reading as a scan that refused nothing, warns of
-# nothing, or went through no exit.
+# Every view holds its refusals, the site's other hosts, its third-party
+# hosts, its coverage warning, its route, its blocked warning and its exits, so
+# one without any of them fails smoke rather than reading as a scan that
+# refused nothing, warns of nothing, or went through no exit.
 @pytest.mark.parametrize(
     "field",
-    ["refusals", "third_party", "coverage_warning", "route", "blocked_warning", "exits"],
+    [
+        "refusals",
+        "other_hosts",
+        "third_party",
+        "coverage_warning",
+        "route",
+        "blocked_warning",
+        "exits",
+    ],
 )
 def test_parse_scan_rejects_a_view_without_its_refusals_or_warning(field: str) -> None:
     doc = {key: value for key, value in RUNNING.items() if key != field}
@@ -272,6 +292,9 @@ def test_parse_scan_rejects_refusals_it_cannot_read(refusals: str) -> None:
     doc = json.dumps(RUNNING).replace('"third_party": []', f'"third_party": {refusals}')
     with pytest.raises(ValueError, match="refus"):
         smoke.parse_scan(doc)
+    doc = json.dumps(RUNNING).replace('"other_hosts": []', f'"other_hosts": {refusals}')
+    with pytest.raises(ValueError, match="refus"):
+        smoke.parse_scan(doc)
 
 
 @pytest.mark.parametrize("warning", ["null", "1", '"false"'])
@@ -292,6 +315,19 @@ def test_scan_problems_name_each_refusal() -> None:
         "coverage cut short: testtarget port 8443, port not allowed",
         "coverage cut short: www.testtarget port 443, host out of scope",
     ]
+
+
+def test_scan_problems_name_each_other_host_of_the_site() -> None:
+    # A refusal of the test target on a port no start URL names sets no
+    # coverage warning, but it is a scanner probing outside the scope all the
+    # same, which smoke must show before a release.
+    other_hosts: list[dict[str, object]] = [
+        {"host": "testtarget", "port": 8443, "reason": "port not allowed"},
+    ]
+    counts: dict[str, int] = dict.fromkeys(SCANNERS, 1)
+    assert smoke.scan_problems(
+        completed_scan([], other_hosts=other_hosts), counts, SCANNERS, []
+    ) == ["refused a host of the site no start URL names: testtarget port 8443, port not allowed"]
 
 
 def test_parse_id_reads_the_id_of_what_the_api_created() -> None:
@@ -353,16 +389,20 @@ def test_count_findings_rejects_a_document_that_is_not_findings(doc: str) -> Non
 
 
 def completed_scan(
-    refusals: list[dict[str, object]], third_party: list[dict[str, object]] | None = None
+    refusals: list[dict[str, object]],
+    third_party: list[dict[str, object]] | None = None,
+    other_hosts: list[dict[str, object]] | None = None,
 ) -> smoke.Scan:
     """A completed scan as the server answers it, with refusals, which set
-    its coverage warning, and third_party, the other sites' hosts."""
+    its coverage warning, third_party, the other sites' hosts, and
+    other_hosts, the site's hosts and ports no start URL names."""
     runs = [{"scanner": name, "state": "completed"} for name in SCANNERS]
     doc = {
         **RUNNING,
         "status": "completed",
         "runs": runs,
         "refusals": refusals,
+        "other_hosts": other_hosts or [],
         "third_party": third_party or [],
         "coverage_warning": bool(refusals),
     }

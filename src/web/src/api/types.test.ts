@@ -140,7 +140,8 @@ describe("isScan", () => {
 describe("isScanView", () => {
   const view = {
     ...ended,
-    refusals: [{ host: "www.example.com", port: 443, reason: "host out of scope" }],
+    refusals: [{ host: "example.com", port: 443, reason: "unreachable" }],
+    other_hosts: [{ host: "api.example.com", port: 443, reason: "host out of scope" }],
     third_party: [{ host: "cdn.example.net", port: 443, reason: "host out of scope" }],
     coverage_warning: true,
     certificate_changed: true,
@@ -155,6 +156,7 @@ describe("isScanView", () => {
     const none = {
       ...queued,
       refusals: [],
+      other_hosts: [],
       third_party: [],
       coverage_warning: false,
       certificate_changed: false,
@@ -165,6 +167,12 @@ describe("isScanView", () => {
 
   test.each([
     ["missing refusals", { ...view, refusals: undefined }],
+    ["missing other hosts of the site", { ...view, other_hosts: undefined }],
+    ["other hosts of the site that are not a list", { ...view, other_hosts: {} }],
+    [
+      "another host of the site without a port",
+      { ...view, other_hosts: [{ host: "a.example.com", reason: "host out of scope" }] },
+    ],
     ["missing other sites' hosts", { ...view, third_party: undefined }],
     ["other sites' hosts that are not a list", { ...view, third_party: {} }],
     ["another site's host without a reason", { ...view, third_party: [{ host: "a.example" }] }],

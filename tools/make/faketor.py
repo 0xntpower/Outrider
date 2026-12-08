@@ -9,11 +9,12 @@ CONNECT as one JSON line on stdout. A CONNECT that names a host it connects to
 by name and pipes to. One that names an address it refuses, as Tor does under
 torrc's SafeSocks 1, and connects nowhere. The control socket takes the cookie
 it writes at each start, as Tor does, and answers what the server's Tor
-control client sends: the bootstrap phase (always done), the circuit status
-(one BUILT circuit per SOCKS user whose CONNECT it took, each leaving through
-one made-up exit), that exit's router status, and SIGNAL NEWNYM, which it
-prints as a JSON line too. A test reads those lines from the container's log
-with read_log, and the fake's own notices go to stderr.
+control client sends: the bootstrap phase (always done), the network's
+liveness (always up), the circuit status (one BUILT circuit per SOCKS user
+whose CONNECT it took, each leaving through one made-up exit), that exit's
+router status, and SIGNAL NEWNYM, which it prints as a JSON line too. A test
+reads those lines from the container's log with read_log, and the fake's own
+notices go to stderr.
 
 `faketor.py healthcheck` is the image's health probe. It reads the cookie as
 its owner and asks the control socket for the bootstrap phase, since a
@@ -181,6 +182,8 @@ def _getinfo(key: str, users: Sequence[str]) -> str:
     """The reply to GETINFO key."""
     if key == "status/bootstrap-phase":
         return _value(key, _BOOTSTRAP_DONE)
+    if key == "network-liveness":
+        return _value(key, "up")
     if key == "circuit-status":
         circuits = (
             f'{number} BUILT {_PATH} PURPOSE=GENERAL SOCKS_USERNAME="{_quoted(user)}"'

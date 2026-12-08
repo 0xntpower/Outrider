@@ -36,6 +36,7 @@ const started = {
 const view = (scan: typeof started) => ({
   ...scan,
   refusals: [],
+  other_hosts: [],
   third_party: [],
   coverage_warning: false,
   certificate_changed: false,
@@ -407,7 +408,7 @@ test("says the site's earlier scans could not be checked, Retry reads them, and 
 })
 
 const torNotReady =
-  "Tor is not ready, so a scan through it cannot start. Tor connects to the Tor network when Outrider starts, which takes a few minutes. Try again then, or scan directly."
+  "Tor is not ready, or reports its network down, so a scan through it cannot start. Try again in a few minutes, or scan directly."
 
 // The refusal says to scan directly, and once the owner does, it is about a
 // start that is no longer on the form.
