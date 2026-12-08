@@ -201,7 +201,7 @@ func TestCoverageCountsOnlyTheStartURLsHostsAndPorts(t *testing.T) {
 		{"the start URL's host at an address that is not public", "https://example.com/", "example.com", 443, egress.ReasonPrivate, cut},
 		{"the start URL's host that does not resolve", "https://example.com/", "example.com", 443, egress.ReasonResolve, cut},
 		{"a start URL on a port of its own", "https://example.com:8443/", "example.com", 8443, egress.ReasonUnreachable, cut},
-		{"the start URL's host on the scheme's port beside one on its own", "https://example.com:8443/", "example.com", 443, egress.ReasonPort, host},
+		{"the start URL's host on another port beside one on its own", "https://example.com:8443/", "example.com", 9443, egress.ReasonPort, host},
 		{"an out-of-band server at an address that is not public", "https://example.com/", "c1.oast.fun", 443, egress.ReasonPrivate, cut},
 		{"an out-of-band server that does not resolve", "https://example.com/", "c1.oast.fun", 443, egress.ReasonResolve, cut},
 		{"another domain under the same public suffix", "https://shop.example.co.uk/", "cdn.other.co.uk", 443, out, other},
@@ -260,6 +260,35 @@ func TestCoverageCountsOnlyTheStartURLsHostsAndPorts(t *testing.T) {
 		}
 	})
 
+	// A start URL's redirect target is refused by egress too, once a scanner
+	// follows the redirect, so the scan holds two lines on one host and port:
+	// the cut the start stored and egress's own. It is listed once, as the
+	// cut, and not again among the other hosts or other sites.
+	t.Run("a redirect target egress refused too", func(t *testing.T) {
+		f := newFixture(t)
+		sc := running(t, f, f.site("Site", "https://example.com/", "https://example.com/login"), names)
+		www := scan.Refused{Host: "www.example.com", Port: 443, Reason: "the start URL https://example.com/ redirects to this host"}
+		sso := scan.Refused{Host: "sso.other.example", Port: 443, Reason: "the start URL https://example.com/login redirects to this host"}
+		if err := f.store.SaveRefusals(t.Context(), sc.ID, []scan.Refused{www, sso}); err != nil {
+			t.Fatalf("SaveRefusals: %v", err)
+		}
+		f.scope.refuse(
+			egress.Refusal{ScanID: sc.ID, Host: "www.example.com", Port: 443, Reason: out},
+			egress.Refusal{ScanID: sc.ID, Host: "www.example.com", Port: 80, Reason: out},
+			egress.Refusal{ScanID: sc.ID, Host: "sso.other.example", Port: 443, Reason: out},
+		)
+		v := f.api().view(sc.ID)
+		wantCut := []refusedJSON{
+			{Host: sso.Host, Port: sso.Port, Reason: sso.Reason},
+			{Host: www.Host, Port: www.Port, Reason: www.Reason},
+		}
+		wantHosts := []refusedJSON{{Host: "www.example.com", Port: 80, Reason: out}}
+		if !v.CoverageWarning || !reflect.DeepEqual(v.Refusals, wantCut) || !reflect.DeepEqual(v.OtherHosts, wantHosts) ||
+			len(v.ThirdParty) != 0 {
+			t.Fatalf("the view = %+v, want refusals %+v, other hosts %+v and no other site", v, wantCut, wantHosts)
+		}
+	})
+
 	// A start URL that redirects out of the scan's scope cuts coverage, to a
 	// host of the site's or of another, and the refusal the start stored
 	// names the start URL. A reason that names no start URL of the scan is no
@@ -268,7 +297,7 @@ func TestCoverageCountsOnlyTheStartURLsHostsAndPorts(t *testing.T) {
 		f := newFixture(t)
 		sc := running(t, f, f.site("Site", "https://example.com/"), names)
 		redirect := scan.Refused{Host: "www.example.com", Port: 443, Reason: "the start URL https://example.com/ redirects to this host"}
-		stray := scan.Refused{Host: "www.example.com", Port: 443, Reason: "the start URL https://example.org/ redirects to this host"}
+		stray := scan.Refused{Host: "api.example.com", Port: 443, Reason: "the start URL https://example.org/ redirects to this host"}
 		if err := f.store.SaveRefusals(t.Context(), sc.ID, []scan.Refused{redirect, stray}); err != nil {
 			t.Fatalf("SaveRefusals: %v", err)
 		}
@@ -569,14 +598,14 @@ func TestFindingsViewNeverComparesWithABlockedScan(t *testing.T) {
 	}
 }
 
-// R21: a scan whose coverage egress cut, a start URL's host and port it could
-// not reach or a refusal on the site's own hosts, may no longer find what it
-// could not reach, as when an http:// site went down and egress answered
-// feroxbuster's every request with its own 502. Its findings view carries the
-// scan view's coverage_warning beside blocked_warning, so a client that reads
-// it alone never takes those for fixes. A finished scan's refusals are the
-// stored ones, a running scan's those egress has logged so far, and a
-// third-party host egress refused cuts nothing.
+// R21: a scan whose coverage egress cut, as a start URL's host and port it
+// could not reach, may no longer find what it could not reach, as when an
+// http:// site went down mid-scan and the scanners got no page from it. Its
+// findings view carries the scan view's coverage_warning beside
+// blocked_warning, so a client that reads it alone never takes those for
+// fixes. A finished scan's refusals are the stored ones, a running scan's
+// those egress has logged so far, and neither another site's host nor, in a
+// scan whose redirects were checked, another host of the site cuts anything.
 func TestFindingsViewCarriesTheCoverageWarning(t *testing.T) {
 	f := newFixture(t)
 	a := f.api()
