@@ -544,3 +544,38 @@ func TestRunProbesInDirectMode(t *testing.T) {
 	wantResults(t, g.probe(8, "https://gone.example/"),
 		egress.ProbeResult{URL: "https://gone.example/", Blocked: true, Reason: egress.ReasonUnreachable})
 }
+
+// 0.3.1: an http:// start URL that gives no answer, as egress meets it twice.
+// A scanner's plain HTTP request finds its connection closed without a byte,
+// and the host goes into the scan's refusal log. The start probe dials the
+// host itself, not through the proxy's handler, so it still names what egress
+// found, and a direct scan none of whose start URLs answered fails with that
+// reason rather than "no answer".
+func TestRunProbesNamesWhyAPlainHTTPStartURLGotNoAnswer(t *testing.T) {
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone := closed.Addr().String()
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f := newFixture(t)
+	f.dialTo(gone)
+	f.answer("gone.example", "93.184.216.35")
+	f.answer("lan.example", "10.0.0.5")
+	f.scope(egress.Scope{
+		ScanID: 7, Hosts: []string{"gone.example", "lan.example"}, Ports: []int{80},
+		Targets: []string{"gone.example:80", "lan.example:80"},
+	})
+	runProbes(t, f)
+
+	f.getUnanswered("http://gone.example/x")
+	f.getUnanswered("http://lan.example/x")
+	wantRefusals(t, f.refusals(7),
+		refused(7, "gone.example", 80, egress.ReasonUnreachable),
+		refused(7, "lan.example", 80, egress.ReasonPrivate))
+	wantResults(t, f.probe(7, "http://gone.example/", "http://lan.example/"),
+		egress.ProbeResult{URL: "http://gone.example/", Blocked: true, Reason: egress.ReasonUnreachable},
+		egress.ProbeResult{URL: "http://lan.example/", Blocked: true, Reason: egress.ReasonPrivate})
+}

@@ -172,9 +172,10 @@ func TestTorScanBlockedAtEndWarns(t *testing.T) {
 	})
 }
 
-// Review Focus 2: Tor stops in the middle of a scan. Every request then gets
-// egress's 502, which counts as an answer and no wall, so the runs' counts
-// read clean, and the end probe reaches no start URL. The scan completes with
+// Review Focus 2: Tor stops in the middle of a scan. Every request then fails
+// at egress, a tunnel with a 502 and a plain HTTP request with its connection
+// closed, neither of them a wall, so the runs' wall counts read clean, and the
+// end probe reaches no start URL. The scan completes with
 // a blocked warning, never clean.
 func TestTorScanWhoseEndProbeCannotReachWarns(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
