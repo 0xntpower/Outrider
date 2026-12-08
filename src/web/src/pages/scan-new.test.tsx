@@ -36,6 +36,7 @@ const started = {
 const view = (scan: typeof started) => ({
   ...scan,
   refusals: [],
+  other_hosts: [],
   third_party: [],
   coverage_warning: false,
   certificate_changed: false,

@@ -143,9 +143,11 @@ FAKE_EXIT = Exit(
 class Scan:
     """A scan as GET /api/v1/scans/{id} answers it, as far as smoke reads it.
     route is direct or tor. refusals are the destinations that cut the scan's
-    coverage, and set coverage_warning, a start URL that redirects to another
-    site among them. third_party are the hosts of other sites egress refused,
-    which the server lists apart and which set no warning of their own.
+    coverage, and set coverage_warning: a start URL's host and port egress
+    refused or could not reach, or a start URL that redirects out of the
+    scan's scope. other_hosts are the site's hosts and ports no start URL
+    names that egress refused, and third_party the hosts of other sites it
+    refused, which the server lists apart and which set no warning.
     blocked_warning says the scan reads as blocked. exits are the Tor exits
     its circuits used, none for a direct scan. error is empty where the server
     leaves it out."""
@@ -156,6 +158,7 @@ class Scan:
     route: str
     runs: tuple[ScanRun, ...]
     refusals: tuple[Refusal, ...]
+    other_hosts: tuple[Refusal, ...]
     third_party: tuple[Refusal, ...]
     coverage_warning: bool
     blocked_warning: bool
@@ -206,22 +209,24 @@ def parse_scan(body: str) -> Scan:
     """The scan as GET /api/v1/scans/{id} answered it, its view. Only error,
     and a run's phase and error, may be left out, as the server leaves them
     out when they are empty. The view always holds its route, its refusals,
-    its third-party hosts, its coverage and blocked warnings and its exits,
-    so smoke never reads a missing one as none.
+    the site's other hosts, its third-party hosts, its coverage and blocked
+    warnings and its exits, so smoke never reads a missing one as none.
 
     Raises:
         ValueError: body is not a scan with an id, a status, a route and a
             list of runs, each with a scanner and a state, and with text where
-            it has an error or a phase, or it has no refusals or third-party
-            hosts that are a list of refusals, each with a host, a port and a
-            reason, no coverage or blocked warning that is a boolean, or no
-            list of exits, each with a fingerprint, a nickname and an address.
+            it has an error or a phase, or it has no refusals, other hosts or
+            third-party hosts that are a list of refusals, each with a host, a
+            port and a reason, no coverage or blocked warning that is a
+            boolean, or no list of exits, each with a fingerprint, a nickname
+            and an address.
             The message quotes the scan, the run, the refusal or the exit.
     """
     doc = _decode(body, "the scan")
     scan_id, status, runs = doc.get("id"), doc.get("status"), doc.get("runs")
     error, route, exits = doc.get("error", ""), doc.get("route"), doc.get("exits")
     refusals, third_party = doc.get("refusals"), doc.get("third_party")
+    other_hosts = doc.get("other_hosts")
     if not _is_id(scan_id) or not _is_text(status) or not isinstance(error, str):
         msg = f"the scan has no id and status: {body.strip()}"
         raise ValueError(msg)
@@ -231,8 +236,11 @@ def parse_scan(body: str) -> Scan:
     if not _is_list(runs):
         msg = f"the scan has no list of runs: {body.strip()}"
         raise ValueError(msg)
-    if not _is_list(refusals) or not _is_list(third_party):
-        msg = f"the scan has no list of refusals and of third-party hosts: {body.strip()}"
+    if not _is_list(refusals) or not _is_list(other_hosts) or not _is_list(third_party):
+        msg = (
+            "the scan has no list of refusals, of the site's other hosts and of "
+            f"third-party hosts: {body.strip()}"
+        )
         raise ValueError(msg)
     if not _is_list(exits):
         msg = f"the scan has no list of exits: {body.strip()}"
@@ -244,6 +252,7 @@ def parse_scan(body: str) -> Scan:
         route=route,
         runs=tuple(_run(item) for item in runs),
         refusals=tuple(_refusal(item) for item in refusals),
+        other_hosts=tuple(_refusal(item) for item in other_hosts),
         third_party=tuple(_refusal(item) for item in third_party),
         coverage_warning=_flag(doc, "coverage_warning", "coverage warning", body),
         blocked_warning=_flag(doc, "blocked_warning", "blocked warning", body),
@@ -277,8 +286,8 @@ def _run(item: object) -> ScanRun:
 
 
 def _refusal(item: object) -> Refusal:
-    """One refusal of the scan's refusals or third-party hosts, as
-    parse_scan reads it."""
+    """One refusal of the scan's refusals, other hosts or third-party hosts,
+    as parse_scan reads it."""
     fields = item if _is_object(item) else {}
     host, port, reason = fields.get("host"), fields.get("port"), fields.get("reason")
     if not (_is_text(host) and _is_id(port) and _is_text(reason)):
@@ -330,11 +339,12 @@ def scan_problems(
     """How an ended scan falls short: a status other than completed, each run
     other than completed, each with its error, each scanner of expected that
     counts gives no finding, a coverage warning, a blocked warning, each
-    destination that cut the scan's coverage, each host of another site
-    egress refused, and each of submitted, the submissions of the test
-    target's forms, since the scan is Safe. The test target is in scope, so a
-    refusal is a scanner probing outside the scope, which would cut every real
-    scan's coverage short. The one exception is the third-party host the
+    destination that cut the scan's coverage, each host and port of the site
+    no start URL names and each host of another site egress refused, and each
+    of submitted, the submissions of the test target's forms, since the scan
+    is Safe. The test target is in scope, so a refusal is a scanner probing
+    outside the scope, which would reach past what a real scan's start URLs
+    name. The one exception is the third-party host the
     target's home page loads a stylesheet from, which every browser asks for,
     and which the server must list as another site's. The test target blocks
     nothing, so a blocked warning means the block detection reads a plain site
@@ -354,6 +364,10 @@ def scan_problems(
         problems.append("the scan warns that it was blocked")
     problems.extend(
         f"coverage cut short: {r.host} port {r.port}, {r.reason}" for r in scan.refusals
+    )
+    problems.extend(
+        f"refused a host of the site no start URL names: {r.host} port {r.port}, {r.reason}"
+        for r in scan.other_hosts
     )
     problems.extend(
         f"refused another site's host: {r.host} port {r.port}"
@@ -761,7 +775,7 @@ def _judge(
     # which names each.
     output.detail(
         f"refused or unreachable destinations: {len(scan.refusals)} cutting coverage, "
-        f"{len(scan.third_party)} of other sites"
+        f"{len(scan.other_hosts)} of the site's other hosts, {len(scan.third_party)} of other sites"
     )
     output.detail(f"requests to the test target: {len(requests)}, submissions {len(submitted)}")
     if since is None:
