@@ -44,9 +44,9 @@ var wallStatuses = []int{http.StatusForbidden, http.StatusTooManyRequests, http.
 // scope is published and before any job. On both routes a scan without a
 // session keeps each start URL that redirects out of its scope as a cut of its
 // coverage (saveRedirects, Plan A R28). A direct scan none of whose start URLs
-// answered is a failure with what egress found of their hosts (R28,
-// noAnswerReason), which is its blocked reason too, since its scanners would
-// only retry against egress until their deadlines. A direct scan judges
+// egress could reach is a failure with what egress found of their hosts (R28,
+// unreached, noAnswerReason), which is its blocked reason too, since its
+// scanners would only retry against egress until their deadlines. A direct scan judges
 // nothing else, and a probe that fails leaves it to run. A Tor scan whose
 // probe fails is a failure with reasonProbe. Every start URL blocked is a
 // failure with reasonBlockedAtStart, or reasonNoAnswerAtStart when none
@@ -68,7 +68,7 @@ func (s *Service) startProbe(ctx context.Context, r *running) error {
 		return nil
 	}
 	r.noteWalls(results)
-	if !tor && !anyAnswered(r.scan.URLs, results) {
+	if !tor && unreached(r.scan.URLs, results) {
 		reason := noAnswerReason(results)
 		r.blocked = append(r.blocked, reason)
 		return &failure{reason: reason, err: errNoAnswerAtStart}
@@ -231,10 +231,25 @@ func redirectReason(u string) string {
 	return "the start URL " + u + " redirects to this host"
 }
 
-// noAnswerReason is why a direct scan none of whose start URLs answered its
-// start probe fails: that no start URL answered, then for each start URL's
-// host, once, in the order of results, what egress found of it, from the
-// probe's reason (egress.ProbeResult).
+// unreached reports whether results say that egress could not reach any of
+// urls at the network level: each got no answer, with a name that does not
+// resolve, an address that is not public or a host no dial reached as its
+// reason (egress.ProbeResult). A host that took the connection and gave the
+// probe no answer may still answer the scanners, as a server whose TLS only
+// testssl and ZAP speak does (R30).
+func unreached(urls []string, results []egress.ProbeResult) bool {
+	network := []string{egress.ReasonResolve, egress.ReasonPrivate, egress.ReasonUnreachable}
+	return !slices.ContainsFunc(urls, func(u string) bool {
+		return !slices.ContainsFunc(results, func(res egress.ProbeResult) bool {
+			return res.URL == u && res.Status == 0 && slices.Contains(network, res.Reason)
+		})
+	})
+}
+
+// noAnswerReason is why a direct scan egress could reach none of whose start
+// URLs fails (unreached): that no start URL answered, then for each start
+// URL's host, once, in the order of results, what egress found of it, from
+// the probe's reason.
 func noAnswerReason(results []egress.ProbeResult) string {
 	whys := make([]string, 0, len(results))
 	seen := make(map[string]bool, len(results))
@@ -249,8 +264,8 @@ func noAnswerReason(results []egress.ProbeResult) string {
 	return "No start URL answered: " + strings.Join(whys, " ")
 }
 
-// whyNoAnswer says, as a sentence, why host gave no answer, from reason, the
-// probe's.
+// whyNoAnswer says, as a sentence, why egress could not reach host, from
+// reason, the probe's, one of those unreached counts.
 func whyNoAnswer(host, reason string) string {
 	switch reason {
 	case egress.ReasonPrivate:
@@ -260,16 +275,18 @@ func whyNoAnswer(host, reason string) string {
 		return "Outrider scans public addresses only, and " + host + " is at an address that is not public."
 	case egress.ReasonResolve:
 		return host + " could not be resolved."
-	case egress.ReasonUnreachable:
-		return host + " could not be reached."
 	}
-	return host + " gave no answer."
+	return host + " could not be reached."
 }
 
-// allAnswered reports whether results hold an answer to every one of urls.
+// allAnswered reports whether results hold an answer to every one of urls
+// that is no wall: not judged blocked, and not a wall's status, since a wall's
+// page hides where the site would have sent the probe.
 func allAnswered(urls []string, results []egress.ProbeResult) bool {
 	return !slices.ContainsFunc(urls, func(u string) bool {
-		return !slices.ContainsFunc(results, func(res egress.ProbeResult) bool { return res.Status != 0 && res.URL == u })
+		return !slices.ContainsFunc(results, func(res egress.ProbeResult) bool {
+			return res.URL == u && res.Status != 0 && !res.Blocked && !slices.Contains(wallStatuses, res.Status)
+		})
 	})
 }
 
