@@ -1,9 +1,22 @@
+import os
 import re
+import runpy
+import signal
+import sys
+import time
+from collections.abc import Iterator
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 
 from tools.make import cli, container
+
+REPO = Path(__file__).resolve().parents[3]
+# make.py's exit status after Ctrl-C, 128 and SIGINT's number, as a shell's.
+CANCELLED = 130
+# How long a signal may take to stop make.py, against the 5 s the command
+# would otherwise sleep.
+STOPPED_WITHIN_S = 2.0
 
 LINUX_USER = container.HostUser(uid=1000, gid=1000, socket_gid=998)
 
@@ -12,6 +25,14 @@ def test_docker_run_args_mounts_windows_repo_path() -> None:
     args = container.docker_run_args(PureWindowsPath("C:/Users/x/Outrider"), ["check", "all"], {})
     assert "C:/Users/x/Outrider:/workspace" in " ".join(args).replace("\\", "/")
     assert args[-3:] == ["make.py", "check", "all"]
+
+
+def test_docker_run_args_give_the_teardown_time_to_finish() -> None:
+    # docker stop's grace, 4 to 5 s on Docker Desktop 29.7.2, killed make.py
+    # in the middle of taking four contract stacks down, which took 7 to 8 s.
+    args = container.docker_run_args(Path("/w"), ["scanners", "test", "all"], {})
+    assert "--stop-timeout=120" in args
+    assert args.index("--stop-timeout=120") < args.index(container.BUILD_IMAGE)
 
 
 def test_docker_run_args_carries_cgroup_parent_and_ci_label() -> None:
@@ -187,3 +208,66 @@ def test_should_use_container_false_inside(monkeypatch: pytest.MonkeyPatch) -> N
 def test_should_use_container_true_on_the_host(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OUTRIDER_IN_CONTAINER", raising=False)
     assert container.should_use_container() is True
+
+
+@pytest.fixture
+def restore_signals() -> Iterator[None]:
+    """Give the test's process back the handlers it had, since make.py's
+    stay set once it ran."""
+    kept = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGHUP)}
+    yield
+    for signum, handler in kept.items():
+        signal.signal(signum, handler)
+
+
+@pytest.mark.usefixtures("restore_signals")
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_make_py_in_the_container_stops_on_sigterm_and_sighup_as_on_ctrl_c(
+    monkeypatch: pytest.MonkeyPatch, signum: signal.Signals
+) -> None:
+    # docker stop sends the build container SIGTERM, which tini hands to
+    # make.py, and a terminal that closes sends SIGHUP. Their default ends
+    # make.py at once, before any test stack comes down. Inside the container
+    # make.py takes each as Ctrl-C: the command in hand unwinds through its
+    # finally blocks, a stack's teardown among them, and make.py says it was
+    # cancelled.
+    monkeypatch.setenv(container.IN_CONTAINER_VAR, "1")
+    monkeypatch.setattr(sys, "argv", ["make.py", "list"])
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    unwound: list[str] = []
+
+    def command(_root: Path) -> int:
+        handler = signal.getsignal(signum)
+        assert handler is signal.default_int_handler, f"make.py leaves {signum.name} at {handler}"
+        try:
+            os.kill(os.getpid(), signum)
+            time.sleep(5)
+        finally:
+            unwound.append("teardown")
+        return 0
+
+    monkeypatch.setattr(cli, "main", command)
+    started = time.monotonic()
+    with pytest.raises(SystemExit) as exited:
+        runpy.run_path(str(REPO / "make.py"), run_name="__main__")
+    assert exited.value.code == CANCELLED
+    assert unwound == ["teardown"]
+    assert time.monotonic() - started < STOPPED_WITHIN_S
+
+
+def test_make_py_on_the_host_leaves_the_signals_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    # On the host make.py only waits for docker run, which hands each signal
+    # to the container, and Windows has no SIGHUP.
+    monkeypatch.delenv(container.IN_CONTAINER_VAR, raising=False)
+    monkeypatch.setattr(sys, "argv", ["make.py", "clean"])
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    before = signal.getsignal(signal.SIGTERM)
+
+    def command(_root: Path) -> int:
+        return 0
+
+    monkeypatch.setattr(cli, "main", command)
+    with pytest.raises(SystemExit) as exited:
+        runpy.run_path(str(REPO / "make.py"), run_name="__main__")
+    assert exited.value.code == 0
+    assert signal.getsignal(signal.SIGTERM) is before

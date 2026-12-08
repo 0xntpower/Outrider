@@ -4,14 +4,14 @@ import re
 import signal
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlencode
 
 import pytest
 
-from tools.make import contract, runner, scanners, teststack, toolversions
+from tools.make import container, contract, runner, scanners, teststack, toolversions
 
 REPO = Path(__file__).resolve().parents[3]
 SAFE, ATTACK = contract.LEVELS
@@ -690,13 +690,27 @@ def write_expectations(root: Path, names: Sequence[str]) -> None:
         expect.write_text("[safe]\nrules = []\n\n[attack]\nrules = []\n", encoding="utf-8")
 
 
+@pytest.fixture
+def restore_signals() -> Iterator[None]:
+    """Give the test's process back the handlers it had before
+    container.stop_on_signals."""
+    kept = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGHUP)}
+    yield
+    for signum, handler in kept.items():
+        signal.signal(signum, handler)
+
+
+@pytest.mark.usefixtures("restore_signals")
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
 def test_ctrl_c_stops_every_scanner_within_a_poll_and_takes_its_stack_down(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, signum: signal.Signals
 ) -> None:
     # Ctrl-C reaches the main thread alone. Each scanner's thread must stop
     # waiting on its job at once, skip its next level, and take its stack
     # down, or the run keeps going unseen. The jobs here would run 12 s, past
-    # two of the contract's 5 s polls.
+    # two of the contract's 5 s polls. docker stop's SIGTERM and a closed
+    # terminal's SIGHUP take the same path inside the build container.
+    container.stop_on_signals()
     stub_contract_setup(monkeypatch)
     names = ["nuclei", "testssl", "zap"]
     write_expectations(tmp_path, names)
@@ -705,7 +719,7 @@ def test_ctrl_c_stops_every_scanner_within_a_poll_and_takes_its_stack_down(
     # Sent to the process, as docker run hands it on, so the main thread gets
     # it. Cancelled however the run ends, so a run that ends before the
     # signal cannot interrupt a later test.
-    interrupt = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGINT))
+    interrupt = threading.Timer(1.0, os.kill, (os.getpid(), signum))
     started = time.monotonic()
     interrupt.start()
     try:

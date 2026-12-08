@@ -54,6 +54,7 @@ const scanRoutes = {
   "GET /api/v1/scans/8": json({
     ...completed,
     refusals: [],
+    other_hosts: [],
     third_party: [],
     coverage_warning: false,
     certificate_changed: false,
@@ -376,6 +377,7 @@ test("the site page says what its latest completed scan may have missed", async 
             Response.json({
               ...partly,
               refusals: [{ host: "example.com", port: 443, reason: "unreachable" }],
+              other_hosts: [],
               third_party: [],
               coverage_warning: true,
               certificate_changed: false,
@@ -442,6 +444,7 @@ const blocked = {
 const blockedView = {
   ...blocked,
   refusals: [],
+  other_hosts: [],
   third_party: [],
   coverage_warning: false,
   certificate_changed: false,
@@ -506,6 +509,7 @@ test("flags a changed certificate on the latest scan", async () => {
     "GET /api/v1/scans/8": json({
       ...completed,
       refusals: [],
+      other_hosts: [],
       third_party: [],
       coverage_warning: false,
       certificate_changed: true,

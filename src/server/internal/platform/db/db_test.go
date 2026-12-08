@@ -389,7 +389,7 @@ func TestSchemaHasEveryTable(t *testing.T) {
 		"site_urls": {"site_id", "position", "url"},
 		"scans": {
 			"id", "site_id", "level", "has_session", "urls", "hosts", "status", "error",
-			"queued_at", "started_at", "finished_at", "route", "blocked",
+			"queued_at", "started_at", "finished_at", "route", "blocked", "redirects_checked",
 		},
 		"scanner_runs": {"scan_id", "scanner", "state", "phase", "version", "error", "started_at", "finished_at"},
 		"findings": {

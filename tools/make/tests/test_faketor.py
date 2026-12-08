@@ -66,6 +66,14 @@ def test_control_answers_bootstrap_done() -> None:
     )
 
 
+def test_control_answers_the_network_live() -> None:
+    # The server's Ready asks for Tor's own view of its network beside the
+    # bootstrap phase, and the fake's network is always up.
+    assert faketor.control_answer("GETINFO network-liveness", []) == (
+        "250-network-liveness=up\r\n250 OK\r\n"
+    )
+
+
 def test_control_lists_one_circuit_per_user() -> None:
     users = [NONCE, "f" * 32]
     answer = faketor.control_answer("GETINFO circuit-status", users)

@@ -62,13 +62,17 @@ const (
 // address as the password, which gives each scan and each scanner circuits
 // of their own. It refuses everything under a scope without Isolation,
 // judges an address only when the host is an IP literal, sends plain HTTP
-// through one transport per scan and client, and answers a refusal or a
-// failure with its status alone.
+// through one transport per scan and client, and answers a CONNECT it refuses
+// or cannot carry with its status alone.
 //
-// It never follows a redirect: a client that follows one sends a new
-// request, which is checked afresh. An origin-form GET /healthz answers 200,
-// for the image's health check. RunProbes, run beside it, fetches a scan's
-// start URLs when the server asks.
+// In either mode it writes no answer of its own to a plain HTTP request: one
+// it refuses or cannot carry finds the client's connection closed without a
+// byte, as a site that refuses connections leaves it, since a scanner reads
+// whatever answers such a request as the site's own page. It never follows a
+// redirect: a client that follows one sends a new request, which is checked
+// afresh. An origin-form GET /healthz answers 200, for the image's health
+// check. RunProbes, run beside it, fetches a scan's start URLs when the
+// server asks.
 //
 // Every decision is a JSON log line. Each refused host, port and reason also
 // goes once per scan into that scan's refusal log in LogDir, at most
@@ -292,13 +296,13 @@ func newDestination(method, host, port string, plainHTTP bool) (destination, err
 }
 
 // admit reads the scope and checks d against it. When it refuses d it has
-// answered w, and ok is false.
+// replied to w, and ok is false.
 func (p *Proxy) admit(ctx context.Context, w http.ResponseWriter, d destination) (Scope, bool) {
 	s, found, err := ReadScope(p.ScopePath)
 	if err != nil {
 		p.Logger.ErrorContext(ctx, "cannot read the scope, refusing", "method", d.method, "host", d.host,
 			"port", d.port, "error", err)
-		p.answer(w, "egress cannot read the scan's scope", http.StatusServiceUnavailable)
+		p.reply(ctx, w, d.plainHTTP, "egress cannot read the scan's scope", http.StatusServiceUnavailable)
 		return Scope{}, false
 	}
 	if !found {
@@ -349,9 +353,9 @@ func (p *Proxy) roundTripper(s Scope, r *http.Request) (http.RoundTripper, error
 	return p.forwarder(), nil
 }
 
-// failed answers a request whose connection upstream failed: with a 403 for
-// a refusal found while connecting, else with a 502. A start URL's host and
-// port (Scope.Targets) egress could not connect to goes into the scan's
+// failed replies to a request whose connection upstream failed: as a refusal
+// for one found while connecting, else with a 502 (reply). A start URL's host
+// and port (Scope.Targets) egress could not connect to goes into the scan's
 // refusal log as unreachable, unless the client went away first, which may
 // have cut the dial short.
 func (p *Proxy) failed(ctx context.Context, w http.ResponseWriter, s Scope, d destination, err error) {
@@ -364,12 +368,12 @@ func (p *Proxy) failed(ctx context.Context, w http.ResponseWriter, s Scope, d de
 	if errors.Is(err, errUnreachable) && ctx.Err() == nil && slices.Contains(s.Targets, d.String()) {
 		p.record(ctx, s.ScanID, d, ReasonUnreachable)
 	}
-	p.answer(w, "egress could not reach "+d.String(), http.StatusBadGateway)
+	p.reply(ctx, w, d.plainHTTP, "egress could not reach "+d.String(), http.StatusBadGateway)
 }
 
 // refuse logs the refusal of d, records it in the scan's refusal log when a
-// scan is running (s is not nil), and answers 403 with the reason. cause, when
-// not nil, is what the refusal found.
+// scan is running (s is not nil), and replies with a 403 and the reason
+// (reply). cause, when not nil, is what the refusal found.
 func (p *Proxy) refuse(ctx context.Context, w http.ResponseWriter, s *Scope, d destination, reason string, cause error) {
 	args := []any{"method", d.method, "host", d.host, "port", d.port, "decision", "refused", "reason", reason}
 	if s != nil {
@@ -380,12 +384,39 @@ func (p *Proxy) refuse(ctx context.Context, w http.ResponseWriter, s *Scope, d d
 		args = append(args, "error", cause)
 	}
 	p.Logger.InfoContext(ctx, "connection refused", args...)
-	p.answer(w, "egress refused "+d.String()+": "+reason, http.StatusForbidden)
+	p.reply(ctx, w, d.plainHTTP, "egress refused "+d.String()+": "+reason, http.StatusForbidden)
 }
 
+// badRequest replies to r, a CONNECT or a plain HTTP request in absolute form
+// that egress cannot read as a destination, with a 400 and err (reply).
 func (p *Proxy) badRequest(ctx context.Context, w http.ResponseWriter, r *http.Request, err error) {
 	p.Logger.InfoContext(ctx, "malformed proxy request", "method", r.Method, "error", err)
-	p.answer(w, err.Error(), http.StatusBadRequest)
+	p.reply(ctx, w, r.Method != http.MethodConnect, err.Error(), http.StatusBadRequest)
+}
+
+// reply ends a request egress refused or could not carry. A CONNECT gets text
+// and code (answer), which its client reads as a tunnel that did not open. A
+// plain HTTP request in absolute form gets no answer: egress closes the
+// client's connection, as a site that refuses connections leaves it. A
+// scanner reads whatever answers such a request as the site's own page, and
+// would report egress's error page as the site's, its missing security
+// headers among them, and count it as the site's answer.
+func (p *Proxy) reply(ctx context.Context, w http.ResponseWriter, plainHTTP bool, text string, code int) {
+	if !plainHTTP {
+		p.answer(w, text, code)
+		return
+	}
+	conn, _, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		// The server speaks HTTP/1.1 alone, where a handler that has written
+		// nothing can always take its connection over. Should that break,
+		// net/http's sentinel still ends the response without an answer,
+		// where one would be read as the site's.
+		p.Logger.ErrorContext(ctx, "cannot take over the client's connection to close it", "error", err)
+		panic(http.ErrAbortHandler)
+	}
+	// The close's error says only that the client went first.
+	conn.Close()
 }
 
 // noteScan starts a fresh set of logged refusals when the scope names a scan

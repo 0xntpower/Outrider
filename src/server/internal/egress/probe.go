@@ -47,8 +47,10 @@ type ProbeRequest struct {
 }
 
 // ProbeResult is one start URL's verdict. A URL that did not answer through
-// Tor after a retry is Blocked, with Reason "no answer through Tor", and in
-// direct mode with Reason "no answer".
+// Tor after a retry is Blocked, with Reason "no answer through Tor". In direct
+// mode it is Blocked with what egress found of its host, ReasonResolve,
+// ReasonPrivate or ReasonUnreachable, or "no answer" when its host took the
+// connection and gave no answer.
 //
 // A probe follows the site's redirects while the scope admits their targets,
 // and Status, Blocked and Reason judge the last answer. Location is the last
@@ -88,6 +90,11 @@ const (
 	maxProbeRedirects = 5
 	// probeParallel is how many URLs are probed at once.
 	probeParallel = 4
+	// directRetryPause is how long a direct probe waits before it tries a URL
+	// that got no answer again, so a DNS or dial blip shorter than that fails
+	// one attempt, not both. Through Tor the retry needs no pause, since it
+	// leaves on a circuit of its own.
+	directRetryPause = 3 * time.Second
 	// probeUserAgent is the user agent of Tor Browser 16 on Windows, based on
 	// Firefox ESR 153, so the site answers the probe as it answers a Tor
 	// visitor.
@@ -113,10 +120,11 @@ func ProbeResultName(scanID int64, round ProbeRound) string {
 // LogDir, then removes other scans' result files.
 //
 // It runs in both modes: the direct egress serves probes too, for the server's
-// check of a start URL that redirects to another site. The probe is the same
-// in both, and only its dial differs: in Tor mode it goes through Tor with the
-// scope's Isolation as the user name and "probe", or "probe-retry" for the one
-// retry, as the password, and in direct mode to the host's vetted addresses.
+// check of a start URL that redirects out of the scan's scope. The probe is
+// the same in both, and only its dial differs: in Tor mode it goes through Tor
+// with the scope's Isolation as the user name and "probe", or "probe-retry"
+// for the one retry, as the password, and in direct mode to the host's vetted
+// addresses.
 // A probe is a plain GET with a browser's User-Agent and Accept: text/html,
 // which follows up to five redirects the scope admits with the same
 // credentials and reads at most 256 KiB of a body, four URLs at a time. A URL
@@ -290,28 +298,58 @@ func probeDestination(raw string) (destination, error) {
 }
 
 // probe fetches rawURL, a URL the scope admits, once more when the first
-// attempt gets no answer, and judges the answer. It reports false, with no
-// result, once the round is over: the scope no longer names s's scan, or ctx
-// ended.
+// attempt gets no answer, after directRetryPause in direct mode, and judges
+// the answer. It reports false, with no result, once the round is over: the
+// scope no longer names s's scan, or ctx ended.
 func (p *Proxy) probe(ctx context.Context, s Scope, rawURL string) (ProbeResult, bool) {
-	for _, password := range probePasswords {
+	var last error
+	for i, password := range probePasswords {
+		if i > 0 && !p.torMode() && !pause(ctx, directRetryPause) {
+			return ProbeResult{}, false
+		}
 		result, err := p.fetchProbe(ctx, s, password, rawURL)
 		if errors.Is(err, errScopeMovedOn) || ctx.Err() != nil {
 			return ProbeResult{}, false
 		}
 		if err != nil {
 			p.Logger.WarnContext(ctx, "a probe got no answer", "scan_id", s.ScanID, "url", rawURL, "error", err)
+			last = err
 			continue
 		}
 		p.Logger.InfoContext(ctx, "probe answered", "scan_id", s.ScanID, "url", rawURL, "status", result.Status,
 			"blocked", result.Blocked, "reason", result.Reason, "location", result.Location)
 		return result, true
 	}
-	reason := "no answer"
-	if p.torMode() {
-		reason = "no answer through Tor"
+	return ProbeResult{URL: rawURL, Blocked: true, Reason: p.noAnswer(last)}, true
+}
+
+// pause waits d under ctx, and reports false when ctx ended first.
+func pause(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
 	}
-	return ProbeResult{URL: rawURL, Blocked: true, Reason: reason}, true
+}
+
+// noAnswer is the Reason of a probe that got no answer, err the last
+// attempt's: through Tor, which resolves and dials at the exit, only that it
+// got none, and in direct mode what egress found of the host, which the
+// dial's error says, as ProbeResult describes.
+func (p *Proxy) noAnswer(err error) string {
+	if p.torMode() {
+		return "no answer through Tor"
+	}
+	if re, ok := errors.AsType[*refusalError](err); ok {
+		return re.reason
+	}
+	if errors.Is(err, errUnreachable) {
+		return ReasonUnreachable
+	}
+	return "no answer"
 }
 
 // probeAnswer is one answer a probe got.

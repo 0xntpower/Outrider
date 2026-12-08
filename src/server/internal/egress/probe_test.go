@@ -8,8 +8,10 @@ import (
 	"io/fs"
 	"log/slog"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -18,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"outrider/internal/egress"
@@ -502,22 +505,139 @@ func TestRunProbesEndsWhenAProbePanics(t *testing.T) {
 	}
 }
 
+// timedResolver fails every lookup, as a DNS blip does, and records when each
+// came.
+type timedResolver struct {
+	mu sync.Mutex
+	at []time.Time
+}
+
+func (r *timedResolver) LookupNetIP(_ context.Context, _, host string) ([]netip.Addr, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.at = append(r.at, time.Now())
+	return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+}
+
+// R30: in direct mode the probe's retry waits 3 s after the attempt that got
+// no answer, so a blip shorter than that fails one attempt, not both. The
+// proxy here dials nothing and resolves in memory, so the probe runs inside
+// the bubble on its fake clock.
+func TestDirectProbeWaitsBeforeItsRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		scopePath := filepath.Join(dir, "scope", "scope.json")
+		logDir := filepath.Join(dir, "log")
+		for _, d := range []string{filepath.Dir(scopePath), logDir} {
+			if err := os.Mkdir(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		resolver := &timedResolver{}
+		proxy := &egress.Proxy{
+			ScopePath: scopePath, LogDir: logDir, Resolver: resolver,
+			Dial: func(context.Context, string, string) (net.Conn, error) {
+				return nil, errors.New("the test proxy dials nothing")
+			},
+			Logger: slog.New(slog.DiscardHandler),
+		}
+		if err := egress.WriteScope(scopePath, egress.Scope{ScanID: 7, Hosts: []string{"site.example"}, Ports: []int{443}}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, stop := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- proxy.RunProbes(ctx, 10*time.Millisecond) }()
+		files := egress.ProbeFile{Dir: filepath.Dir(scopePath), LogDir: logDir, Poll: 10 * time.Millisecond}
+		got, err := files.Probe(t.Context(), 7, egress.ProbeStart, []string{"https://site.example/"})
+		stop()
+		if err := <-done; err != nil {
+			t.Fatalf("RunProbes = %v", err)
+		}
+		if err != nil {
+			t.Fatalf("Probe: %v", err)
+		}
+		wantResults(t, got, egress.ProbeResult{URL: "https://site.example/", Blocked: true, Reason: egress.ReasonResolve})
+		resolver.mu.Lock()
+		defer resolver.mu.Unlock()
+		if len(resolver.at) != 2 || resolver.at[1].Sub(resolver.at[0]) != 3*time.Second {
+			t.Fatalf("lookups at %v, want two 3 s apart", resolver.at)
+		}
+	})
+}
+
 // Plan A R28: the direct egress probes too, through the dial that vets each
-// host's addresses.
+// host's addresses. A start URL that got no answer names what egress found
+// of its host, so the server can say why the site did not answer: a name
+// that does not resolve, an address that is not public, or a host no dial
+// reached.
 func TestRunProbesInDirectMode(t *testing.T) {
 	site := startProbeSite(t)
 	f := newFixture(t)
 	f.dialTo(site.srv.Listener.Addr().String())
 	f.answer("site.example", "93.184.216.34")
-	f.scope(egress.Scope{ScanID: 7, Hosts: []string{"site.example", "down.example"}, Ports: []int{80, 443}})
+	f.answer("lan.example", "10.0.0.5")
+	f.scope(egress.Scope{ScanID: 7, Hosts: []string{"site.example", "down.example", "lan.example"}, Ports: []int{80, 443}})
 	runProbes(t, f)
 
-	got := f.probe(7, "https://site.example/a", "https://down.example/")
+	got := f.probe(7, "https://site.example/a", "https://down.example/", "https://lan.example/")
 	wantResults(t, got,
 		egress.ProbeResult{URL: "https://site.example/a", Blocked: true, Status: http.StatusForbidden, Reason: "cloudflare challenge"},
-		egress.ProbeResult{URL: "https://down.example/", Blocked: true, Reason: "no answer"},
+		egress.ProbeResult{URL: "https://down.example/", Blocked: true, Reason: egress.ReasonResolve},
+		egress.ProbeResult{URL: "https://lan.example/", Blocked: true, Reason: egress.ReasonPrivate},
 	)
 	if _, dials, _ := f.recorded(); !reflect.DeepEqual(dials, []string{"93.184.216.34:443"}) {
 		t.Fatalf("dials = %v, want the vetted address of site.example alone", dials)
 	}
+
+	// A host at a public address that no dial reaches is unreachable.
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone := closed.Addr().String()
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	g := newFixture(t)
+	g.dialTo(gone)
+	g.answer("gone.example", "93.184.216.35")
+	g.scope(egress.Scope{ScanID: 8, Hosts: []string{"gone.example"}, Ports: []int{443}})
+	runProbes(t, g)
+	wantResults(t, g.probe(8, "https://gone.example/"),
+		egress.ProbeResult{URL: "https://gone.example/", Blocked: true, Reason: egress.ReasonUnreachable})
+}
+
+// 0.3.1: an http:// start URL that gives no answer, as egress meets it twice.
+// A scanner's plain HTTP request finds its connection closed without a byte,
+// and the host goes into the scan's refusal log. The start probe dials the
+// host itself, not through the proxy's handler, so it still names what egress
+// found, and a direct scan none of whose start URLs answered fails with that
+// reason rather than "no answer".
+func TestRunProbesNamesWhyAPlainHTTPStartURLGotNoAnswer(t *testing.T) {
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone := closed.Addr().String()
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f := newFixture(t)
+	f.dialTo(gone)
+	f.answer("gone.example", "93.184.216.35")
+	f.answer("lan.example", "10.0.0.5")
+	f.scope(egress.Scope{
+		ScanID: 7, Hosts: []string{"gone.example", "lan.example"}, Ports: []int{80},
+		Targets: []string{"gone.example:80", "lan.example:80"},
+	})
+	runProbes(t, f)
+
+	f.getUnanswered("http://gone.example/x")
+	f.getUnanswered("http://lan.example/x")
+	wantRefusals(t, f.refusals(7),
+		refused(7, "gone.example", 80, egress.ReasonUnreachable),
+		refused(7, "lan.example", 80, egress.ReasonPrivate))
+	wantResults(t, f.probe(7, "http://gone.example/", "http://lan.example/"),
+		egress.ProbeResult{URL: "http://gone.example/", Blocked: true, Reason: egress.ReasonUnreachable},
+		egress.ProbeResult{URL: "http://lan.example/", Blocked: true, Reason: egress.ReasonPrivate})
 }

@@ -410,10 +410,10 @@ func (Adapter) Findings(_ context.Context, _ job.Job, work string) ([]finding.Fi
 // readResults reads them: each response, the start URL's own among them, and
 // as blocked each 403, a Cloudflare challenge among them, 429 and 503, the
 // statuses a wall answers with, and each answer of a wall (walls), which a
-// wall served with a 200 makes of every word left. A 502 is egress's own
-// answer, an answer but no wall. It counts the response lines, which a run
-// the runner stopped leaves as a finished one does, since feroxbuster writes
-// and flushes each line as it goes.
+// wall served with a 200 makes of every word left. A 502, a gateway's word
+// that the server behind it failed, is an answer but no wall. It counts the
+// response lines, which a run the runner stopped leaves as a finished one
+// does, since feroxbuster writes and flushes each line as it goes.
 //
 // The counts leave out the answers feroxbuster's wildcard filter dropped,
 // the page its probes learned as the site's answer to a missing path, so a
@@ -595,8 +595,8 @@ func samePage(first, next *result) bool {
 
 // blocked reports whether status is one a wall answers with: a 403, as a
 // Cloudflare challenge is, a 429, or a 503, which Cloudflare's older
-// interstitial and rate limits answer with. A 502 is egress's own answer when
-// it cannot reach the site, and no wall.
+// interstitial and rate limits answer with. A 502 is a gateway's word that
+// the server behind it failed, and no wall.
 func blocked(status int) bool {
 	switch status {
 	case http.StatusForbidden, http.StatusTooManyRequests, http.StatusServiceUnavailable:
