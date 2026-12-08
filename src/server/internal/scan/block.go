@@ -46,14 +46,14 @@ var wallStatuses = []int{http.StatusForbidden, http.StatusTooManyRequests, http.
 // coverage (saveRedirects, Plan A R28). A direct scan none of whose start URLs
 // egress could reach is a failure with what egress found of their hosts (R28,
 // unreached, noAnswerReason), which is its blocked reason too, since its
-// scanners would only retry against egress until their deadlines. A direct scan judges
-// nothing else, and a probe that fails leaves it to run. A Tor scan whose
-// probe fails is a failure with reasonProbe. Every start URL blocked is a
-// failure with reasonBlockedAtStart, or reasonNoAnswerAtStart when none
-// answered at all, which is its blocked reason too, and some blocked is a
-// blocked reason recorded at once, so the scan's page shows it while the scan
-// runs. A worker that stopped is errStopping, and a scan that vanished
-// errVanished.
+// scanners would only retry against egress until their deadlines. A direct
+// scan judges nothing else, and a probe that fails leaves it to run. A Tor
+// scan whose probe fails is a failure with reasonProbe. Every start URL
+// blocked is a failure with reasonBlockedAtStart, or reasonNoAnswerAtStart
+// when none answered at all, which is its blocked reason too, and some
+// blocked is a blocked reason recorded at once, so the scan's page shows it
+// while the scan runs. A worker that stopped is errStopping, and a scan that
+// vanished errVanished.
 func (s *Service) startProbe(ctx context.Context, r *running) error {
 	results, err := s.probe(ctx, r, egress.ProbeStart)
 	tor := r.scan.Route == RouteTor
