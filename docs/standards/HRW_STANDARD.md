@@ -181,16 +181,18 @@ Rule numbers below are written as `HRW 3.2` in text and in commit messages.
   and a flat shadow. A table or list scanned under a section's heading sits on a sheet:
   a rule above it, rules between its rows, and no box. The chrome is the Voltz
   dashboard's shell: from `md` a 256px rail on the card surface beside the page,
-  holding the mark, the navigation and, at its foot, the theme control and the
-  version, and at every width a top bar over the page region, 56px below `md` and
-  64px from it so its rule meets the rail header's. The bar holds the page's
-  breadcrumb trail, which each page fills with itself last, and below `sm` only
-  that last crumb, and below `md` the button that opens the same rail in a drawer
-  (the `Sheet` part) with a focus trap, Escape and a scrim. The trail is a page's
+  holding the mark, the navigation and, at its foot, the connect page's link, the
+  theme control and the version, and at every width a top bar over the page
+  region, 56px below `md` and 64px from it so its rule meets the rail header's.
+  The bar holds the page's breadcrumb trail, which each page fills with itself
+  last, and below `sm` only that last crumb, and below `md` the button that opens
+  the same rail in a drawer (the `Sheet` part) with a focus trap, Escape and a
+  scrim. The trail is a page's
   way back, so no page draws a back link of its own. The page region is the
   one that scrolls and owns the gutter (16, 24 and 32px), and a page sits in a
-  container `max-w-7xl` wide, a form page `max-w-3xl`. Surfaces do not nest: no card
-  inside a card without a reason a reviewer can read.
+  container `max-w-7xl` wide, a form page `max-w-3xl` or a page that holds one short
+  block. Surfaces do not nest: no card inside a card without a reason a reviewer
+  can read.
 - **5.2 (M)** Borders separate, shadows do not. A card carries Tailwind's `shadow-xs`,
   the Voltz panel's flat 1px shadow, in both themes, and nothing deeper. Gradients,
   glass effects, blurred backdrops (other than a dialog scrim), decorative blobs and

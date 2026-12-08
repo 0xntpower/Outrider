@@ -44,12 +44,11 @@ type CurrentSite = { id: number; ownPage: boolean }
  * The application's chrome (HRW 5.1), the Voltz dashboard's shell: from md a
  * rail beside the page with the mark, Sites and the saved sites under it,
  * and the connect page's link, the theme control and the version at its
- * foot, and at every width a
- * top bar over the page, its rule level with the rail header's, holding the
- * page's trail, and below md the button that opens the same rail in a
- * drawer. The page region is the one that scrolls, and it owns the gutter.
- * The theme choice is held here, so the rail and the drawer show the same
- * one.
+ * foot, and at every width a top bar over the page, its rule level with the
+ * rail header's, holding the page's trail, and below md the button that
+ * opens the same rail in a drawer. The page region is the one that scrolls,
+ * and it owns the gutter. The theme choice is held here, so the rail and the
+ * drawer show the same one.
  */
 export function Shell(props: ParentProps) {
   const location = useLocation()

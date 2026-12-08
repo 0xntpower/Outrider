@@ -13,7 +13,8 @@ function open() {
 }
 
 /** The command for the address the page was opened at. */
-const command = () => `claude mcp add --transport http outrider ${window.location.origin}/mcp`
+const command = () =>
+  `claude mcp add --transport http --scope user outrider ${window.location.origin}/mcp`
 
 /** The Claude Code section, once the page has rendered it. */
 const claudeCode = () => screen.findByRole("region", { name: "Claude Code" })
@@ -24,9 +25,11 @@ test("the top bar and the title name the page, and it says what an agent may do"
     await screen.findByRole("heading", { level: 1, name: "Connect an agent" }),
   ).toBeInTheDocument()
   await expectTrail([], "Connect an agent")
-  const description = screen.getByText(/this dashboard's tools but no sessions/)
-  expect(description).toHaveTextContent(/asks you before it starts an Attack scan/)
-  expect(description).toHaveTextContent(/Outrider has no login/)
+  expect(
+    screen.getByText(
+      "Your agent can do what this dashboard does except use sessions, and Outrider tells it to ask you before it starts an Attack scan.",
+    ),
+  ).toBeInTheDocument()
 })
 
 test("Claude Code's section gives the command for the address the page was opened at", async () => {
@@ -34,9 +37,7 @@ test("Claude Code's section gives the command for the address the page was opene
   const section = await claudeCode()
   expect(within(section).getByText(command())).toBeInTheDocument()
   expect(
-    within(section).getByText(
-      "Run it once in a terminal, on a machine that reaches this dashboard the way your browser does.",
-    ),
+    within(section).getByText("Run it once in a terminal on a machine that can open this page."),
   ).toBeInTheDocument()
 })
 
@@ -50,6 +51,7 @@ test("Copy puts the command on the clipboard and says it is copied", async () =>
   await user.click(copy)
   expect(await navigator.clipboard.readText()).toBe(command())
   await waitFor(() => expect(copy).toHaveTextContent(/^Copied$/))
+  expect(copy).toHaveAccessibleName("Copied the Claude Code command")
   expect(within(section).getByRole("status")).toHaveTextContent("Copied")
   expect(screen.queryByRole("alert")).not.toBeInTheDocument()
 })
