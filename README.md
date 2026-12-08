@@ -180,14 +180,16 @@ A blocked warning and a changed certificate show on the scan's page, on the site
 Outrider serves an MCP server at `/mcp` on the dashboard's port. It sits behind the same Host and cross-site rules as the dashboard, so an MCP client reaches it where a browser reaches the dashboard. Add it to Claude Code through the SSH tunnel from [Keep it private](#keep-it-private):
 
 ```sh
-claude mcp add --transport http outrider http://127.0.0.1:8730/mcp
+claude mcp add --transport http --scope user outrider http://127.0.0.1:8730/mcp
 ```
 
 Or through a private proxy whose name is in `OUTRIDER_HOSTS`:
 
 ```sh
-claude mcp add --transport http outrider https://<host>:8730/mcp
+claude mcp add --transport http --scope user outrider https://<host>:8730/mcp
 ```
+
+The dashboard's **Connect an agent** page, at the foot of its navigation, gives this command for the address you opened the dashboard at, with a button that copies it.
 
 The tools do what the dashboard does: `status_view` gives the version and whether Tor is ready, `sites_view` and `site_change` read and change sites, `scans_view`, `scan_start` and `scan_act` read, start, cancel and delete scans, `findings_view` and `finding_act` read findings and dismiss or restore them, and `scan_export` gives a scan's HTML report.
 

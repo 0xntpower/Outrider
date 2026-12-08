@@ -2,6 +2,7 @@ import { createRouter } from "@solidjs/router"
 import { QueryClient, QueryClientProvider } from "@tanstack/solid-query"
 import { ApiError, ApiTimeoutError } from "~/api/client"
 import { Shell } from "~/components/ui/shell"
+import { ConnectPage } from "~/pages/connect"
 import { NotFound } from "~/pages/not-found"
 import { ScanPage } from "~/pages/scan"
 import { NewScanPage } from "~/pages/scan-new"
@@ -17,6 +18,7 @@ const Router = createRouter({
     { path: "/sites/:id/edit", component: EditSitePage },
     { path: "/sites/:id/scans/new", component: NewScanPage },
     { path: "/scans/:id", component: ScanPage },
+    { path: "/connect", component: ConnectPage },
     { path: "*404", component: NotFound },
   ],
 })
