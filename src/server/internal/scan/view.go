@@ -4,8 +4,10 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"time"
 
 	"golang.org/x/net/publicsuffix"
@@ -17,23 +19,27 @@ import (
 )
 
 // View is a scan as its page shows it: the scan with its runs, and the
-// destinations egress refused or could not reach during it, split by whether
-// they cut the scan's coverage.
+// destinations egress refused or could not reach during it, split by what
+// they say of the scan's coverage.
 //
-// Refusals are the ones about the site itself: every reason but out of scope
-// (a port, plain HTTP in a session scan, an address that is not public, a
-// start URL that could not be reached, a start URL that redirects to another
-// site), and an out-of-scope host on the registrable domain of one of the
-// scan's hosts, as a redirect from example.com to www.example.com gives. Each
-// means the scanners missed part of what the site serves, and
-// CoverageWarning says so.
+// Refusals cut it: a refusal of, or a failure to reach, a host and port a
+// start URL names, for any reason (a port, plain HTTP in a session scan, an
+// address that is not public, a name that does not resolve, unreachable), and
+// a start URL that redirects out of the scan's scope, whose Reason names that
+// start URL (redirectReason). Each means the scanners missed what a start URL
+// serves, and CoverageWarning says so.
 //
-// ThirdParty are the out-of-scope hosts of other sites, the fonts, analytics
-// and CDN files a page asks for. They are not the site's, so they never set
-// CoverageWarning on their own. A host a start URL redirects to is in
-// Refusals too, with that start URL.
+// OtherHosts are the rest on the registrable domain of one of the scan's
+// hosts: another host of the site, as api.example.com while scanning
+// example.com, or a scan's host on a port no start URL names. The site's
+// pages load from them, and a start URL on one scans it, so they are a hint
+// and never set CoverageWarning.
 //
-// Both are ordered by host, port and reason, and empty, never nil, when
+// ThirdParty are the rest, the hosts of other sites, the fonts, analytics and
+// CDN files a page asks for. They are not the site's, so they never set
+// CoverageWarning either.
+//
+// All three are ordered by host, port and reason, and empty, never nil, when
 // there are none.
 //
 // CertificateChanged is set when a certificate the scan saw on a host and port
@@ -47,6 +53,7 @@ import (
 type View struct {
 	Scan
 	Refusals           []Refused         `json:"refusals"`
+	OtherHosts         []Refused         `json:"other_hosts"`
 	ThirdParty         []Refused         `json:"third_party"`
 	CoverageWarning    bool              `json:"coverage_warning"`
 	CertificateChanged bool              `json:"certificate_changed"`
@@ -72,12 +79,13 @@ type MarkedFinding struct {
 // the scan no longer has, from scanners that completed in both scans, in the
 // same order. BaselineScanID names the baseline, and is left out of the JSON
 // when HasBaseline is false. BlockedWarning is the scan's, and
-// CoverageWarning its View's, set when egress refused or could not reach part
-// of the site, so a client that reads this view alone never takes a blocked
-// scan's empty findings for a clean site, or what a blocked or cut-short scan
-// did not find again for fixes. An http:// site that is down is one such cut:
-// egress answers each request with its own 502, which a scanner takes for an
-// answer, and logs the start URL's host and port as unreachable.
+// CoverageWarning its View's, set when egress refused or could not reach what
+// a start URL names, so a client that reads this view alone never takes a
+// blocked scan's empty findings for a clean site, or what a blocked or
+// cut-short scan did not find again for fixes. An http:// site that is down
+// is one such cut: egress answers each request with its own 502, which a
+// scanner takes for an answer, and logs the start URL's host and port as
+// unreachable.
 type FindingsView struct {
 	HasBaseline     bool             `json:"has_baseline"`
 	BaselineScanID  int64            `json:"baseline_scan_id,omitzero"`
@@ -91,7 +99,7 @@ type FindingsView struct {
 // View returns the scan with id as its page shows it. A scan that has ended
 // has the refusals the worker stored at its end. A queued or running one has
 // those the egress of its route has logged so far, and the start URLs'
-// redirects to other sites the worker stored at its start, so the owner sees
+// redirects out of its scope the worker stored at its start, so the owner sees
 // a refused host while the scan still runs. Its exits, and the certificates
 // its certificate check compares, are those the worker has stored so far. A
 // missing scan is ErrNotFound.
@@ -100,7 +108,7 @@ func (s *Service) View(ctx context.Context, id int64) (View, error) {
 	if err != nil {
 		return View{}, fmt.Errorf("view scan %d: %w", id, err)
 	}
-	cut, thirdParty, err := s.refusalsOf(ctx, sc)
+	cut, otherHosts, thirdParty, err := s.refusalsOf(ctx, sc)
 	if err != nil {
 		return View{}, fmt.Errorf("view scan %d: %w", id, err)
 	}
@@ -113,8 +121,8 @@ func (s *Service) View(ctx context.Context, id int64) (View, error) {
 		return View{}, fmt.Errorf("view scan %d: %w", id, err)
 	}
 	return View{
-		Scan: sc, Refusals: cut, ThirdParty: thirdParty, CoverageWarning: len(cut) > 0, CertificateChanged: changed,
-		Exits: exits,
+		Scan: sc, Refusals: cut, OtherHosts: otherHosts, ThirdParty: thirdParty, CoverageWarning: len(cut) > 0,
+		CertificateChanged: changed, Exits: exits,
 	}, nil
 }
 
@@ -122,37 +130,45 @@ func (s *Service) View(ctx context.Context, id int64) (View, error) {
 // those the worker stored at the end of a scan that has ended, and for a
 // queued or running one those the egress of its route has logged so far as
 // well.
-func (s *Service) refusalsOf(ctx context.Context, sc Scan) (cut, thirdParty []Refused, err error) {
+func (s *Service) refusalsOf(ctx context.Context, sc Scan) (cut, otherHosts, thirdParty []Refused, err error) {
 	refused, err := s.store.Refusals(ctx, sc.ID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if !sc.Status.terminal() {
 		live, err := s.liveRefusals(sc)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		refused = sortRefused(append(refused, live...))
 	}
-	cut, thirdParty = splitRefused(refused, sc.Hosts)
-	return cut, thirdParty, nil
+	cut, otherHosts, thirdParty = splitRefused(refused, sc)
+	return cut, otherHosts, thirdParty, nil
 }
 
-// splitRefused splits refused, a scan's, into the ones that cut its coverage
-// and the out-of-scope hosts of other sites (View), each in refused's order.
-// hosts are the scan's hosts.
-func splitRefused(refused []Refused, hosts []string) (cut, thirdParty []Refused) {
-	cut, thirdParty = make([]Refused, 0, len(refused)), make([]Refused, 0, len(refused))
+// splitRefused splits refused, sc's, as View does: the ones on a host and
+// port a start URL names (scopeOf's targets) or about a start URL's redirect
+// cut its coverage, the rest on the registrable domain of one of sc's hosts
+// are other hosts of the site, and the rest are other sites' hosts, each in
+// refused's order.
+func splitRefused(refused []Refused, sc Scan) (cut, otherHosts, thirdParty []Refused) {
+	targets := scopeOf(sc).Targets
+	cut, otherHosts, thirdParty = make([]Refused, 0, len(refused)), make([]Refused, 0, len(refused)),
+		make([]Refused, 0, len(refused))
 	for _, r := range refused {
+		target := net.JoinHostPort(finding.NormalizeHost(r.Host), strconv.Itoa(r.Port))
+		redirect := slices.ContainsFunc(sc.URLs, func(u string) bool { return r.Reason == redirectReason(u) })
 		domain := domainOf(r.Host)
-		ours := slices.ContainsFunc(hosts, func(h string) bool { return domainOf(h) == domain })
-		if r.Reason == egress.ReasonOutOfScope && !ours {
+		switch {
+		case redirect || slices.Contains(targets, target):
+			cut = append(cut, r)
+		case slices.ContainsFunc(sc.Hosts, func(h string) bool { return domainOf(h) == domain }):
+			otherHosts = append(otherHosts, r)
+		default:
 			thirdParty = append(thirdParty, r)
-			continue
 		}
-		cut = append(cut, r)
 	}
-	return cut, thirdParty
+	return cut, otherHosts, thirdParty
 }
 
 // domainOf is the registrable domain of host under the public suffix list,
@@ -224,7 +240,7 @@ func (s *Service) FindingsView(ctx context.Context, id int64) (FindingsView, err
 	if err != nil {
 		return FindingsView{}, fmt.Errorf("findings of scan %d: %w", id, err)
 	}
-	cut, _, err := s.refusalsOf(ctx, sc)
+	cut, _, _, err := s.refusalsOf(ctx, sc)
 	if err != nil {
 		return FindingsView{}, fmt.Errorf("findings of scan %d: %w", id, err)
 	}
@@ -243,9 +259,8 @@ func (s *Service) FindingsView(ctx context.Context, id int64) (FindingsView, err
 // Report returns the scan with id as its export shows it, made now by
 // Outrider at version: its View less its exits, its site's name as it is now,
 // and the findings of its FindingsView less the dismissed ones, which it
-// counts. A
-// scan in any state has a report, since the report says when the scan has
-// not ended. A missing scan is ErrNotFound.
+// counts. A scan in any state has a report, since the report says when the
+// scan has not ended. A missing scan is ErrNotFound.
 func (s *Service) Report(ctx context.Context, id int64, version string) (report.Report, error) {
 	v, err := s.View(ctx, id)
 	if err != nil {
@@ -275,6 +290,7 @@ func (s *Service) Report(ctx context.Context, id int64, version string) (report.
 		Findings:           undismissed(found.Findings),
 		DismissedCount:     found.DismissedCount,
 		Refusals:           reportRefusals(v.Refusals),
+		OtherHosts:         reportRefusals(v.OtherHosts),
 		ThirdParty:         reportRefusals(v.ThirdParty),
 		OutriderVersion:    version,
 		GeneratedAt:        time.Now().UTC(),

@@ -113,10 +113,11 @@ func ProbeResultName(scanID int64, round ProbeRound) string {
 // LogDir, then removes other scans' result files.
 //
 // It runs in both modes: the direct egress serves probes too, for the server's
-// check of a start URL that redirects to another site. The probe is the same
-// in both, and only its dial differs: in Tor mode it goes through Tor with the
-// scope's Isolation as the user name and "probe", or "probe-retry" for the one
-// retry, as the password, and in direct mode to the host's vetted addresses.
+// check of a start URL that redirects out of the scan's scope. The probe is
+// the same in both, and only its dial differs: in Tor mode it goes through Tor
+// with the scope's Isolation as the user name and "probe", or "probe-retry"
+// for the one retry, as the password, and in direct mode to the host's vetted
+// addresses.
 // A probe is a plain GET with a browser's User-Agent and Accept: text/html,
 // which follows up to five redirects the scope admits with the same
 // credentials and reads at most 256 KiB of a body, four URLs at a time. A URL
