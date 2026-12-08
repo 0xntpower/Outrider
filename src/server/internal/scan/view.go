@@ -75,9 +75,8 @@ type MarkedFinding struct {
 // CoverageWarning its View's, set when egress refused or could not reach part
 // of the site, so a client that reads this view alone never takes a blocked
 // scan's empty findings for a clean site, or what a blocked or cut-short scan
-// did not find again for fixes. An http:// site that is down is one such cut:
-// egress answers each request with its own 502, which a scanner takes for an
-// answer, and logs the start URL's host and port as unreachable.
+// did not find again for fixes. A site that is down is one such cut: egress
+// logs the start URL's host and port as unreachable.
 type FindingsView struct {
 	HasBaseline     bool             `json:"has_baseline"`
 	BaselineScanID  int64            `json:"baseline_scan_id,omitzero"`
