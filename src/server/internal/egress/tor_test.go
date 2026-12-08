@@ -93,8 +93,9 @@ func TestTorModeNeverResolves(t *testing.T) {
 	)
 }
 
-// T2: when Tor fails, the scanner gets a 502, a start URL's host and port is
-// logged unreachable, and nothing tries another way.
+// T2: when Tor fails, a CONNECT gets a 502 and a plain HTTP request no
+// answer, a start URL's host and port is logged unreachable, and nothing
+// tries another way.
 func TestTorModeRefusingSOCKSGives502(t *testing.T) {
 	f, fake := newTorFixture(t)
 	fake.refuse()
@@ -104,8 +105,7 @@ func TestTorModeRefusingSOCKSGives502(t *testing.T) {
 
 	code, _, _ := f.connect("site.example:443")
 	wantStatus(t, code, http.StatusBadGateway)
-	code, _, _ = f.get("http://site.example/x", nil)
-	wantStatus(t, code, http.StatusBadGateway)
+	f.getUnanswered("http://site.example/x")
 	wantRefusals(t, f.refusals(7),
 		refused(7, "site.example", 443, egress.ReasonUnreachable),
 		refused(7, "site.example", 80, egress.ReasonUnreachable),
@@ -162,8 +162,7 @@ func TestTorModeClosesPooledConnectionsWhenTheScopeMovesOn(t *testing.T) {
 	if err := egress.ClearScope(f.scopePath); err != nil {
 		t.Fatal(err)
 	}
-	code, _, _ = f.get("http://site.example/x", nil)
-	wantStatus(t, code, http.StatusForbidden)
+	f.getUnanswered("http://site.example/x")
 	fake.waitClosed(t, 0)
 	wantSOCKS(t, fake, 1, throughTor(torScope, socksName, "site.example", 80))
 }
@@ -178,8 +177,7 @@ func TestTorModeJudgesOnlyIPLiterals(t *testing.T) {
 
 	code, _, _ := f.connect("10.0.0.5:443")
 	wantStatus(t, code, http.StatusForbidden)
-	code, _, _ = f.get("http://10.0.0.5/x", nil)
-	wantStatus(t, code, http.StatusForbidden)
+	f.getUnanswered("http://10.0.0.5/x")
 	wantRefusals(t, f.refusals(7),
 		refused(7, "10.0.0.5", 443, egress.ReasonPrivate),
 		refused(7, "10.0.0.5", 80, egress.ReasonPrivate),
@@ -207,8 +205,7 @@ func TestTorModeRefusesAScopeWithoutIsolation(t *testing.T) {
 
 	code, _, _ := f.connect("site.example:443")
 	wantStatus(t, code, http.StatusForbidden)
-	code, _, _ = f.get("http://site.example/x", nil)
-	wantStatus(t, code, http.StatusForbidden)
+	f.getUnanswered("http://site.example/x")
 	code, _, _ = f.connect("elsewhere.example:443")
 	wantStatus(t, code, http.StatusForbidden)
 	wantRefusals(t, f.refusals(7),
@@ -219,23 +216,14 @@ func TestTorModeRefusesAScopeWithoutIsolation(t *testing.T) {
 	wantSOCKS(t, fake, 0)
 }
 
-// Direct mode's answers name egress and the destination, which a scanner
-// might copy into a request to the site. Tor mode's carry the status alone.
+// Direct mode's answers to a CONNECT name egress and the destination, which
+// a scanner might copy into a request to the site. Tor mode's carry the
+// status alone. A plain HTTP request gets no answer in either mode
+// (TestPlainHTTPEgressCannotCarryGetsNoAnswer).
 func TestTorModeAnswersWithoutABody(t *testing.T) {
 	f, fake := newTorFixture(t)
 	f.scope(torScope)
-
-	code, _, body := f.get("http://elsewhere.example/x", nil)
-	wantStatus(t, code, http.StatusForbidden)
-	if body != "" {
-		t.Fatalf("refusal body = %q, want none", body)
-	}
 	fake.refuse()
-	code, _, body = f.get("http://site.example/x", nil)
-	wantStatus(t, code, http.StatusBadGateway)
-	if body != "" {
-		t.Fatalf("failure body = %q, want none", body)
-	}
 
 	cases := []struct {
 		method, target string
@@ -257,10 +245,10 @@ func TestTorModeAnswersWithoutABody(t *testing.T) {
 	if err := os.WriteFile(f.scopePath, []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, _, body = f.get("http://site.example/x", nil)
-	wantStatus(t, code, http.StatusServiceUnavailable)
-	if body != "" {
-		t.Fatalf("unreadable scope body = %q, want none", body)
+	rec := httptest.NewRecorder()
+	f.proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodConnect, "site.example:443", nil))
+	if rec.Code != http.StatusServiceUnavailable || rec.Body.Len() != 0 {
+		t.Fatalf("CONNECT under an unreadable scope = %d with body %q, want 503 and no body", rec.Code, rec.Body)
 	}
 }
 

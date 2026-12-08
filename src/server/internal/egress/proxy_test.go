@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -440,11 +441,7 @@ func TestNoScopeRefusesEverything(t *testing.T) {
 
 	code, _, _ := f.connect("site.example:443")
 	wantStatus(t, code, http.StatusForbidden)
-	code, _, body := f.get("http://site.example/x", nil)
-	wantStatus(t, code, http.StatusForbidden)
-	if !strings.Contains(body, egress.ReasonNoScan) {
-		t.Fatalf("body = %q, want the reason %q", body, egress.ReasonNoScan)
-	}
+	f.getUnanswered("http://site.example/x")
 	entries, err := os.ReadDir(f.logDir)
 	if err != nil {
 		t.Fatal(err)
@@ -469,8 +466,7 @@ func TestDirectModeRefusesATorScope(t *testing.T) {
 
 	code, _, _ := f.connect("site.example:443")
 	wantStatus(t, code, http.StatusForbidden)
-	code, _, _ = f.get("http://site.example/x", nil)
-	wantStatus(t, code, http.StatusForbidden)
+	f.getUnanswered("http://site.example/x")
 	wantRefusals(t, f.refusals(7),
 		refused(7, "site.example", 443, egress.ReasonTorScope),
 		refused(7, "site.example", 80, egress.ReasonTorScope),
@@ -528,11 +524,7 @@ func TestPlainHTTPRefusedInSessionScope(t *testing.T) {
 	f.scope(s)
 	f.answer("site.example", "93.184.216.34")
 
-	code, _, body := f.get("http://site.example/x", nil)
-	wantStatus(t, code, http.StatusForbidden)
-	if !strings.Contains(body, egress.ReasonPlainHTTP) {
-		t.Fatalf("body = %q, want the reason %q", body, egress.ReasonPlainHTTP)
-	}
+	f.getUnanswered("http://site.example/x")
 	wantRefusals(t, f.refusals(7), refused(7, "site.example", 80, egress.ReasonPlainHTTP))
 	if lookups, dials, seen := f.recorded(); len(lookups)+len(dials)+len(seen) != 0 {
 		t.Fatalf("a refused request was resolved %v, dialed %v or forwarded %v", lookups, dials, seen)
@@ -544,8 +536,7 @@ func TestPlainHTTPPrivateAnswerRefused(t *testing.T) {
 	f.scope(siteScope)
 	f.answer("site.example", "93.184.216.34", "127.0.0.1")
 
-	code, _, _ := f.get("http://site.example/x", nil)
-	wantStatus(t, code, http.StatusForbidden)
+	f.getUnanswered("http://site.example/x")
 	wantRefusals(t, f.refusals(7), refused(7, "site.example", 80, egress.ReasonPrivate))
 	if _, dials, _ := f.recorded(); len(dials) != 0 {
 		t.Fatalf("dialed %v although one answer is loopback", dials)
@@ -577,8 +568,7 @@ func TestPlainHTTPChecksTheScopeOnEveryRequest(t *testing.T) {
 	code, _, _ := f.get("http://site.example/x", nil)
 	wantStatus(t, code, http.StatusOK)
 	f.scope(egress.Scope{ScanID: 8, Hosts: []string{"other.example"}, Ports: []int{80}})
-	code, _, _ = f.get("http://site.example/x", nil)
-	wantStatus(t, code, http.StatusForbidden)
+	f.getUnanswered("http://site.example/x")
 	wantRefusals(t, f.refusals(8), refused(8, "site.example", 80, egress.ReasonOutOfScope))
 	if _, _, seen := f.recorded(); len(seen) != 1 {
 		t.Fatalf("upstream saw %d requests, want only the one in scope", len(seen))
@@ -588,8 +578,8 @@ func TestPlainHTTPChecksTheScopeOnEveryRequest(t *testing.T) {
 // A start URL's host and port that egress cannot connect to cuts the scan's
 // coverage as a refusal does, so it goes into the scan's log too, once, as
 // unreachable. Another port the scope admits, 80 beside an https start URL,
-// serves nothing the owner named, and nothing there is no gap. The scanner
-// gets a 502 either way.
+// serves nothing the owner named, and nothing there is no gap. Either way a
+// CONNECT gets a 502 and a plain HTTP request no answer.
 func TestUnreachableTargetIsLogged(t *testing.T) {
 	f := newFixture(t, func(p *egress.Proxy) {
 		p.Dial = func(context.Context, string, string) (net.Conn, error) {
@@ -602,12 +592,149 @@ func TestUnreachableTargetIsLogged(t *testing.T) {
 	f.answer("site.example", "93.184.216.34")
 
 	for range 2 {
-		code, _, _ := f.get("http://site.example/x", nil)
-		wantStatus(t, code, http.StatusBadGateway)
-		code, _, _ = f.connect("site.example:443")
+		f.getUnanswered("http://site.example/x")
+		code, _, _ := f.connect("site.example:443")
 		wantStatus(t, code, http.StatusBadGateway)
 	}
 	wantRefusals(t, f.refusals(7), refused(7, "site.example", 443, egress.ReasonUnreachable))
+}
+
+// unanswered sends request to the proxy as it is written and fails the test
+// unless egress closes the connection without a byte of an answer, as a site
+// that refuses the connection leaves a client.
+func (f *fixture) unanswered(request string) {
+	f.t.Helper()
+	conn, err := (&net.Dialer{}).DialContext(f.t.Context(), "tcp", f.proxyAddr)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		f.t.Fatal(err)
+	}
+	if _, err := io.WriteString(conn, request); err != nil {
+		f.t.Fatal(err)
+	}
+	got, err := io.ReadAll(conn)
+	if len(got) != 0 || (err != nil && !errors.Is(err, syscall.ECONNRESET)) {
+		f.t.Fatalf("egress answered %q, %v to %q, want the connection closed without an answer", got, err, request)
+	}
+}
+
+// getUnanswered is unanswered for GET target in absolute form.
+func (f *fixture) getUnanswered(target string) {
+	f.t.Helper()
+	u, err := url.Parse(target)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.unanswered("GET " + target + " HTTP/1.1\r\nHost: " + u.Host + "\r\n\r\n")
+}
+
+// switchingUpstream answers every request with 101 Switching Protocols, which
+// egress never asked for, and returns its address.
+func switchingUpstream(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, brw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		defer conn.Close()
+		brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n")
+		brw.Flush()
+	}))
+	t.Cleanup(srv.Close)
+	return srv.Listener.Addr().String()
+}
+
+// 0.3.1 R1: a scanner reads whatever answers a plain HTTP request as the
+// site's own page, and reported egress's 502 for a dead site as the site's
+// missing security headers. So egress writes no answer of its own to a request
+// in absolute form, in either mode: whatever it refuses or cannot carry, the
+// client finds the connection closed without a byte, as a site that refuses
+// connections leaves it, and counts no answer. A start URL's host and port
+// egress cannot reach still goes into the scan's refusal log as unreachable.
+func TestPlainHTTPEgressCannotCarryGetsNoAnswer(t *testing.T) {
+	refusing := func(p *egress.Proxy) {
+		p.Dial = func(context.Context, string, string) (net.Conn, error) { return nil, syscall.ECONNREFUSED }
+	}
+	session := siteScope
+	session.HTTPSOnly = true
+	unreachable := siteScope
+	unreachable.Targets = []string{"site.example:80"}
+	cases := []struct {
+		name    string
+		opts    []func(*egress.Proxy)
+		scope   *egress.Scope
+		answers []string
+		request string
+		want    []egress.Refusal
+	}{
+		{name: "the site refuses the connection", opts: []func(*egress.Proxy){refusing}, scope: &unreachable,
+			answers: []string{"93.184.216.34"}, request: "http://site.example/x",
+			want: []egress.Refusal{refused(7, "site.example", 80, egress.ReasonUnreachable)}},
+		{name: "out of scope", scope: &siteScope, request: "http://elsewhere.example/x",
+			want: []egress.Refusal{refused(7, "elsewhere.example", 80, egress.ReasonOutOfScope)}},
+		{name: "a port the scope lacks", scope: &siteScope, request: "http://site.example:8080/x",
+			want: []egress.Refusal{refused(7, "site.example", 8080, egress.ReasonPort)}},
+		{name: "plain http in a session scan", scope: &session, request: "http://site.example/x",
+			want: []egress.Refusal{refused(7, "site.example", 80, egress.ReasonPlainHTTP)}},
+		{name: "a private address", scope: &siteScope, answers: []string{"10.0.0.5"}, request: "http://site.example/x",
+			want: []egress.Refusal{refused(7, "site.example", 80, egress.ReasonPrivate)}},
+		{name: "no name", scope: &siteScope, request: "http://site.example/x",
+			want: []egress.Refusal{refused(7, "site.example", 80, egress.ReasonResolve)}},
+		{name: "no scan running", request: "http://site.example/x"},
+		{name: "a tor scope", scope: &torScope, request: "http://site.example/x",
+			want: []egress.Refusal{refused(7, "site.example", 80, egress.ReasonTorScope)}},
+		{name: "port 0", scope: &siteScope, request: "http://site.example:0/x"},
+		{name: "an https URL", scope: &siteScope, request: "https://site.example/x"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFixture(t, c.opts...)
+			if c.scope != nil {
+				f.scope(*c.scope)
+			}
+			f.answer("site.example", c.answers...)
+			f.getUnanswered(c.request)
+			wantRefusals(t, f.refusals(7), c.want...)
+			if _, _, seen := f.recorded(); len(seen) != 0 {
+				t.Fatalf("upstream saw %+v", seen)
+			}
+		})
+	}
+	t.Run("an unreadable scope", func(t *testing.T) {
+		f := newFixture(t)
+		if err := os.WriteFile(f.scopePath, []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.getUnanswered("http://site.example/x")
+	})
+	t.Run("an upgrade egress never asked for", func(t *testing.T) {
+		f := newFixture(t)
+		f.scope(siteScope)
+		f.answer("site.example", "93.184.216.34")
+		f.dialTo(switchingUpstream(t))
+		f.getUnanswered("http://site.example/x")
+	})
+	t.Run("tor: Tor refuses the connection", func(t *testing.T) {
+		f, fake := newTorFixture(t)
+		fake.refuse()
+		s := torScope
+		s.Targets = []string{"site.example:80"}
+		f.scope(s)
+		f.getUnanswered("http://site.example/x")
+		wantRefusals(t, f.refusals(7), refused(7, "site.example", 80, egress.ReasonUnreachable))
+	})
+	t.Run("tor: out of scope", func(t *testing.T) {
+		f, fake := newTorFixture(t)
+		f.scope(torScope)
+		f.getUnanswered("http://elsewhere.example/x")
+		wantRefusals(t, f.refusals(7), refused(7, "elsewhere.example", 80, egress.ReasonOutOfScope))
+		wantSOCKS(t, fake, 0)
+	})
 }
 
 func TestTestAllowAdmitsOnlyItsCIDR(t *testing.T) {
@@ -819,24 +946,26 @@ func TestForwardAdmitsAHostOnlyInASCII(t *testing.T) {
 }
 
 // forwardIDN adds xn--site-rwc.example to s and wants a plain HTTP request
-// for each of the reviewer's three forms of that name refused with 400 and
-// nothing resolved, dialed, sent or logged as a refusal. Then it wants a
-// request for the xn-- form, in upper case, admitted and sent once. It returns
-// the scope.
+// for each of the reviewer's three forms of that name refused as malformed,
+// the two in absolute form with no answer and the one in origin form with a
+// 400, and nothing resolved, dialed, sent or logged as a refusal. Then it
+// wants a request for the xn-- form, in upper case, admitted and sent once.
+// It returns the scope.
 func forwardIDN(t *testing.T, f *fixture, s egress.Scope) egress.Scope {
 	t.Helper()
 	s.Hosts = []string{"site.example", "xn--site-rwc.example"}
 	f.scope(s)
-	for _, target := range []string{"http://s\u0130te.example/x", "http://s%C4%B0te.example/x", "//s\u0130te.example/x"} {
-		code, _ := f.raw("GET " + target + " HTTP/1.1\r\nHost: site.example\r\n\r\n")
-		wantStatus(t, code, http.StatusBadRequest)
+	for _, target := range []string{"http://s\u0130te.example/x", "http://s%C4%B0te.example/x"} {
+		f.unanswered("GET " + target + " HTTP/1.1\r\nHost: site.example\r\n\r\n")
 	}
+	code, _ := f.raw("GET //s\u0130te.example/x HTTP/1.1\r\nHost: site.example\r\n\r\n")
+	wantStatus(t, code, http.StatusBadRequest)
 	wantRefusals(t, f.refusals(7))
 	if lookups, dials, seen := f.recorded(); len(lookups)+len(dials)+len(seen) != 0 {
 		t.Fatalf("resolved %v, dialed %v and sent %+v for a host that is not ASCII", lookups, dials, seen)
 	}
 
-	code, _ := f.raw("GET http://XN--SITE-RWC.example/x HTTP/1.1\r\nHost: site.example\r\n\r\n")
+	code, _ = f.raw("GET http://XN--SITE-RWC.example/x HTTP/1.1\r\nHost: site.example\r\n\r\n")
 	wantStatus(t, code, http.StatusOK)
 	if _, _, seen := f.recorded(); len(seen) != 1 {
 		t.Fatalf("upstream saw %+v, want one request", seen)

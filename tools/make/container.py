@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import signal
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -95,6 +96,14 @@ _PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_pro
 _FORWARDED_VARS = ("CI", CI_RUN_VAR, CGROUP_PARENT_VAR, *_PROXY_VARS)
 
 _PROBE_TIMEOUT_S = 60.0
+# How long docker stop lets the build container end before it kills it. On a
+# stop make.py takes every test stack down (stop_on_signals), which took 7 to
+# 8 s for the four contract stacks of `scanners test all` stopped mid-job,
+# where docker stop's own grace, 4 to 5 s on Docker Desktop 29.7.2 and 10 s
+# by Docker's documentation, killed make.py halfway and left their networks
+# and volumes. 120 s is what teststack gives one stack's `down` before it
+# calls it failed. A run that ends sooner frees docker stop sooner.
+_STOP_TIMEOUT_S = 120
 # A cold build fetches every toolchain and compiles the Go tools. An hour is far
 # past that, and a build still running then is hung, not slow.
 _BUILD_TIMEOUT_S = 3600.0
@@ -117,6 +126,20 @@ def should_use_container() -> bool:
     """Report whether to re-execute in the build container: everywhere except
     inside it. There is no native path to fall back to."""
     return os.environ.get(IN_CONTAINER_VAR) != "1"
+
+
+def stop_on_signals() -> None:
+    """Make SIGTERM and SIGHUP stop make.py as Ctrl-C's SIGINT does, as a
+    KeyboardInterrupt in the main thread, which unwinds through every test
+    stack's teardown before make.py exits. Their default ends the process at
+    once and leaves the stacks running. `docker stop` sends the build
+    container SIGTERM, which tini hands to make.py, and docker run without a
+    terminal hands on the SIGHUP it gets when the terminal it runs from
+    closes. Call it inside the container, from the main thread, as
+    signal.signal requires: Windows, where make.py also runs, has no SIGHUP.
+    """
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, signal.default_int_handler)
 
 
 def host_user() -> HostUser | None:
@@ -258,6 +281,7 @@ def docker_run_args(
         # tini as PID 1 hands SIGTERM on to make.py, which as PID 1 itself would
         # ignore it, and reaps what the gate's tools leave behind.
         "--init",
+        f"--stop-timeout={_STOP_TIMEOUT_S}",
         *user_args(user),
         *([f"--cgroup-parent={cgroup_parent}"] if cgroup_parent else []),
         *([f"--label={CI_RUN_LABEL}={ci_run}"] if ci_run else []),

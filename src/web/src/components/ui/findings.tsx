@@ -696,7 +696,7 @@ function Dismissal(props: {
  *  no trace in it, so a list would read as complete when it may not be.
  *  A blocked scan's scanner may have met the block where the finding was, and
  *  a scan whose coverage was cut, blocked or not, may not have reached it, as
- *  when an http:// site went down and egress answered every request itself.
+ *  when a site went down and egress could carry none of its requests.
  *  So for either the section claims no fixes: its heading says the findings
  *  were not found this time, and when it lists any the caveat stands in the
  *  foreground under it. Its empty list claims no more than the server
