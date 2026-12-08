@@ -72,7 +72,7 @@ export interface Scan {
 }
 
 /** A destination egress refused or could not reach during a scan, once per
- *  host, port and reason, or a host on another site that a start URL
+ *  host, port and reason, or a host out of the scan's scope that a start URL
  *  redirects to. A start URL's host and port egress could not connect to has
  *  the reason unreachable, and a redirect's reason names the start URL. */
 export interface Refusal {
@@ -90,16 +90,19 @@ export interface Exit {
 }
 
 /** A scan as its page shows it. refusals are the destinations that cut the
- *  scan's coverage, each part of what the site serves that the scanners
- *  could not reach, and coverage_warning is set when there is any.
- *  third_party are the hosts of other sites egress refused, the fonts,
- *  analytics and CDN files a page asks for, which never set the warning.
- *  Both are sorted by host, port and reason. certificate_changed is set when
- *  the site's certificate differs from the one its earlier scans saw, on
+ *  scan's coverage, a start URL's host and port refused or not reached, or a
+ *  start URL's redirect out of the scan's scope, and coverage_warning is set
+ *  when there is any. other_hosts are the site's other hosts and ports egress
+ *  refused, such as an API or CDN host its pages load from, which no start
+ *  URL names. third_party are the hosts of other sites egress refused, the
+ *  fonts, analytics and CDN files a page asks for. Neither sets the warning.
+ *  All three are sorted by host, port and reason. certificate_changed is set
+ *  when the site's certificate differs from the one its earlier scans saw, on
  *  either route. exits are the Tor exits a Tor scan used, in the order first
  *  seen, and empty for a direct scan. */
 export interface ScanView extends Scan {
   refusals: Refusal[]
+  other_hosts: Refusal[]
   third_party: Refusal[]
   coverage_warning: boolean
   certificate_changed: boolean
@@ -304,6 +307,8 @@ export function isScanView(value: unknown): value is ScanView {
     isRecord(value) &&
     Array.isArray(value.refusals) &&
     value.refusals.every(isRefusal) &&
+    Array.isArray(value.other_hosts) &&
+    value.other_hosts.every(isRefusal) &&
     Array.isArray(value.third_party) &&
     value.third_party.every(isRefusal) &&
     typeof value.coverage_warning === "boolean" &&

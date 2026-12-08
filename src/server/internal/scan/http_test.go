@@ -259,7 +259,8 @@ func TestScanRoutes(t *testing.T) {
 	// GET one, and its findings.
 	view := decode[scan.View](t, a.do(http.MethodGet, scanPath(first.ID), ""), http.StatusOK)
 	if view.ID != first.ID || view.Status != scan.Queued || view.Refusals == nil || len(view.Refusals) != 0 ||
-		view.ThirdParty == nil || len(view.ThirdParty) != 0 || view.CoverageWarning {
+		view.OtherHosts == nil || len(view.OtherHosts) != 0 || view.ThirdParty == nil || len(view.ThirdParty) != 0 ||
+		view.CoverageWarning {
 		t.Fatalf("GET %s = %+v", scanPath(first.ID), view)
 	}
 	if got := decode[scan.FindingsView](t, a.do(http.MethodGet, scanPath(first.ID)+"/findings", ""), http.StatusOK); got.HasBaseline ||
@@ -333,6 +334,7 @@ func TestExportRoute(t *testing.T) {
 	}
 	refused := []scan.Refused{
 		{Host: "cdn.example.net", Port: 443, Reason: egress.ReasonOutOfScope},
+		{Host: "shop.example", Port: 443, Reason: egress.ReasonUnreachable},
 		{Host: "www.shop.example", Port: 443, Reason: egress.ReasonOutOfScope},
 	}
 	if err := f.store.SaveRefusals(t.Context(), sc.ID, refused); err != nil {
@@ -378,7 +380,9 @@ func TestExportRoute(t *testing.T) {
 		`<th scope="row">zap</th><td>2.16.1</td><td class="result">Completed</td>`,
 		"2 of 3 scanners did not complete",
 		"<h2>Coverage cut short</h2>",
-		`<td class="url">www.shop.example</td><td>443</td><td>host out of scope</td>`,
+		`<td class="url">shop.example</td><td>443</td><td>unreachable</td>`,
+		"<h2>Other hosts of the site</h2>",
+		`<td class="url">www.shop.example</td><td>443</td>`,
 		"<h2>Not fetched from other sites</h2>",
 		`<td class="url">cdn.example.net</td><td>443</td>`,
 		"<p>1 finding.</p>", "10038", "1 dismissed finding is not listed.",
@@ -392,8 +396,10 @@ func TestExportRoute(t *testing.T) {
 			t.Errorf("the export holds %q, of the dismissed finding", absent)
 		}
 	}
-	if strings.Contains(body, `<td class="url">cdn.example.net</td><td>443</td><td>`) {
-		t.Error("the export lists another site's host as cutting the scan's coverage")
+	for _, host := range []string{"cdn.example.net", "www.shop.example"} {
+		if strings.Contains(body, `<td class="url">`+host+`</td><td>443</td><td>`) {
+			t.Errorf("the export lists %s, which no start URL names, as cutting the scan's coverage", host)
+		}
 	}
 	if strings.Contains(body, "Not yet") {
 		t.Error("the export of a scan that ran lacks its start or end time")

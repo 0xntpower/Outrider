@@ -96,10 +96,10 @@ var excludedTags = map[job.Level]string{
 // or port no start URL names, whatever the target: to the target on a fixed
 // port of their own, or to a third party with the target's name in it.
 // Egress refuses such a request unless a start URL names that host and port.
-// A fixed-port one is on the target's own host, so each of those would cut
-// nearly every scan's coverage short and the warning would mean nothing. A
-// third party's host is another site's, which a scan lists apart without
-// the warning. Neither level runs any of them, and the few of them that also
+// A fixed-port one is on the target's own host, so each of those would list
+// the target among the site's other hosts in nearly every scan, a hint that
+// would mean nothing. A third party's host is another site's, which a scan
+// lists apart. Neither level runs any of them, and the few of them that also
 // check a path on the target's own port lose that check. smoke fails on a
 // refusal of either kind in its scan of the test target, which is how a
 // templates release that adds one shows it. The Attack-only ones were found

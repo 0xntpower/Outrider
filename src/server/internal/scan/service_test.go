@@ -1791,9 +1791,9 @@ func TestStatusReadErrorLoggedOncePerChange(t *testing.T) {
 	})
 }
 
-// Egress lets the scanners reach the scan's hosts alone, so a finding on any
-// other host came from egress's own refusal or error page, which a scanner
-// read as the site's. It is dropped before it is stored, with a warning that
+// Egress lets the scanners reach the scan's hosts alone and writes no page of
+// its own, so a finding on any other host is one a scanner made of a host it
+// never reached. It is dropped before it is stored, with a warning that
 // counts it. A host spelled otherwise, as a scanner may echo it, is the
 // scan's own.
 func TestFindingsOnOtherHostsAreDropped(t *testing.T) {
@@ -2202,9 +2202,9 @@ func TestRunningScanKeepsItsIsolation(t *testing.T) {
 }
 
 // msgTorNotReady is the refusal of a Tor scan while Tor has not finished
-// bootstrapping, or cannot be asked.
-const msgTorNotReady = "Tor is not ready, so a scan through it cannot start. Tor connects to the Tor network when " +
-	"Outrider starts, which takes a few minutes. Try again then, or scan directly."
+// bootstrapping, reports its network down, or cannot be asked.
+const msgTorNotReady = "Tor is not ready, or reports its network down, so a scan through it cannot start. " +
+	"Try again in a few minutes, or scan directly."
 
 // Four exits, as torcontrol reads them.
 var (
@@ -2448,7 +2448,7 @@ func TestDirectScanNeverTouchesTor(t *testing.T) {
 // running Tor scan fails, and msgTorDown that failure's reason, word for word.
 const (
 	torDownLimit = 2 * time.Minute
-	msgTorDown   = "Tor stopped answering for 2 minutes, so the scan stopped."
+	msgTorDown   = "Tor was not ready, or reported its network down, for 2 minutes, so the scan stopped."
 )
 
 // T12, live: Tor stopped mid-scan and the scan never ended, its scanners
