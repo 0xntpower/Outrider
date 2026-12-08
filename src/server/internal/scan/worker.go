@@ -275,7 +275,8 @@ func (s *Service) run(ctx context.Context, sc Scan, headers job.Headers) bool {
 // then, unless the owner cancelled meanwhile, hands each scanner its job,
 // which names that lane's proxy. So the egress of the other route holds no
 // scope and refuses everything the scan sends it. A cancel during the probe
-// leaves r cancelled with no task, and the scan ends cancelled. A Tor scan
+// leaves r cancelled with no task, and the scan ends cancelled, even when the
+// probe found a failure. A Tor scan
 // first asks Tor again whether it has finished bootstrapping, since Tor can
 // stop after Start asked, and fails before it clears, publishes or writes
 // anything when it has not. A worker that stopped before that ask is
@@ -304,15 +305,20 @@ func (s *Service) begin(ctx context.Context, r *running, headers job.Headers) er
 	slog.InfoContext(ctx, "scan started", "scan_id", r.scan.ID, "level", r.scan.Level.String(),
 		"route", r.scan.Route.String(), "hosts", scope.Hosts, "ports", scope.Ports, "https_only", scope.HTTPSOnly,
 		"allow_oob", scope.AllowOOB)
-	if err := s.startProbe(ctx, r); err != nil {
+	err := s.startProbe(ctx, r)
+	if _, failed := errors.AsType[*failure](err); err != nil && !failed {
 		return err
 	}
 	if s.takeCancel(r.scan.ID) {
 		// The owner cancelled while the probe ran, which takes up to
-		// ProbeWait. No job is written, and the scan ends cancelled.
+		// ProbeWait. No job is written, and the scan ends cancelled, over a
+		// failure the probe found too, as a cancel a moment sooner would have.
 		r.cancelled = true
 		slog.InfoContext(ctx, "the scan was cancelled during its start probe, so no job is written", "scan_id", r.scan.ID)
 		return nil
+	}
+	if err != nil {
+		return err
 	}
 	r.tasks = make([]*task, 0, len(r.scan.Runs))
 	for i := range r.scan.Runs {
