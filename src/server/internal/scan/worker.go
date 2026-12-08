@@ -71,6 +71,9 @@ var (
 	// errBlockedAtStart is the cause of a Tor scan whose every start URL was
 	// blocked at its start probe.
 	errBlockedAtStart = errors.New("the start probe found every start URL blocked through Tor")
+	// errNoAnswerAtStart is the cause of a direct scan none of whose start
+	// URLs answered its start probe.
+	errNoAnswerAtStart = errors.New("no start URL answered the start probe")
 )
 
 // failure ends the scan at once, failed with reason, the owner's account of
@@ -116,8 +119,8 @@ type running struct {
 	// blocked are the parts of the scan's blocked reason found so far, in
 	// the order found.
 	blocked []string
-	// redirects are the start URLs' redirects to other sites the start
-	// probe found, as the refusals that cut the scan's coverage.
+	// redirects are the start URLs' redirects out of the scan's scope the
+	// start probe found, as the refusals that cut the scan's coverage.
 	redirects []Refused
 	// walled is set once a probe found a start URL answering with a wall's
 	// status, blocked or not.
@@ -822,7 +825,7 @@ func (s *Service) endTor(ctx context.Context, r *running, vanished bool) {
 }
 
 // saveRefusals stores what the egress of the scan's route refused during it,
-// with the start URLs' redirects to other sites, which the start stored too
+// with the start URLs' redirects out of its scope, which the start stored too
 // unless the store failed then, and reports whether the scan has vanished. A
 // failure to read or store them is logged, and the scan ends without what
 // failed.

@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -503,21 +504,43 @@ func TestRunProbesEndsWhenAProbePanics(t *testing.T) {
 }
 
 // Plan A R28: the direct egress probes too, through the dial that vets each
-// host's addresses.
+// host's addresses. A start URL that got no answer names what egress found
+// of its host, so the server can say why the site did not answer: a name
+// that does not resolve, an address that is not public, or a host no dial
+// reached.
 func TestRunProbesInDirectMode(t *testing.T) {
 	site := startProbeSite(t)
 	f := newFixture(t)
 	f.dialTo(site.srv.Listener.Addr().String())
 	f.answer("site.example", "93.184.216.34")
-	f.scope(egress.Scope{ScanID: 7, Hosts: []string{"site.example", "down.example"}, Ports: []int{80, 443}})
+	f.answer("lan.example", "10.0.0.5")
+	f.scope(egress.Scope{ScanID: 7, Hosts: []string{"site.example", "down.example", "lan.example"}, Ports: []int{80, 443}})
 	runProbes(t, f)
 
-	got := f.probe(7, "https://site.example/a", "https://down.example/")
+	got := f.probe(7, "https://site.example/a", "https://down.example/", "https://lan.example/")
 	wantResults(t, got,
 		egress.ProbeResult{URL: "https://site.example/a", Blocked: true, Status: http.StatusForbidden, Reason: "cloudflare challenge"},
-		egress.ProbeResult{URL: "https://down.example/", Blocked: true, Reason: "no answer"},
+		egress.ProbeResult{URL: "https://down.example/", Blocked: true, Reason: egress.ReasonResolve},
+		egress.ProbeResult{URL: "https://lan.example/", Blocked: true, Reason: egress.ReasonPrivate},
 	)
 	if _, dials, _ := f.recorded(); !reflect.DeepEqual(dials, []string{"93.184.216.34:443"}) {
 		t.Fatalf("dials = %v, want the vetted address of site.example alone", dials)
 	}
+
+	// A host at a public address that no dial reaches is unreachable.
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone := closed.Addr().String()
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	g := newFixture(t)
+	g.dialTo(gone)
+	g.answer("gone.example", "93.184.216.35")
+	g.scope(egress.Scope{ScanID: 8, Hosts: []string{"gone.example"}, Ports: []int{443}})
+	runProbes(t, g)
+	wantResults(t, g.probe(8, "https://gone.example/"),
+		egress.ProbeResult{URL: "https://gone.example/", Blocked: true, Reason: egress.ReasonUnreachable})
 }

@@ -201,32 +201,35 @@ type Run struct {
 // scan reads as blocked, in sentences for the owner: the probes of a Tor
 // scan's start URLs, and on either route a scanner most of whose answers were
 // walls. BlockedWarning is set whenever it is not empty, and a scan of any
-// status may carry it. The times are UTC: QueuedAt is always set, StartedAt
+// status may carry it. RedirectsChecked is set once the scan's start probe put
+// every start URL's redirect on record (Store.SetRedirectsChecked), and the
+// JSON leaves it out. The times are UTC: QueuedAt is always set, StartedAt
 // and FinishedAt stay zero, and out of the JSON, until the scan runs and
 // ends. Runs hold one run per scanner, in the order the scan was queued with
 // them.
 type Scan struct {
-	ID             int64     `json:"id"`
-	SiteID         int64     `json:"site_id"`
-	Level          job.Level `json:"level"`
-	Route          Route     `json:"route"`
-	HasSession     bool      `json:"has_session"`
-	URLs           []string  `json:"urls"`
-	Hosts          []string  `json:"hosts"`
-	Status         Status    `json:"status"`
-	Error          string    `json:"error,omitempty"`
-	BlockedWarning bool      `json:"blocked_warning"`
-	BlockedReason  string    `json:"blocked_reason"`
-	QueuedAt       time.Time `json:"queued_at"`
-	StartedAt      time.Time `json:"started_at,omitzero"`
-	FinishedAt     time.Time `json:"finished_at,omitzero"`
-	Runs           []Run     `json:"runs"`
+	ID               int64     `json:"id"`
+	SiteID           int64     `json:"site_id"`
+	Level            job.Level `json:"level"`
+	Route            Route     `json:"route"`
+	HasSession       bool      `json:"has_session"`
+	URLs             []string  `json:"urls"`
+	Hosts            []string  `json:"hosts"`
+	Status           Status    `json:"status"`
+	Error            string    `json:"error,omitempty"`
+	BlockedWarning   bool      `json:"blocked_warning"`
+	BlockedReason    string    `json:"blocked_reason"`
+	RedirectsChecked bool      `json:"-"`
+	QueuedAt         time.Time `json:"queued_at"`
+	StartedAt        time.Time `json:"started_at,omitzero"`
+	FinishedAt       time.Time `json:"finished_at,omitzero"`
+	Runs             []Run     `json:"runs"`
 }
 
 // Refused is one destination egress refused or could not reach during a scan,
 // once per host, port and reason (egress logs each at most once per scan), or
-// a host on another site that a start URL redirects to, whose Reason names
-// that start URL.
+// a host and port out of the scan's scope that a start URL redirects to, whose
+// Reason names that start URL.
 type Refused struct {
 	Host   string `json:"host"`
 	Port   int    `json:"port"`

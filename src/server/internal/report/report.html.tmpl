@@ -113,6 +113,16 @@ tbody th { font-weight: 600 }
 {{end}}</tbody>
 </table>
 </section>
+{{end}}{{with .OtherHosts}}<section>
+<h2>Other hosts of the site</h2>
+<p>Pages also load from these hosts. Add one as a start URL to scan it.</p>
+<table>
+<thead><tr><th scope="col">Host</th><th scope="col">Port</th></tr></thead>
+<tbody>
+{{range .}}<tr><td class="url">{{.Host}}</td><td>{{.Port}}</td></tr>
+{{end}}</tbody>
+</table>
+</section>
 {{end}}{{with .ThirdParty}}<section>
 <h2>Not fetched from other sites</h2>
 <p>Outrider scans only the site's own hosts, so it did not fetch what the site's pages load from these other sites, such as fonts and analytics. These alone do not cut the scan's coverage. A start URL that redirects to another site does. Outrider checks for that as a scan without a session starts, and lists what it finds under Coverage cut short.</p>

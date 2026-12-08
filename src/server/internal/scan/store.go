@@ -32,7 +32,7 @@ const (
 // grows with each insert, and ordering by it gives a scan's runs in the order
 // Enqueue inserted them.
 const selectScans = `SELECT s.id, s.site_id, s.level, s.route, s.has_session, s.urls, s.hosts, s.status, s.error,
-	s.blocked, s.queued_at, s.started_at, s.finished_at,
+	s.blocked, s.redirects_checked, s.queued_at, s.started_at, s.finished_at,
 	r.scanner, r.state, r.phase, r.version, r.error, r.started_at, r.finished_at
 	FROM scans AS s LEFT JOIN scanner_runs AS r ON r.scan_id = s.id `
 
@@ -252,6 +252,24 @@ func (s *Store) SetBlocked(ctx context.Context, id int64, reason string) error {
 	})
 	if err != nil {
 		return fmt.Errorf("record why scan %d reads as blocked: %w", id, err)
+	}
+	return nil
+}
+
+// SetRedirectsChecked records that the running scan's start probe put every
+// start URL's redirect out of its scope on record, so its view lists a refusal
+// of another host of the site as a hint (splitRefused). The scan keeps it once
+// it ended. A scan that is not running is ErrConflict, and a missing one
+// ErrNotFound.
+func (s *Store) SetRedirectsChecked(ctx context.Context, id int64) error {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+	err := db.InTx(ctx, s.db, func(tx *sql.Tx) error {
+		return guarded(ctx, tx, id, `UPDATE scans SET redirects_checked = 1 WHERE id = ? AND status = ?`, id,
+			Running.String())
+	})
+	if err != nil {
+		return fmt.Errorf("record that scan %d's redirects were checked: %w", id, err)
 	}
 	return nil
 }
@@ -485,11 +503,13 @@ func (s *Store) Recover(ctx context.Context) (failedSessionScans []int64, err er
 }
 
 // Baseline returns the scan that sc's findings compare with: of the scans of
-// sc's site queued before sc that completed, the latest with sc's level, sc's
-// route, sc's HasSession and the same hosts. It returns false when there is
-// none. A site can block one route and not the other, so new and fixed never
-// mix routes. Hosts compare in the stored form, sorted and each once, so
-// their order in sc.Hosts does not matter.
+// sc's site queued before sc that completed without a blocked warning, the
+// latest with sc's level, sc's route, sc's HasSession and the same hosts. It
+// returns false when there is none. A blocked scan missed what the block hid,
+// which would read as new in the next scan, so it is never a baseline. A site
+// can block one route and not the other, so new and fixed never mix routes.
+// Hosts compare in the stored form, sorted and each once, so their order in
+// sc.Hosts does not matter.
 func (s *Store) Baseline(ctx context.Context, sc Scan) (Scan, bool, error) {
 	level, err := sc.Level.MarshalText()
 	if err != nil {
@@ -502,8 +522,8 @@ func (s *Store) Baseline(ctx context.Context, sc Scan) (Scan, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 	scans, err := s.query(ctx, selectScans+`WHERE s.id = (SELECT id FROM scans
-		WHERE site_id = ? AND id < ? AND status = ? AND level = ? AND route = ? AND has_session = ? AND hosts = ?
-		ORDER BY id DESC LIMIT 1) ORDER BY r.rowid`,
+		WHERE site_id = ? AND id < ? AND status = ? AND blocked = '' AND level = ? AND route = ? AND has_session = ?
+		AND hosts = ? ORDER BY id DESC LIMIT 1) ORDER BY r.rowid`,
 		sc.SiteID, sc.ID, Completed.String(), string(level), string(route), sc.HasSession, joinHosts(sc.Hosts))
 	if err != nil {
 		return Scan{}, false, fmt.Errorf("baseline of scan %d: %w", sc.ID, err)
@@ -582,7 +602,8 @@ func scanRow(rows *sql.Rows) (Scan, error) {
 		scanner, state, phase, version, runErr sql.NullString
 	)
 	err := rows.Scan(&sc.ID, &sc.SiteID, &level, &route, &sc.HasSession, &urls, &hosts, &status, &sc.Error,
-		&sc.BlockedReason, &queued, &started, &finished, &scanner, &state, &phase, &version, &runErr, &runStart, &runFinish)
+		&sc.BlockedReason, &sc.RedirectsChecked, &queued, &started, &finished, &scanner, &state, &phase, &version, &runErr,
+		&runStart, &runFinish)
 	if err != nil {
 		return Scan{}, fmt.Errorf("read a row: %w", err)
 	}
