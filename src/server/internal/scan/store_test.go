@@ -988,6 +988,55 @@ func TestBaselineComparesOneRoute(t *testing.T) {
 	}
 }
 
+// A blocked scan missed what the block hid, so a scan compared with it would
+// read what it found again as new. The baseline is the latest like scan that
+// completed without a blocked warning, and a scan whose earlier like scans
+// were all blocked has none, as a site's first scan has none.
+func TestBaselineSkipsBlockedScans(t *testing.T) {
+	s, d := newStore(t)
+	shop := addSite(t, d, "Shop")
+	endedBlocked := func(blocked bool) scan.Scan {
+		t.Helper()
+		sc := enqueue(t, s, shop, job.Safe, false, "a.example")
+		markRunning(t, s, sc.ID)
+		if blocked {
+			if err := s.SetBlocked(t.Context(), sc.ID, "zap met a challenge or a wall status in 70% of its 1000 answers."); err != nil {
+				t.Fatalf("SetBlocked: %v", err)
+			}
+		}
+		finish(t, s, sc.ID, scan.Completed, "")
+		return get(t, s, sc.ID)
+	}
+	baseline := func(sc scan.Scan) (int64, bool) {
+		t.Helper()
+		got, ok, err := s.Baseline(t.Context(), sc)
+		if err != nil {
+			t.Fatalf("Baseline(%d): %v", sc.ID, err)
+		}
+		return got.ID, ok
+	}
+
+	firstBlocked := endedBlocked(true)
+	secondBlocked := endedBlocked(true)
+	if id, ok := baseline(secondBlocked); ok {
+		t.Fatalf("the baseline of a scan whose only earlier like scan was blocked = %d, want none", id)
+	}
+	if id, ok := baseline(firstBlocked); ok {
+		t.Fatalf("the first scan's baseline = %d, want none", id)
+	}
+	clean := endedBlocked(false)
+	if id, ok := baseline(clean); ok {
+		t.Fatalf("the baseline of a scan after two blocked ones = %d, want none", id)
+	}
+	// The blocked scan comes later than clean, so a filter that let it in
+	// would pick it.
+	endedBlocked(true)
+	current := endedBlocked(false)
+	if id, ok := baseline(current); !ok || id != clean.ID {
+		t.Fatalf("the baseline of a scan after a clean and a blocked one = %d, %v, want the clean one, %d", id, ok, clean.ID)
+	}
+}
+
 // A scan keeps each exit once, in the order first seen. An exit Tor had no
 // router status for, so with no address, takes the address a later read
 // finds, and an address once known is kept. Exits go with their scan.

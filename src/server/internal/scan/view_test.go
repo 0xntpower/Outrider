@@ -386,6 +386,54 @@ func TestFindingsViewCarriesTheBlockedWarning(t *testing.T) {
 	}
 }
 
+// A blocked scan is never the baseline: a scan compared with one would read
+// what the block hid as new. The findings view, which the export and MCP's
+// findings_view read too, compares with the latest clean scan, and a scan
+// whose earlier scans were all blocked reads as a first scan.
+func TestFindingsViewNeverComparesWithABlockedScan(t *testing.T) {
+	f := newFixture(t)
+	a := f.api()
+	shop := f.site("Shop", "https://shop.example/")
+	at := "https://shop.example/"
+	kept := fnd(zap.Name, "10038", "shop.example", at)
+	hidden := fnd(zap.Name, "10020", "shop.example", at)
+	blockedRun := func(found ...finding.Finding) scan.Scan {
+		t.Helper()
+		sc := running(t, f, shop, []string{zap.Name}, found...)
+		if err := f.store.SetBlocked(t.Context(), sc.ID, "zap met a challenge or a wall status in 70% of its 1000 answers."); err != nil {
+			t.Fatalf("SetBlocked: %v", err)
+		}
+		updateRun(t, f.store, sc.ID, scan.Run{Scanner: zap.Name, State: scan.RunCompleted})
+		finish(t, f.store, sc.ID, scan.Completed, "")
+		return sc
+	}
+
+	// Every earlier scan blocked: no baseline, so nothing is new or fixed.
+	first := blockedRun(kept)
+	afterBlocked := ran(t, f, shop, map[string]scan.RunState{zap.Name: scan.RunCompleted}, kept, hidden)
+	got := a.findings(afterBlocked.ID)
+	if got.HasBaseline || got.BaselineScanID != 0 || len(got.Fixed) != 0 {
+		t.Fatalf("the findings view after blocked scan %d alone = %+v, want no baseline", first.ID, got)
+	}
+	for _, m := range got.Findings {
+		if m.New || m.Unknown {
+			t.Errorf("finding %+v is marked, want no mark without a baseline", m)
+		}
+	}
+
+	// A blocked scan between two clean ones is skipped: the block hid
+	// 10020, which is not new since the clean scan before had it.
+	blockedRun(kept)
+	current := ran(t, f, shop, map[string]scan.RunState{zap.Name: scan.RunCompleted}, kept, hidden)
+	got = a.findings(current.ID)
+	if !got.HasBaseline || got.BaselineScanID != afterBlocked.ID || len(got.Fixed) != 0 {
+		t.Fatalf("the findings view = %+v, want baseline %d, the clean scan, and nothing fixed", got, afterBlocked.ID)
+	}
+	if m := byRule(t, got.Findings)["10020"]; m.New || m.Unknown {
+		t.Errorf("10020 = %+v, want it neither new nor unknown", m)
+	}
+}
+
 // R21: a scan whose coverage egress cut, a start URL's host and port it could
 // not reach or a refusal on the site's own hosts, may no longer find what it
 // could not reach, as when an http:// site went down and egress answered
