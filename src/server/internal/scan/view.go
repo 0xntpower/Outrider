@@ -24,10 +24,12 @@ import (
 //
 // Refusals cut it: a refusal of, or a failure to reach, a host and port a
 // start URL names, for any reason (a port, plain HTTP in a session scan, an
-// address that is not public, a name that does not resolve, unreachable), and
-// a start URL that redirects out of the scan's scope, whose Reason names that
-// start URL (redirectReason). Each means the scanners missed what a start URL
-// serves, and CoverageWarning says so.
+// address that is not public, a name that does not resolve, unreachable), a
+// destination the scope admitted that does not resolve or is not at a public
+// address, as an Attack scan's out-of-band server may be, and a start URL that
+// redirects out of the scan's scope, whose Reason names that start URL
+// (redirectReason). Each means the scanners missed what they were sent to,
+// and CoverageWarning says so.
 //
 // OtherHosts are the rest on the registrable domain of one of the scan's
 // hosts: another host of the site, as api.example.com while scanning
@@ -163,8 +165,13 @@ func splitRefused(refused []Refused, sc Scan) (cut, otherHosts, thirdParty []Ref
 		redirect := slices.ContainsFunc(sc.URLs, func(u string) bool { return r.Reason == redirectReason(u) })
 		domain := domainOf(r.Host)
 		ours := slices.ContainsFunc(sc.Hosts, func(h string) bool { return domainOf(h) == domain })
+		// Egress resolves, and vets the addresses of, only a destination the
+		// scope admitted already: a host of the scan or, at Attack, one of
+		// nuclei's out-of-band servers. Either failing cuts what the scanners
+		// could reach, wherever the host is.
+		vetted := r.Reason == egress.ReasonResolve || r.Reason == egress.ReasonPrivate
 		switch {
-		case redirect || slices.Contains(targets, target) || ours && !sc.RedirectsChecked:
+		case redirect || vetted || slices.Contains(targets, target) || ours && !sc.RedirectsChecked:
 			cut = append(cut, r)
 		case ours:
 			otherHosts = append(otherHosts, r)

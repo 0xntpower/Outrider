@@ -170,6 +170,9 @@ func TestRefusalsComeFromTheScansLane(t *testing.T) {
 
 // A refusal cuts coverage when it is about what a start URL names: egress
 // refused, or could not reach, a start URL's host and port, for any reason.
+// So does a destination the scope admitted that egress could not resolve or
+// found at an address that is not public, as an Attack scan's out-of-band
+// server can be.
 // The rest on the registrable domain of one of the scan's hosts, under the
 // public suffix list, are other hosts of the site, as api.example.com while
 // scanning example.com, or a scan's host on a port no start URL names. Pages
@@ -199,7 +202,8 @@ func TestCoverageCountsOnlyTheStartURLsHostsAndPorts(t *testing.T) {
 		{"the start URL's host that does not resolve", "https://example.com/", "example.com", 443, egress.ReasonResolve, cut},
 		{"a start URL on a port of its own", "https://example.com:8443/", "example.com", 8443, egress.ReasonUnreachable, cut},
 		{"the start URL's host on the scheme's port beside one on its own", "https://example.com:8443/", "example.com", 443, egress.ReasonPort, host},
-		{"another site's host at an address that is not public", "https://example.com/", "cdn.example.net", 443, egress.ReasonPrivate, other},
+		{"an out-of-band server at an address that is not public", "https://example.com/", "c1.oast.fun", 443, egress.ReasonPrivate, cut},
+		{"an out-of-band server that does not resolve", "https://example.com/", "c1.oast.fun", 443, egress.ReasonResolve, cut},
 		{"another domain under the same public suffix", "https://shop.example.co.uk/", "cdn.other.co.uk", 443, out, other},
 		{"a sibling under the site's registrable domain", "https://shop.example.co.uk/", "cdn.example.co.uk", 443, out, host},
 		{"a name under the scan's host", "https://shop.example.co.uk/", "img.shop.example.co.uk", 443, out, host},
