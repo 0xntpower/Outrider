@@ -47,8 +47,10 @@ type ProbeRequest struct {
 }
 
 // ProbeResult is one start URL's verdict. A URL that did not answer through
-// Tor after a retry is Blocked, with Reason "no answer through Tor", and in
-// direct mode with Reason "no answer".
+// Tor after a retry is Blocked, with Reason "no answer through Tor". In direct
+// mode it is Blocked with what egress found of its host, ReasonResolve,
+// ReasonPrivate or ReasonUnreachable, or "no answer" when its host took the
+// connection and gave no answer.
 //
 // A probe follows the site's redirects while the scope admits their targets,
 // and Status, Blocked and Reason judge the last answer. Location is the last
@@ -295,6 +297,7 @@ func probeDestination(raw string) (destination, error) {
 // result, once the round is over: the scope no longer names s's scan, or ctx
 // ended.
 func (p *Proxy) probe(ctx context.Context, s Scope, rawURL string) (ProbeResult, bool) {
+	var last error
 	for _, password := range probePasswords {
 		result, err := p.fetchProbe(ctx, s, password, rawURL)
 		if errors.Is(err, errScopeMovedOn) || ctx.Err() != nil {
@@ -302,17 +305,31 @@ func (p *Proxy) probe(ctx context.Context, s Scope, rawURL string) (ProbeResult,
 		}
 		if err != nil {
 			p.Logger.WarnContext(ctx, "a probe got no answer", "scan_id", s.ScanID, "url", rawURL, "error", err)
+			last = err
 			continue
 		}
 		p.Logger.InfoContext(ctx, "probe answered", "scan_id", s.ScanID, "url", rawURL, "status", result.Status,
 			"blocked", result.Blocked, "reason", result.Reason, "location", result.Location)
 		return result, true
 	}
-	reason := "no answer"
+	return ProbeResult{URL: rawURL, Blocked: true, Reason: p.noAnswer(last)}, true
+}
+
+// noAnswer is the Reason of a probe that got no answer, err the last
+// attempt's: through Tor, which resolves and dials at the exit, only that it
+// got none, and in direct mode what egress found of the host, which the
+// dial's error says, as ProbeResult describes.
+func (p *Proxy) noAnswer(err error) string {
 	if p.torMode() {
-		reason = "no answer through Tor"
+		return "no answer through Tor"
 	}
-	return ProbeResult{URL: rawURL, Blocked: true, Reason: reason}, true
+	if re, ok := errors.AsType[*refusalError](err); ok {
+		return re.reason
+	}
+	if errors.Is(err, errUnreachable) {
+		return ReasonUnreachable
+	}
+	return "no answer"
 }
 
 // probeAnswer is one answer a probe got.

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -42,13 +43,17 @@ var wallStatuses = []int{http.StatusForbidden, http.StatusTooManyRequests, http.
 // startProbe probes the scan's start URLs through its lane's egress, once its
 // scope is published and before any job. On both routes a scan without a
 // session keeps each start URL that redirects out of its scope as a cut of its
-// coverage (saveRedirects, Plan A R28). A direct scan judges nothing else, and
-// a probe that fails leaves it to run. A Tor scan whose probe fails is a
-// failure with reasonProbe. Every start URL blocked is a failure with
-// reasonBlockedAtStart, or reasonNoAnswerAtStart when none answered at all,
-// which is its blocked reason too, and some blocked is a blocked reason
-// recorded at once, so the scan's page shows it while the scan runs. A worker
-// that stopped is errStopping, and a scan that vanished errVanished.
+// coverage (saveRedirects, Plan A R28). A direct scan none of whose start URLs
+// answered is a failure with what egress found of their hosts (R28,
+// noAnswerReason), which is its blocked reason too, since its scanners would
+// only retry against egress until their deadlines. A direct scan judges
+// nothing else, and a probe that fails leaves it to run. A Tor scan whose
+// probe fails is a failure with reasonProbe. Every start URL blocked is a
+// failure with reasonBlockedAtStart, or reasonNoAnswerAtStart when none
+// answered at all, which is its blocked reason too, and some blocked is a
+// blocked reason recorded at once, so the scan's page shows it while the scan
+// runs. A worker that stopped is errStopping, and a scan that vanished
+// errVanished.
 func (s *Service) startProbe(ctx context.Context, r *running) error {
 	results, err := s.probe(ctx, r, egress.ProbeStart)
 	tor := r.scan.Route == RouteTor
@@ -63,6 +68,11 @@ func (s *Service) startProbe(ctx context.Context, r *running) error {
 		return nil
 	}
 	r.noteWalls(results)
+	if !tor && !anyAnswered(r.scan.URLs, results) {
+		reason := noAnswerReason(results)
+		r.blocked = append(r.blocked, reason)
+		return &failure{reason: reason, err: errNoAnswerAtStart}
+	}
 	// A probe carries no session, and a scan with one sends it with every
 	// request, so a start URL that sends a visitor without it to a login page
 	// says nothing of where the scanners go.
@@ -219,6 +229,41 @@ func outOfScopeRedirects(sc Scan, results []egress.ProbeResult) []Refused {
 // a cut from what egress logged.
 func redirectReason(u string) string {
 	return "the start URL " + u + " redirects to this host"
+}
+
+// noAnswerReason is why a direct scan none of whose start URLs answered its
+// start probe fails: that no start URL answered, then for each start URL's
+// host, once, in the order of results, what egress found of it, from the
+// probe's reason (egress.ProbeResult).
+func noAnswerReason(results []egress.ProbeResult) string {
+	whys := make([]string, 0, len(results))
+	seen := make(map[string]bool, len(results))
+	for _, res := range results {
+		u, err := url.Parse(res.URL)
+		if err != nil || seen[u.Hostname()] {
+			continue
+		}
+		seen[u.Hostname()] = true
+		whys = append(whys, whyNoAnswer(u.Hostname(), res.Reason))
+	}
+	return "No start URL answered: " + strings.Join(whys, " ")
+}
+
+// whyNoAnswer says, as a sentence, why host gave no answer, from reason, the
+// probe's.
+func whyNoAnswer(host, reason string) string {
+	switch reason {
+	case egress.ReasonPrivate:
+		if _, err := netip.ParseAddr(host); err == nil {
+			return "Outrider scans public addresses only, and " + host + " is not public."
+		}
+		return "Outrider scans public addresses only, and " + host + " is at an address that is not public."
+	case egress.ReasonResolve:
+		return host + " could not be resolved."
+	case egress.ReasonUnreachable:
+		return host + " could not be reached."
+	}
+	return host + " gave no answer."
 }
 
 // allAnswered reports whether results hold an answer to every one of urls.
