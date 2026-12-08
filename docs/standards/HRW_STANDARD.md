@@ -187,12 +187,11 @@ Rule numbers below are written as `HRW 3.2` in text and in commit messages.
   The bar holds the page's breadcrumb trail, which each page fills with itself
   last, and below `sm` only that last crumb, and below `md` the button that opens
   the same rail in a drawer (the `Sheet` part) with a focus trap, Escape and a
-  scrim. The trail is a page's
-  way back, so no page draws a back link of its own. The page region is the
-  one that scrolls and owns the gutter (16, 24 and 32px), and a page sits in a
-  container `max-w-7xl` wide, a form page `max-w-3xl` or a page that holds one short
-  block. Surfaces do not nest: no card inside a card without a reason a reviewer
-  can read.
+  scrim. The trail is a page's way back, so no page draws a back link of its own.
+  The page region is the one that scrolls and owns the gutter (16, 24 and 32px),
+  and a page sits in a container `max-w-7xl` wide, and a form page or a page that
+  holds one short block in one `max-w-3xl` wide. Surfaces do not nest: no card
+  inside a card without a reason a reviewer can read.
 - **5.2 (M)** Borders separate, shadows do not. A card carries Tailwind's `shadow-xs`,
   the Voltz panel's flat 1px shadow, in both themes, and nothing deeper. Gradients,
   glass effects, blurred backdrops (other than a dialog scrim), decorative blobs and
