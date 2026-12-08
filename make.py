@@ -64,6 +64,10 @@ if __name__ == "__main__":
         if container.should_use_container() and sys.argv[1] not in cli.HOST_COMMANDS:
             docker = sys.argv[1] in cli.DOCKER_COMMANDS
             sys.exit(container.exec_in_container(REPO_ROOT, docker=docker))
+        if not container.should_use_container():
+            # docker stop and a closed terminal end the run as Ctrl-C does,
+            # below, so every test stack comes down first.
+            container.stop_on_signals()
         sys.exit(cli.main(REPO_ROOT))
     except KeyboardInterrupt:
         print("\nCancelled", file=sys.stderr)
