@@ -65,10 +65,10 @@ type Prober interface {
 }
 
 // Tor is the Tor client's control socket. Start and the worker ask it whether
-// Tor has finished bootstrapping before a Tor scan starts, and the worker asks
-// again while one runs. The worker reads from it the exits of a running Tor
-// scan's circuits, by the scan's nonce, and asks it for new circuits at the
-// scan's end. A direct scan never calls
+// Tor is ready, bootstrapped and seeing its network live, before a Tor scan
+// starts, and the worker asks again while one runs. The worker reads from it
+// the exits of a running Tor scan's circuits, by the scan's nonce, and asks it
+// for new circuits at the scan's end. A direct scan never calls
 // it. torcontrol.Client implements it, and cmd/outrider wires it in
 // (HRA 5.2). Each call ends within the implementation's own timeout, so the
 // worker can make the end's calls under a context its stop does not end.
@@ -158,8 +158,8 @@ func (invalid) Is(target error) bool {
 	return target == ErrInvalid
 }
 
-// torNotReady is Start's refusal of a Tor scan while Tor has not finished
-// bootstrapping, or its control socket cannot answer.
+// torNotReady is Start's refusal of a Tor scan while Tor is not ready, or its
+// control socket cannot answer.
 const torNotReady invalid = "Tor is not ready, so a scan through it cannot start. Tor connects to the Tor network " +
 	"when Outrider starts, which takes a few minutes. Try again then, or scan directly."
 
@@ -198,10 +198,10 @@ type dir struct {
 // has written the scan's jobs, and never reaches the store or a log. The
 // runner removes job.json, the one file that holds it, when the job ends.
 //
-// A Tor scan starts only while Tor has finished bootstrapping, which Start
-// and the worker each ask. While it runs the worker stores the exits of its
-// circuits, and fails it once Tor has stayed not ready for torDownLimit, and
-// its end asks Tor for new circuits.
+// A Tor scan starts only while Tor is ready, bootstrapped and seeing its
+// network live, which Start and the worker each ask. While it runs the worker
+// stores the exits of its circuits, and fails it once Tor has stayed not ready
+// for torDownLimit, and its end asks Tor for new circuits.
 //
 // A scan the site blocked never reads as clean. The worker probes a Tor
 // scan's start URLs through Tor before any job and as the scan ends
@@ -285,9 +285,9 @@ func NewService(store *Store, sites Sites, findings Findings, scanners map[strin
 // run would request with the session, ending it, while the other steps leave
 // out everything under it (checkLogout). A Tor scan takes no session, needs
 // start URLs whose hosts are names, since Tor refuses an address, and needs
-// Tor to have finished bootstrapping. A request that fails any of these is an
-// error matching ErrInvalid, and nothing is queued. A site that does not
-// exist is the Sites error, which site.Store gives as site.ErrNotFound.
+// Tor to be ready. A request that fails any of these is an error matching
+// ErrInvalid, and nothing is queued. A site that does not exist is the Sites
+// error, which site.Store gives as site.ErrNotFound.
 func (s *Service) Start(ctx context.Context, siteID int64, level job.Level, route Route, confirmAttack bool, headers job.Headers) (Scan, error) {
 	if err := checkRequest(level, route, confirmAttack, headers); err != nil {
 		return Scan{}, err
@@ -313,7 +313,7 @@ func (s *Service) Start(ctx context.Context, siteID int64, level job.Level, rout
 }
 
 // Readiness is what GET /api/v1/status answers: Outrider's version, and
-// whether Tor has finished bootstrapping, so that a Tor scan can start.
+// whether Tor is ready, so that a Tor scan can start.
 type Readiness struct {
 	Version  string `json:"version"`
 	TorReady bool   `json:"tor_ready"`
@@ -343,9 +343,8 @@ func (s *Service) noteReadyError(ctx context.Context, err error) {
 	}
 }
 
-// torReady reports whether Tor has finished bootstrapping. A control socket
-// that cannot answer is Tor not ready, and its error is logged at warn with
-// attrs.
+// torReady reports whether Tor is ready. A control socket that cannot answer
+// is Tor not ready, and its error is logged at warn with attrs.
 func (s *Service) torReady(ctx context.Context, attrs ...any) bool {
 	ready, err := s.tor.Ready(ctx)
 	if err != nil {

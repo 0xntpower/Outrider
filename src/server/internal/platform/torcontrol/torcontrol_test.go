@@ -188,20 +188,53 @@ func routerStatus(t *testing.T, fingerprint, nickname, address string) string {
 		"p accept 80,443\n"
 }
 
+// done is the bootstrap phase of a Tor that has finished bootstrapping.
+const done = `NOTICE BOOTSTRAP PROGRESS=100 TAG=done SUMMARY="Done"`
+
 func TestReadyReadsBootstrapPhase(t *testing.T) {
 	for _, tc := range []struct {
 		phase string
 		want  bool
 	}{
-		{`NOTICE BOOTSTRAP PROGRESS=100 TAG=done SUMMARY="Done"`, true},
+		{done, true},
 		{`NOTICE BOOTSTRAP PROGRESS=85 TAG=ap_conn_done SUMMARY="Connected to a relay to build circuits"`, false},
 	} {
 		_, client := startFakeTor(t, map[string]string{
 			"GETINFO status/bootstrap-phase": getinfo("status/bootstrap-phase", tc.phase),
+			"GETINFO network-liveness":       getinfo("network-liveness", "up"),
 		})
 		ready, err := client.Ready(t.Context())
 		if err != nil || ready != tc.want {
 			t.Errorf("Ready at %s = %v, %v, want %v", tc.phase, ready, err, tc.want)
+		}
+	}
+}
+
+// 0.3.1 R2: a Tor that loses its network keeps reporting bootstrap 100, so
+// Ready also asks for Tor's own view of its network, network-liveness, and is
+// not ready while it reads down. A Tor that answers neither up nor down, or
+// does not know the key, fails the ask rather than reading as ready.
+func TestReadyNeedsTorToSeeItsNetworkLive(t *testing.T) {
+	for _, tc := range []struct {
+		name, answer string
+		want         bool
+		wantErr      bool
+	}{
+		{"up", getinfo("network-liveness", "up"), true, false},
+		{"down", getinfo("network-liveness", "down"), false, false},
+		{"another value", getinfo("network-liveness", "maybe"), false, true},
+		{"an unknown key", "552 Unrecognized key \"network-liveness\"\r\n", false, true},
+	} {
+		f, client := startFakeTor(t, map[string]string{
+			"GETINFO status/bootstrap-phase": getinfo("status/bootstrap-phase", done),
+			"GETINFO network-liveness":       tc.answer,
+		})
+		ready, err := client.Ready(t.Context())
+		if ready != tc.want || (err != nil) != tc.wantErr {
+			t.Errorf("Ready with network-liveness %s = %v, %v, want %v and an error %v", tc.name, ready, err, tc.want, tc.wantErr)
+		}
+		if got := f.commands(); !slices.Equal(got, []string{"GETINFO status/bootstrap-phase", "GETINFO network-liveness"}) {
+			t.Errorf("Ready with network-liveness %s sent %q, want the bootstrap phase, then the liveness, on one connection", tc.name, got)
 		}
 	}
 }
