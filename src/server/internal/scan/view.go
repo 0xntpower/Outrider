@@ -33,7 +33,10 @@ import (
 // hosts: another host of the site, as api.example.com while scanning
 // example.com, or a scan's host on a port no start URL names. The site's
 // pages load from them, and a start URL on one scans it, so they are a hint
-// and never set CoverageWarning.
+// and never set CoverageWarning. That holds only for a scan whose redirects
+// were checked (Scan.RedirectsChecked): in any other, a redirect from
+// example.com to www.example.com left nothing but egress's refusal of
+// www.example.com, so those refusals cut coverage, as they did in 0.3.0.
 //
 // ThirdParty are the rest, the hosts of other sites, the fonts, analytics and
 // CDN files a page asks for. They are not the site's, so they never set
@@ -149,8 +152,8 @@ func (s *Service) refusalsOf(ctx context.Context, sc Scan) (cut, otherHosts, thi
 // splitRefused splits refused, sc's, as View does: the ones on a host and
 // port a start URL names (scopeOf's targets) or about a start URL's redirect
 // cut its coverage, the rest on the registrable domain of one of sc's hosts
-// are other hosts of the site, and the rest are other sites' hosts, each in
-// refused's order.
+// are other hosts of the site, or cuts too while sc's redirects are not
+// checked, and the rest are other sites' hosts, each in refused's order.
 func splitRefused(refused []Refused, sc Scan) (cut, otherHosts, thirdParty []Refused) {
 	targets := scopeOf(sc).Targets
 	cut, otherHosts, thirdParty = make([]Refused, 0, len(refused)), make([]Refused, 0, len(refused)),
@@ -159,10 +162,11 @@ func splitRefused(refused []Refused, sc Scan) (cut, otherHosts, thirdParty []Ref
 		target := net.JoinHostPort(finding.NormalizeHost(r.Host), strconv.Itoa(r.Port))
 		redirect := slices.ContainsFunc(sc.URLs, func(u string) bool { return r.Reason == redirectReason(u) })
 		domain := domainOf(r.Host)
+		ours := slices.ContainsFunc(sc.Hosts, func(h string) bool { return domainOf(h) == domain })
 		switch {
-		case redirect || slices.Contains(targets, target):
+		case redirect || slices.Contains(targets, target) || ours && !sc.RedirectsChecked:
 			cut = append(cut, r)
-		case slices.ContainsFunc(sc.Hosts, func(h string) bool { return domainOf(h) == domain }):
+		case ours:
 			otherHosts = append(otherHosts, r)
 		default:
 			thirdParty = append(thirdParty, r)

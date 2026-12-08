@@ -1037,6 +1037,42 @@ func TestBaselineSkipsBlockedScans(t *testing.T) {
 	}
 }
 
+// The worker records that a running scan's start probe checked its start URLs
+// for redirects, and the scan keeps it once it ended. A scan that has not
+// started or has ended takes none, a missing one is ErrNotFound, and a scan
+// queued as a row from before the column existed reads as not checked.
+func TestSetRedirectsCheckedOnlyWhileRunning(t *testing.T) {
+	s, d := newStore(t)
+	shop := addSite(t, d, "Shop")
+	sc := enqueue(t, s, shop, job.Safe, false, "a.example")
+	if got := get(t, s, sc.ID); got.RedirectsChecked || sc.RedirectsChecked {
+		t.Fatalf("a queued scan reads as checked: stored %+v, queued %+v", got, sc)
+	}
+	if err := s.SetRedirectsChecked(t.Context(), sc.ID); !errors.Is(err, scan.ErrConflict) {
+		t.Fatalf("SetRedirectsChecked of a queued scan = %v, want ErrConflict", err)
+	}
+	markRunning(t, s, sc.ID)
+	if err := s.SetRedirectsChecked(t.Context(), sc.ID); err != nil {
+		t.Fatalf("SetRedirectsChecked of a running scan: %v", err)
+	}
+	if got := get(t, s, sc.ID); !got.RedirectsChecked {
+		t.Fatalf("after SetRedirectsChecked the scan reads %+v, want it checked", got)
+	}
+	finish(t, s, sc.ID, scan.Completed, "")
+	if got := get(t, s, sc.ID); !got.RedirectsChecked {
+		t.Fatalf("once completed the scan reads %+v, want it still checked", got)
+	}
+	if err := s.SetRedirectsChecked(t.Context(), sc.ID); !errors.Is(err, scan.ErrConflict) {
+		t.Fatalf("SetRedirectsChecked of a completed scan = %v, want ErrConflict", err)
+	}
+	if err := s.SetRedirectsChecked(t.Context(), sc.ID+100); !errors.Is(err, scan.ErrNotFound) {
+		t.Fatalf("SetRedirectsChecked of a missing scan = %v, want ErrNotFound", err)
+	}
+	if list, err := s.ListForSite(t.Context(), shop); err != nil || len(list) != 1 || !list[0].RedirectsChecked {
+		t.Fatalf("ListForSite = %+v, %v, want the scan checked", list, err)
+	}
+}
+
 // A scan keeps each exit once, in the order first seen. An exit Tor had no
 // router status for, so with no address, takes the address a later read
 // finds, and an address once known is kept. Exits go with their scan.

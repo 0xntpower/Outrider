@@ -142,20 +142,36 @@ func (s *Service) recordBlocked(ctx context.Context, r *running) error {
 
 // saveRedirects keeps the start URLs' redirects out of the scan's scope among
 // results for the scan's end, and stores them at once, so the scan's page
-// lists them while it runs. A scan that vanished is errVanished. Any other
-// failure is logged and passed over, since the end stores them again.
+// lists them while it runs. Once they are stored, and every start URL
+// answered, so none can hide a redirect, it marks the scan's redirects
+// checked (R29), and the scan's view lists the site's other hosts as a hint.
+// A scan that vanished is errVanished. Any other failure is logged and passed
+// over, since the end stores the redirects again, and a scan whose redirects
+// are not marked checked keeps 0.3.0's rule, in which the site's other hosts
+// cut coverage.
 func (s *Service) saveRedirects(ctx context.Context, r *running, results []egress.ProbeResult) error {
 	r.redirects = outOfScopeRedirects(r.scan, results)
-	if len(r.redirects) == 0 {
+	if len(r.redirects) > 0 {
+		slog.InfoContext(ctx, "start URLs redirect out of the scan's scope", "scan_id", r.scan.ID, "redirects", len(r.redirects))
+		err := s.store.SaveRefusals(ctx, r.scan.ID, r.redirects)
+		switch {
+		case errors.Is(err, ErrNotFound):
+			return errVanished
+		case err != nil:
+			slog.WarnContext(ctx, "cannot store the start URLs' redirects out of the scan's scope, the scan's end tries again",
+				"scan_id", r.scan.ID, "error", err)
+			return nil
+		}
+	}
+	if !allAnswered(r.scan.URLs, results) {
 		return nil
 	}
-	slog.InfoContext(ctx, "start URLs redirect out of the scan's scope", "scan_id", r.scan.ID, "redirects", len(r.redirects))
-	err := s.store.SaveRefusals(ctx, r.scan.ID, r.redirects)
+	err := s.store.SetRedirectsChecked(ctx, r.scan.ID)
 	switch {
 	case errors.Is(err, ErrNotFound):
 		return errVanished
 	case err != nil:
-		slog.WarnContext(ctx, "cannot store the start URLs' redirects out of the scan's scope, the scan's end tries again",
+		slog.WarnContext(ctx, "cannot record that the start URLs' redirects were checked, so the site's other hosts cut coverage",
 			"scan_id", r.scan.ID, "error", err)
 	}
 	return nil
@@ -203,6 +219,13 @@ func outOfScopeRedirects(sc Scan, results []egress.ProbeResult) []Refused {
 // a cut from what egress logged.
 func redirectReason(u string) string {
 	return "the start URL " + u + " redirects to this host"
+}
+
+// allAnswered reports whether results hold an answer to every one of urls.
+func allAnswered(urls []string, results []egress.ProbeResult) bool {
+	return !slices.ContainsFunc(urls, func(u string) bool {
+		return !slices.ContainsFunc(results, func(res egress.ProbeResult) bool { return res.Status != 0 && res.URL == u })
+	})
 }
 
 // anyAnswered reports whether results hold an answer to one of urls. A URL
