@@ -355,7 +355,7 @@ function Runs(props: { scan: ScanView }) {
                 <TableRow>
                   <TableCell class="font-medium whitespace-nowrap">{run().scanner}</TableCell>
                   <TableCell class="whitespace-nowrap">
-                    <RunStateBadge state={run().state} />
+                    <RunStateBadge state={run().state} blocked={props.scan.blocked_warning} />
                   </TableCell>
                   <TableCell
                     data-label="Phase"
