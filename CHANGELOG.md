@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.2
+
+`compose.yaml` is unchanged. Run `docker compose pull`, then `docker compose up -d`. If `.env` sets `OUTRIDER_VERSION`, set it to `0.3.2` or `latest` first.
+
+- A **Connect an agent** page, linked at the foot of the dashboard's navigation, gives the command that adds Outrider's MCP server to Claude Code, for the address you opened the dashboard at, with a button that copies it.
+
 ## 0.3.1
 
 `compose.yaml` is unchanged. Run `docker compose pull`, then `docker compose up -d`. If `.env` sets `OUTRIDER_VERSION`, set it to `0.3.1` or `latest` first. As it starts, `outrider` adds a column to the scans table in its database, which needs nothing from you.
