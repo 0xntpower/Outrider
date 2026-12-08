@@ -40,9 +40,9 @@ func challenged(url string) egress.ProbeResult {
 	return egress.ProbeResult{URL: url, Blocked: true, Status: http.StatusForbidden, Reason: "cloudflare challenge"}
 }
 
-// unreached is a probe's verdict on url when Tor gave no answer after the
-// retry.
-func unreached(url string) egress.ProbeResult {
+// noAnswerThroughTor is a probe's verdict on url when Tor gave no answer
+// after the retry.
+func noAnswerThroughTor(url string) egress.ProbeResult {
 	return egress.ProbeResult{URL: url, Blocked: true, Reason: "no answer through Tor"}
 }
 
@@ -95,7 +95,7 @@ func TestTorScanBlockedAtStartEndsBeforeAnyJob(t *testing.T) {
 		f := newFixture(t)
 		f.runWorker()
 		st := f.site("Shop", shopURL, accountURL)
-		f.torProber.answer(egress.ProbeStart, challenged(shopURL), unreached(accountURL))
+		f.torProber.answer(egress.ProbeStart, challenged(shopURL), noAnswerThroughTor(accountURL))
 		sc := f.startOn(scan.RouteTor, st.ID, job.Safe, false, nil)
 
 		got := f.get(sc.ID)
@@ -172,16 +172,17 @@ func TestTorScanBlockedAtEndWarns(t *testing.T) {
 	})
 }
 
-// Review Focus 2: Tor stops in the middle of a scan. Every request then gets
-// egress's 502, which counts as an answer and no wall, so the runs' counts
-// read clean, and the end probe reaches no start URL. The scan completes with
+// Review Focus 2: Tor stops in the middle of a scan. Every request then fails
+// at egress, a tunnel with a 502 and a plain HTTP request with its connection
+// closed, neither of them a wall, so the runs' wall counts read clean, and the
+// end probe reaches no start URL. The scan completes with
 // a blocked warning, never clean.
 func TestTorScanWhoseEndProbeCannotReachWarns(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFixture(t)
 		f.runWorker()
 		sc := f.startOn(scan.RouteTor, f.site("Shop", shopURL, accountURL).ID, job.Safe, false, nil)
-		f.torProber.answer(egress.ProbeEnd, unreached(shopURL), unreached(accountURL))
+		f.torProber.answer(egress.ProbeEnd, noAnswerThroughTor(shopURL), noAnswerThroughTor(accountURL))
 		f.dir(zap.Name).endObserved(t, job.Completed, job.Answers{Total: 1000})
 		f.dir(nuclei.Name).end(t, job.Completed, "")
 		f.dir(testssl.Name).end(t, job.Completed, "")
@@ -569,16 +570,17 @@ func TestFullBlockShareOfFewAnswersWarnsBehindAWalledStartURL(t *testing.T) {
 }
 
 // Plan A R28: a direct scan probes its start URLs too, through the direct
-// egress, at its start alone, and only to find a redirect to another site. The
-// probe carries no session, and its verdicts set no warning. A probe that
-// fails or never answers leaves the scan to run once the probe wait is over.
+// egress, at its start alone, to find a redirect out of its scope and whether
+// any start URL answers at all. The probe carries no session, and its
+// verdicts set no warning. A probe that fails or never answers leaves the
+// scan to run once the probe wait is over.
 func TestDirectScanProbesOnlyForRedirects(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFixture(t)
 		f.runWorker()
 		st := f.site("Shop", shopURL)
 		const secret = "sid=s3ss10n-Value-4c1d"
-		f.prober.answer(egress.ProbeStart, egress.ProbeResult{URL: shopURL, Blocked: true, Reason: "no answer"})
+		f.prober.answer(egress.ProbeStart, challenged(shopURL))
 		sc := f.start(st.ID, job.Safe, false, job.Headers{{Name: "Cookie", Value: secret}})
 
 		if jobs := f.dir(zap.Name).submitted(); len(jobs) != 1 || len(jobs[0].Headers) != 1 {
@@ -626,17 +628,118 @@ func TestDirectScanProbesOnlyForRedirects(t *testing.T) {
 	})
 }
 
-// Plan A R28, on both routes: a start URL whose answer redirects to a host on
-// another registrable domain, or to a host whose name is not ASCII, leaves
-// that site unscanned. The scan's page lists it among what cut coverage while
-// the scan runs and once it ended, naming the start URL and the host, and
-// the export does too. A redirect within the site's own domain is egress's to
-// refuse and log, and one that the probe followed to the scan's host is no
-// cut at all.
-func TestStartURLRedirectingOffSiteCutsCoverage(t *testing.T) {
+// R28: a direct scan none of whose start URLs egress could reach fails before
+// any scanner runs, as a Tor scan does, since its scanners would only retry
+// against egress's refusals until their deadlines. The error, which is its
+// blocked reason too, names what egress found of each start URL's host, once
+// a host. R30: only a reason egress found at the network level counts, a name
+// that does not resolve, an address that is not public or a host no dial
+// reached. A start URL whose host took the connection and gave the probe no
+// answer, as a server with TLS the probe cannot speak does, may still answer
+// the scanners, so that scan runs, and so does one a start URL answered.
+func TestDirectScanWhoseStartURLsNoneAnsweredFails(t *testing.T) {
+	noAnswer := func(url, reason string) egress.ProbeResult {
+		return egress.ProbeResult{URL: url, Blocked: true, Reason: reason}
+	}
+	cases := []struct {
+		name    string
+		urls    []string
+		results []egress.ProbeResult
+		msg     string
+	}{
+		{
+			"an address that is not public", []string{"https://10.0.0.5/"},
+			[]egress.ProbeResult{noAnswer("https://10.0.0.5/", egress.ReasonPrivate)},
+			"No start URL answered: Outrider scans public addresses only, and 10.0.0.5 is not public.",
+		},
+		{
+			"a name at an address that is not public", []string{"https://beast.example.net/"},
+			[]egress.ProbeResult{noAnswer("https://beast.example.net/", egress.ReasonPrivate)},
+			"No start URL answered: Outrider scans public addresses only, and beast.example.net is at an address that is not public.",
+		},
+		{
+			"a name that does not resolve", []string{shopURL},
+			[]egress.ProbeResult{noAnswer(shopURL, egress.ReasonResolve)},
+			"No start URL answered: shop.example could not be resolved.",
+		},
+		{
+			"a host egress could not reach", []string{shopURL, accountURL},
+			[]egress.ProbeResult{noAnswer(shopURL, egress.ReasonUnreachable), noAnswer(accountURL, egress.ReasonUnreachable)},
+			"No start URL answered: shop.example could not be reached.",
+		},
+		{
+			"two hosts", []string{shopURL, "https://10.0.0.5/"},
+			[]egress.ProbeResult{noAnswer(shopURL, egress.ReasonResolve), noAnswer("https://10.0.0.5/", egress.ReasonPrivate)},
+			"No start URL answered: shop.example could not be resolved. " +
+				"Outrider scans public addresses only, and 10.0.0.5 is not public.",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(t)
+				f.runWorker()
+				f.prober.answer(egress.ProbeStart, c.results...)
+				sc := f.start(f.site("Shop", c.urls...).ID, job.Safe, false, nil)
+
+				got := f.get(sc.ID)
+				if got.Status != scan.Failed || got.Error != c.msg {
+					t.Fatalf("scan = %v %q, want failed with %q", got.Status, got.Error, c.msg)
+				}
+				wantBlocked(t, got, c.msg)
+				wantNoJob(t, f, sc.ID)
+				if f.scope.live() {
+					t.Error("the direct scope is still published after the scan ended")
+				}
+			})
+		})
+	}
+
+	runs := []struct {
+		name    string
+		urls    []string
+		results []egress.ProbeResult
+	}{
+		{"one start URL answered", []string{shopURL, accountURL}, []egress.ProbeResult{noAnswer(accountURL, egress.ReasonUnreachable)}},
+		{"a start URL that took the connection and gave no answer", []string{shopURL}, []egress.ProbeResult{noAnswer(shopURL, "no answer")}},
+		{
+			"an unreachable start URL beside one that gave no answer", []string{shopURL, accountURL},
+			[]egress.ProbeResult{noAnswer(shopURL, egress.ReasonUnreachable), noAnswer(accountURL, "no answer")},
+		},
+	}
+	for _, c := range runs {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(t)
+				f.runWorker()
+				f.prober.answer(egress.ProbeStart, c.results...)
+				sc := f.start(f.site("Shop", c.urls...).ID, job.Safe, false, nil)
+				if jobs := f.dir(zap.Name).submitted(); len(jobs) != 1 || jobs[0].ScanID != sc.ID {
+					t.Fatalf("zap's jobs = %+v, want one of the scan", jobs)
+				}
+				f.endAll(job.Completed, "")
+				f.advance(poll)
+				got := f.get(sc.ID)
+				wantStatus(t, got, scan.Completed)
+				wantNotBlocked(t, got)
+			})
+		})
+	}
+}
+
+// Plan A R28, on both routes: a start URL whose answer redirects to a host
+// and port the scan's scope does not admit leaves what it leads to unscanned:
+// a host of another site, another host of the site, as www.shop.example
+// while scanning shop.example, a port no start URL names, or a host whose
+// name is not ASCII. The scan's page lists each among what cut coverage while
+// the scan runs and once it ended, naming the start URL and the host, and the
+// export does too. A redirect the probe followed to a page in scope is no cut
+// at all.
+func TestStartURLRedirectingOutOfScopeCutsCoverage(t *testing.T) {
 	const (
 		docsURL = "https://shop.example/docs"
 		intlURL = "https://shop.example/intl"
+		portURL = "https://shop.example/admin"
 	)
 	for _, route := range []scan.Route{scan.RouteDirect, scan.RouteTor} {
 		t.Run(route.String(), func(t *testing.T) {
@@ -653,14 +756,17 @@ func TestStartURLRedirectingOffSiteCutsCoverage(t *testing.T) {
 					egress.ProbeResult{URL: accountURL, Status: http.StatusFound, Location: "https://login.other.example:8443/sso?next=1"},
 					egress.ProbeResult{URL: docsURL, Status: http.StatusOK, Location: "https://shop.example/docs/"},
 					egress.ProbeResult{URL: intlURL, Status: http.StatusFound, Location: "https://bücher.shop.example/"},
+					egress.ProbeResult{URL: portURL, Status: http.StatusFound, Location: "https://shop.example:8443/admin"},
 				)
-				sc := f.startOn(route, f.site("Shop", shopURL, accountURL, docsURL, intlURL).ID, job.Safe, false, nil)
+				sc := f.startOn(route, f.site("Shop", shopURL, accountURL, docsURL, intlURL, portURL).ID, job.Safe, false, nil)
 				want := []refusedJSON{
 					{Host: "bücher.shop.example", Port: 443, Reason: "the start URL " + intlURL + " redirects to this host"},
 					{Host: "login.other.example", Port: 8443, Reason: "the start URL " + accountURL + " redirects to this host"},
+					{Host: "shop.example", Port: 8443, Reason: "the start URL " + portURL + " redirects to this host"},
+					{Host: "www.shop.example", Port: 443, Reason: "the start URL " + shopURL + " redirects to this host"},
 				}
 				if v := a.view(sc.ID); v.Status != "running" || !v.CoverageWarning || !reflect.DeepEqual(v.Refusals, want) ||
-					len(v.ThirdParty) != 0 {
+					len(v.OtherHosts) != 0 || len(v.ThirdParty) != 0 {
 					t.Fatalf("while running, the view = %+v, want the warning and refusals %+v", v, want)
 				}
 				f.endAll(job.Completed, "")
@@ -674,10 +780,69 @@ func TestStartURLRedirectingOffSiteCutsCoverage(t *testing.T) {
 					"<h2>Coverage cut short</h2>",
 					`<td class="url">login.other.example</td><td>8443</td><td>the start URL ` + accountURL + ` redirects to this host</td>`,
 					`<td class="url">bücher.shop.example</td><td>443</td><td>the start URL ` + intlURL + ` redirects to this host</td>`,
+					`<td class="url">www.shop.example</td><td>443</td><td>the start URL ` + shopURL + ` redirects to this host</td>`,
 				} {
 					if !strings.Contains(body, row) {
 						t.Errorf("the export lacks %s", row)
 					}
+				}
+			})
+		})
+	}
+}
+
+// R29: a scan's view lists the site's other hosts as a hint only once its
+// start probe has put every start URL's redirect on record. That takes a scan
+// without a session, whose probe carries no session either, and an answer to
+// every start URL, on either route. Any other scan reads as not checked.
+func TestStartProbeMarksRedirectsCheckedOnlyWhenEveryStartURLAnswered(t *testing.T) {
+	cases := []struct {
+		name    string
+		route   scan.Route
+		session job.Headers
+		answers []egress.ProbeResult
+		fail    error
+		checked bool
+	}{
+		{name: "a direct scan every start URL answered", route: scan.RouteDirect, checked: true},
+		{name: "a Tor scan every start URL answered", route: scan.RouteTor, checked: true},
+		{name: "a scan with a session", route: scan.RouteDirect, session: job.Headers{{Name: "Cookie", Value: "sid=abcdef"}}},
+		{
+			name: "a direct scan one start URL did not answer", route: scan.RouteDirect,
+			answers: []egress.ProbeResult{{URL: accountURL, Blocked: true, Reason: "no answer"}},
+		},
+		{
+			name: "a direct scan whose probe failed", route: scan.RouteDirect,
+			fail: errors.New("write probe request /scope/probe.json: no space left on device"),
+		},
+		// A wall's page hides where the site would have sent the probe.
+		{name: "a direct scan one start URL challenged", route: scan.RouteDirect, answers: []egress.ProbeResult{challenged(accountURL)}},
+		{
+			name: "a direct scan one start URL answered 429", route: scan.RouteDirect,
+			answers: []egress.ProbeResult{{URL: accountURL, Status: http.StatusTooManyRequests}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(t)
+				f.runWorker()
+				p := f.prober
+				if tc.route == scan.RouteTor {
+					p = f.torProber
+				}
+				p.answer(egress.ProbeStart, tc.answers...)
+				if tc.fail != nil {
+					p.fail(egress.ProbeStart, tc.fail)
+				}
+				sc := f.startOn(tc.route, f.site("Shop", shopURL, accountURL).ID, job.Safe, false, tc.session)
+				if got := f.get(sc.ID); got.Status != scan.Running || got.RedirectsChecked != tc.checked {
+					t.Fatalf("the scan reads %+v, want it running with its redirects checked %v", got, tc.checked)
+				}
+				f.endAll(job.Completed, "")
+				f.advance(poll)
+				if got := f.get(sc.ID); got.Status != scan.Completed || got.RedirectsChecked != tc.checked {
+					t.Fatalf("once ended the scan reads %+v, want it completed with its redirects checked %v", got, tc.checked)
 				}
 			})
 		})
@@ -715,6 +880,40 @@ func TestCancelDuringTheStartProbeWritesNoJob(t *testing.T) {
 				}
 				if r := rounds(p, sc.ID); !reflect.DeepEqual(r, []egress.ProbeRound{egress.ProbeStart}) {
 					t.Errorf("the cancelled scan was probed %v, want at its start alone", r)
+				}
+			})
+		})
+	}
+}
+
+// R30: a cancel that comes while a start probe runs wins over the failure the
+// probe then finds, on either route, as a cancel a moment sooner would have:
+// the scan ends cancelled, with no job written and its scopes cleared.
+func TestCancelDuringAFailingStartProbeEndsCancelled(t *testing.T) {
+	for _, route := range []scan.Route{scan.RouteDirect, scan.RouteTor} {
+		t.Run(route.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(t)
+				f.runWorker()
+				p, none := f.prober, egress.ProbeResult{URL: shopURL, Blocked: true, Reason: egress.ReasonUnreachable}
+				if route == scan.RouteTor {
+					p, none = f.torProber, noAnswerThroughTor(shopURL)
+				}
+				p.answer(egress.ProbeStart, none)
+				p.hold(egress.ProbeStart)
+				sc := f.startOn(route, f.site("Shop", shopURL).ID, job.Safe, false, nil)
+				f.cancel(sc.ID)
+				wantStatus(t, f.get(sc.ID), scan.Running)
+				p.release(egress.ProbeStart)
+				synctest.Wait()
+
+				got := f.get(sc.ID)
+				if got.Status != scan.Cancelled || got.Error != "" {
+					t.Fatalf("scan = %v %q, want cancelled with no error", got.Status, got.Error)
+				}
+				wantNoJob(t, f, sc.ID)
+				if f.scope.live() || f.torScope.live() {
+					t.Errorf("after the cancel the direct scope is live %v and the Tor scope %v", f.scope.live(), f.torScope.live())
 				}
 			})
 		})
@@ -776,9 +975,9 @@ func TestStopDuringTheEndProbeLeavesTheScanForRecover(t *testing.T) {
 	})
 }
 
-// Fix round 1: the start stores a start URL's redirect to another site at
-// once, so the page lists it while the scan runs. When that store fails, the
-// scan runs on, and its end stores the redirect.
+// Fix round 1: the start stores a start URL's redirect out of the scan's scope
+// at once, so the page lists it while the scan runs. When that store fails,
+// the scan runs on, and its end stores the redirect.
 func TestEndStoresTheRedirectsTheStartCouldNotStore(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		logs := captureLogs(t)
@@ -790,7 +989,7 @@ func TestEndStoresTheRedirectsTheStartCouldNotStore(t *testing.T) {
 			URL: accountURL, Status: http.StatusFound, Location: "https://login.other.example/",
 		})
 		sc := f.start(f.site("Shop", shopURL, accountURL).ID, job.Safe, false, nil)
-		const msg = "cannot store the start URLs' redirects to other sites, the scan's end tries again"
+		const msg = "cannot store the start URLs' redirects out of the scan's scope, the scan's end tries again"
 		if n := withMessage(logs.records(t), msg); n != 1 {
 			t.Fatalf("%q logged %d times, want once", msg, n)
 		}
@@ -850,7 +1049,7 @@ func TestTorScanWhoseStartURLsNoneAnsweredSaysSo(t *testing.T) {
 		results []egress.ProbeResult
 		msg     string
 	}{
-		{"none answered", []egress.ProbeResult{unreached(shopURL), unreached(accountURL)}, "No start URL answered through Tor"},
+		{"none answered", []egress.ProbeResult{noAnswerThroughTor(shopURL), noAnswerThroughTor(accountURL)}, "No start URL answered through Tor"},
 		{"every one challenged", []egress.ProbeResult{challenged(shopURL), challenged(accountURL)}, msgBlockedAtStart},
 	}
 	for _, c := range cases {

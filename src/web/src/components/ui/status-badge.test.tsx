@@ -1,7 +1,13 @@
 import { render, screen } from "@solidjs/testing-library"
 import { expect, test } from "vitest"
-import type { ScanStatus, Severity } from "~/api/types"
-import { FindingMarkBadge, ScanBlockedBadge, ScanStatusBadge, SeverityBadge } from "./status-badge"
+import type { RunState, ScanStatus, Severity } from "~/api/types"
+import {
+  FindingMarkBadge,
+  RunStateBadge,
+  ScanBlockedBadge,
+  ScanStatusBadge,
+  SeverityBadge,
+} from "./status-badge"
 
 // The Voltz report's severity bands: critical convicts, high flags, and the
 // rest inform, so critical and high never share a tone (HRW 6.3).
@@ -46,4 +52,18 @@ test.each<[ScanStatus, boolean, string]>([
 ])("a %s scan's chip, blocked %s, is in the %s tone", (status, blocked, tone) => {
   render(() => <ScanStatusBadge status={status} blocked={blocked} />)
   expect(screen.getByText(/^(Completed|Failed|Running)$/)).toHaveAttribute("data-variant", tone)
+})
+
+// A run of a blocked scan that completed is muted as the scan's own status
+// is, so no green chip in the Scanners table reads as a clean result. A run
+// that failed, timed out or still runs keeps its tone.
+test.each<[RunState, boolean, string, string]>([
+  ["completed", true, "Completed", "muted"],
+  ["completed", false, "Completed", "ok"],
+  ["failed", true, "Failed", "bad"],
+  ["timed_out", true, "Timed out", "bad"],
+  ["running", true, "Running", "info"],
+])("a %s run's chip, blocked %s, says %s in the %s tone", (state, blocked, label, tone) => {
+  render(() => <RunStateBadge state={state} blocked={blocked} />)
+  expect(screen.getByText(label)).toHaveAttribute("data-variant", tone)
 })

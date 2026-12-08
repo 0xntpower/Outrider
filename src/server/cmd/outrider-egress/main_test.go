@@ -370,12 +370,13 @@ func TestTorModeServesProbes(t *testing.T) {
 		"https://site.example/", "no answer through Tor")
 }
 
-// Plan A R28: the direct egress serves probes too.
+// Plan A R28: the direct egress serves probes too, and names a host no dial
+// reached unreachable.
 func TestDirectModeServesProbes(t *testing.T) {
 	port := closedPort(t)
 	serveProbes(t, config{mode: modeDirect, testAllow: netip.MustParsePrefix("127.0.0.0/8")},
 		egress.Scope{ScanID: 7, Hosts: []string{"127.0.0.1"}, Ports: []int{int(port.Port())}},
-		"https://"+port.String()+"/", "no answer")
+		"https://"+port.String()+"/", egress.ReasonUnreachable)
 }
 
 // panicOn is a log handler that panics on the record whose message is msg,

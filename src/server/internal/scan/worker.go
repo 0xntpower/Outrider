@@ -32,8 +32,8 @@ const (
 	reasonTorNotReady   = "Tor was not ready when the scan was to start"
 	reasonNoneCompleted = "no scanner completed its run"
 	// reasonTorDown fails a running Tor scan whose Tor stayed not ready for
-	// torDownLimit, and names that limit.
-	reasonTorDown = "Tor stopped answering for 2 minutes, so the scan stopped."
+	// torDownLimit, its network down among the ways, and names that limit.
+	reasonTorDown = "Tor was not ready, or reported its network down, for 2 minutes, so the scan stopped."
 	// reasonProbe fails a Tor scan whose start probe egress could not answer
 	// within the probe wait.
 	reasonProbe = "Outrider could not probe the site through Tor"
@@ -61,9 +61,8 @@ var (
 	errVanished = errors.New("the scan was deleted while it ran")
 	// errStopping means the worker's context ended while the scan ran.
 	errStopping = errors.New("the worker is stopping")
-	// errTorNotReady is the cause of a Tor scan that failed because Tor had
-	// not finished bootstrapping, or could not be asked, when it was to
-	// start.
+	// errTorNotReady is the cause of a Tor scan that failed because Tor was
+	// not ready, or could not be asked, when it was to start.
 	errTorNotReady = errors.New("tor was not ready")
 	// errTorDown is the cause of a running Tor scan that failed because Tor
 	// stayed not ready for torDownLimit.
@@ -71,6 +70,9 @@ var (
 	// errBlockedAtStart is the cause of a Tor scan whose every start URL was
 	// blocked at its start probe.
 	errBlockedAtStart = errors.New("the start probe found every start URL blocked through Tor")
+	// errNoAnswerAtStart is the cause of a direct scan none of whose start
+	// URLs answered its start probe.
+	errNoAnswerAtStart = errors.New("no start URL answered the start probe")
 )
 
 // failure ends the scan at once, failed with reason, the owner's account of
@@ -116,8 +118,8 @@ type running struct {
 	// blocked are the parts of the scan's blocked reason found so far, in
 	// the order found.
 	blocked []string
-	// redirects are the start URLs' redirects to other sites the start
-	// probe found, as the refusals that cut the scan's coverage.
+	// redirects are the start URLs' redirects out of the scan's scope the
+	// start probe found, as the refusals that cut the scan's coverage.
 	redirects []Refused
 	// walled is set once a probe found a start URL answering with a wall's
 	// status, blocked or not.
@@ -272,13 +274,13 @@ func (s *Service) run(ctx context.Context, sc Scan, headers job.Headers) bool {
 // then, unless the owner cancelled meanwhile, hands each scanner its job,
 // which names that lane's proxy. So the egress of the other route holds no
 // scope and refuses everything the scan sends it. A cancel during the probe
-// leaves r cancelled with no task, and the scan ends cancelled. A Tor scan
-// first asks Tor again whether it has finished bootstrapping, since Tor can
-// stop after Start asked, and fails before it clears, publishes or writes
-// anything when it has not. A worker that stopped before that ask is
-// errStopping, not Tor not ready. A Tor scope carries a fresh isolation
-// nonce, which r keeps for the scan. A run whose job cannot be handed over
-// fails at once, and the scan goes on with the others.
+// leaves r cancelled with no task, and the scan ends cancelled, even when the
+// probe found a failure. A Tor scan first asks Tor again whether it is ready,
+// since Tor can stop after Start asked, and fails before it clears, publishes
+// or writes anything when it is not. A worker that stopped before that ask is
+// errStopping, not Tor not ready. A Tor scope carries a fresh isolation nonce,
+// which r keeps for the scan. A run whose job cannot be handed over fails at
+// once, and the scan goes on with the others.
 func (s *Service) begin(ctx context.Context, r *running, headers job.Headers) error {
 	lane := s.lanes[r.scan.Route]
 	scope := scopeOf(r.scan)
@@ -301,15 +303,20 @@ func (s *Service) begin(ctx context.Context, r *running, headers job.Headers) er
 	slog.InfoContext(ctx, "scan started", "scan_id", r.scan.ID, "level", r.scan.Level.String(),
 		"route", r.scan.Route.String(), "hosts", scope.Hosts, "ports", scope.Ports, "https_only", scope.HTTPSOnly,
 		"allow_oob", scope.AllowOOB)
-	if err := s.startProbe(ctx, r); err != nil {
+	err := s.startProbe(ctx, r)
+	if _, failed := errors.AsType[*failure](err); err != nil && !failed {
 		return err
 	}
 	if s.takeCancel(r.scan.ID) {
 		// The owner cancelled while the probe ran, which takes up to
-		// ProbeWait. No job is written, and the scan ends cancelled.
+		// ProbeWait. No job is written, and the scan ends cancelled, over a
+		// failure the probe found too, as a cancel a moment sooner would have.
 		r.cancelled = true
 		slog.InfoContext(ctx, "the scan was cancelled during its start probe, so no job is written", "scan_id", r.scan.ID)
 		return nil
+	}
+	if err != nil {
+		return err
 	}
 	r.tasks = make([]*task, 0, len(r.scan.Runs))
 	for i := range r.scan.Runs {
@@ -678,8 +685,8 @@ func (s *Service) settle(ctx context.Context, sc Scan, t *task, st job.Status) e
 
 // onHosts returns found less each finding on a host that is not one of hosts,
 // the scan's, and how many it left out. Egress lets the scanners reach no
-// other host, so such a finding came from egress's own refusal or error page,
-// which a scanner read as the site's, or from a scanner that lies. nuclei's
+// other host and writes no page a scanner could read as one, so such a
+// finding is one a scanner made of a host it never reached. nuclei's
 // out-of-band findings name the target they were sent to, so none of those is
 // left out.
 func onHosts(found []finding.Finding, hosts []string) (kept []finding.Finding, dropped int) {
@@ -822,7 +829,7 @@ func (s *Service) endTor(ctx context.Context, r *running, vanished bool) {
 }
 
 // saveRefusals stores what the egress of the scan's route refused during it,
-// with the start URLs' redirects to other sites, which the start stored too
+// with the start URLs' redirects out of its scope, which the start stored too
 // unless the store failed then, and reports whether the scan has vanished. A
 // failure to read or store them is logged, and the scan ends without what
 // failed.

@@ -197,6 +197,9 @@ function ScanBody(props: { scan: ScanView }) {
       <Show when={props.scan.coverage_warning}>
         <Refusals refusals={props.scan.refusals} />
       </Show>
+      <Show when={props.scan.other_hosts.length > 0}>
+        <OtherHosts refused={props.scan.other_hosts} />
+      </Show>
       <Show when={props.scan.third_party.length > 0}>
         <OtherSites refused={props.scan.third_party} />
       </Show>
@@ -355,7 +358,7 @@ function Runs(props: { scan: ScanView }) {
                 <TableRow>
                   <TableCell class="font-medium whitespace-nowrap">{run().scanner}</TableCell>
                   <TableCell class="whitespace-nowrap">
-                    <RunStateBadge state={run().state} />
+                    <RunStateBadge state={run().state} blocked={props.scan.blocked_warning} />
                   </TableCell>
                   <TableCell
                     data-label="Phase"
@@ -532,11 +535,11 @@ function coverageText(refused: Refusal[]): string {
   return "Outrider refused these destinations, so what they serve was not scanned. To scan another host, add a start URL on it."
 }
 
-/** The destinations egress refused or could not reach, and the hosts on other
- *  sites the start URLs redirect to, grouped by host, so the owner sees what
- *  the site depends on that the scan could not reach. A start URL's host and
- *  port egress could not connect to has the reason unreachable, and a
- *  redirect's reason names the start URL. */
+/** The destinations egress refused or could not reach on a host and port a
+ *  start URL names, and the hosts out of the scan's scope the start URLs
+ *  redirect to, grouped by host, so the owner sees what the scan could not
+ *  reach. A start URL's host and port egress could not connect to has the
+ *  reason unreachable, and a redirect's reason names the start URL. */
 function Refusals(props: { refusals: Refusal[] }) {
   const groups = createMemo(() => byHost(props.refusals))
   return (
@@ -577,6 +580,33 @@ function Refusals(props: { refusals: Refusal[] }) {
         </Table>
       </div>
     </Section>
+  )
+}
+
+/** A refused destination as a start URL would name it: the host alone on 80
+ *  and 443, which a URL's scheme implies, and with its port otherwise, an
+ *  IPv6 address in brackets. */
+function destination(r: Refusal): string {
+  if (r.port === 80 || r.port === 443) return r.host
+  return r.host.includes(":") ? `[${r.host}]:${r.port}` : `${r.host}:${r.port}`
+}
+
+/** The site's other hosts egress refused, those its pages load from that no
+ *  start URL names, such as an API or CDN host on the site's own domain, or a
+ *  start URL's host on another port, once each in the server's order. The
+ *  scan did not reach what they serve, but a start URL on one scans it, so
+ *  they show as a hint in muted text with no alert. */
+function OtherHosts(props: { refused: Refusal[] }) {
+  const labelId = createUniqueId()
+  const hosts = createMemo(() => [...new Set(props.refused.map(destination))])
+  return (
+    <div class="flex flex-col gap-1 text-muted-foreground">
+      <p id={labelId}>Other hosts of the site</p>
+      <ul aria-labelledby={labelId} class="flex flex-col gap-0.5 font-mono text-data">
+        <For each={hosts()}>{(host) => <li class="wrap-anywhere">{host}</li>}</For>
+      </ul>
+      <p>Pages also load from these hosts. Add one as a start URL to scan it.</p>
+    </div>
   )
 }
 
