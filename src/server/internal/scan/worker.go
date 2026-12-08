@@ -678,8 +678,8 @@ func (s *Service) settle(ctx context.Context, sc Scan, t *task, st job.Status) e
 
 // onHosts returns found less each finding on a host that is not one of hosts,
 // the scan's, and how many it left out. Egress lets the scanners reach no
-// other host, so such a finding came from egress's own refusal or error page,
-// which a scanner read as the site's, or from a scanner that lies. nuclei's
+// other host and writes no page a scanner could read as one, so such a
+// finding is one a scanner made of a host it never reached. nuclei's
 // out-of-band findings name the target they were sent to, so none of those is
 // left out.
 func onHosts(found []finding.Finding, hosts []string) (kept []finding.Finding, dropped int) {
