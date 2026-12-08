@@ -242,6 +242,7 @@ What this cannot catch, on either route unless it says otherwise:
 - A Tor client that still reports itself bootstrapped once its own way to the Tor network is gone answers yes to every ask, so the scan runs on, its requests failing, until its scanners end or reach their time limits.
 - A start URL that redirects through a cookie check is judged by the redirect it ends on, and reads as not blocked, since the probes keep no cookies.
 - A start URL that redirects to a host or port the scan does not cover cuts the scan's coverage on either route, as [Scope and refused destinations](#scope-and-refused-destinations) describes.
+- A start URL that answers with a page and then sends the browser to another host of the site, such as `www.example.com`, by a meta refresh or a script, or a landing page whose links all lead to such a host, shows that host only under **Other hosts of the site**, as a hint, with no coverage warning.
 
 ### Changed certificates
 

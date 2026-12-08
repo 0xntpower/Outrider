@@ -155,13 +155,14 @@ func (s *Service) refusalsOf(ctx context.Context, sc Scan) (cut, otherHosts, thi
 // port a start URL names (scopeOf's targets) or about a start URL's redirect
 // cut its coverage, the rest on the registrable domain of one of sc's hosts
 // are other hosts of the site, or cuts too while sc's redirects are not
-// checked, and the rest are other sites' hosts, each in refused's order.
+// checked, and the rest are other sites' hosts, each in refused's order. A
+// host and port that is cut is in neither of the others.
 func splitRefused(refused []Refused, sc Scan) (cut, otherHosts, thirdParty []Refused) {
 	targets := scopeOf(sc).Targets
 	cut, otherHosts, thirdParty = make([]Refused, 0, len(refused)), make([]Refused, 0, len(refused)),
 		make([]Refused, 0, len(refused))
 	for _, r := range refused {
-		target := net.JoinHostPort(finding.NormalizeHost(r.Host), strconv.Itoa(r.Port))
+		target := hostPort(r)
 		redirect := slices.ContainsFunc(sc.URLs, func(u string) bool { return r.Reason == redirectReason(u) })
 		domain := domainOf(r.Host)
 		ours := slices.ContainsFunc(sc.Hosts, func(h string) bool { return domainOf(h) == domain })
@@ -179,7 +180,20 @@ func splitRefused(refused []Refused, sc Scan) (cut, otherHosts, thirdParty []Ref
 			thirdParty = append(thirdParty, r)
 		}
 	}
-	return cut, otherHosts, thirdParty
+	// A scanner that follows a start URL's redirect is refused there too, so
+	// a host and port that is cut is listed once, as the cut.
+	cutAt := make(map[string]bool, len(cut))
+	for _, r := range cut {
+		cutAt[hostPort(r)] = true
+	}
+	listed := func(r Refused) bool { return cutAt[hostPort(r)] }
+	return cut, slices.DeleteFunc(otherHosts, listed), slices.DeleteFunc(thirdParty, listed)
+}
+
+// hostPort is r's host and port as scopeOf writes a target, the host
+// normalized.
+func hostPort(r Refused) string {
+	return net.JoinHostPort(finding.NormalizeHost(r.Host), strconv.Itoa(r.Port))
 }
 
 // domainOf is the registrable domain of host under the public suffix list,
