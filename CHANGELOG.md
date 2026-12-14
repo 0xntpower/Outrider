@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0
+
+`compose.yaml` is unchanged. Run `docker compose pull`, then `docker compose up -d`. If `.env` sets `OUTRIDER_VERSION`, set it to `0.4.0` or `latest` first.
+
+- The images are built with Go 1.27.5, which fixes four standard-library advisories.
+- The README is shorter.
+- The repository's history was rewritten, and the GitHub releases of 0.1.0 to 0.3.2 were removed. Their images stay in the registry under their version tags, and their notes stay in CHANGELOG.md.
+
 ## 0.3.2
 
 `compose.yaml` is unchanged. Run `docker compose pull`, then `docker compose up -d`. If `.env` sets `OUTRIDER_VERSION`, set it to `0.3.2` or `latest` first.

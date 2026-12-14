@@ -41,9 +41,12 @@ venv/
 _dist/
 _build/
 
-# Claude Code
-.claude/settings.local.json
-.claude/worktrees/
+# Claude Code, and the maintainer's standards and design notes, which stay
+# out of the repo
+.claude/
+/CLAUDE.md
+/docs/standards/
+/docs/superpowers/
 .worktrees/
 .superpowers/
 
