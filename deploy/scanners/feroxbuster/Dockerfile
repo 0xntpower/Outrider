@@ -20,7 +20,7 @@
 # WORDLIST_ATTACK_SHA256 the same as feroxbuster's entry in
 # deploy/scanners/scanners.toml. `make.py pins` holds them equal. amd64 only.
 
-ARG GO_IMAGE=golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34
+ARG GO_IMAGE=golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
 ARG DISTROLESS_IMAGE=gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 ARG SCANNER_VERSION=2.14.0
 ARG RELEASE_FILE=x86_64-linux-feroxbuster.tar.gz
