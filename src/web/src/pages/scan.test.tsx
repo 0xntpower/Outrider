@@ -350,12 +350,17 @@ test("a poll that fails says so above the scan it last loaded, and Retry loads i
   ).toBeInTheDocument()
 })
 
-test("the export button links to the scan's export", async () => {
+test("the export button leaves the scan's export to the browser, not the router", async () => {
   openScan({})
-  expect(await screen.findByRole("link", { name: "Export report" })).toHaveAttribute(
-    "href",
-    "/api/v1/scans/9/export",
-  )
+  const user = userEvent.setup()
+  const link = await screen.findByRole("link", { name: "Export report" })
+  expect(link).toHaveAttribute("href", "/api/v1/scans/9/export")
+  // jsdom cannot follow a link, so the click stops at the window, after the
+  // router's own listener on the document has seen it.
+  window.addEventListener("click", (event) => event.preventDefault(), { once: true })
+  await user.click(link)
+  expect(location.pathname).toBe("/scans/9")
+  expect(screen.getByRole("heading", { level: 1, name: "Attack scan" })).toBeInTheDocument()
 })
 
 test("cancelling asks first, and Keep scan sends nothing", async () => {
