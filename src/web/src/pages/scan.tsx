@@ -158,7 +158,13 @@ function ScanBody(props: { scan: ScanView }) {
         }
         actions={
           <>
-            <a href={exportPath(props.scan.id)} class={buttonVariants({ variant: "secondary" })}>
+            {/* The router takes every same-origin link that has no download
+                attribute, and has no page at the export's address. */}
+            <a
+              href={exportPath(props.scan.id)}
+              download
+              class={buttonVariants({ variant: "secondary" })}
+            >
               <Download aria-hidden="true" />
               Export report
             </a>
