@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1
+
+`compose.yaml` is unchanged. Run `docker compose pull`, then `docker compose up -d`. If `.env` sets `OUTRIDER_VERSION`, set it to `0.4.1` or `latest` first.
+
+- **Export report** on a scan's page now saves the report. Before 0.4.1 it opened the dashboard's "Page not found" page.
+
 ## 0.4.0
 
 `compose.yaml` is unchanged. Run `docker compose pull`, then `docker compose up -d`. If `.env` sets `OUTRIDER_VERSION`, set it to `0.4.0` or `latest` first.
